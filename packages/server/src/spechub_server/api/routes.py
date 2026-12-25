@@ -1188,16 +1188,48 @@ async def confirm_gate(
 
     # Apply locked metadata
     if gate.gate_type == "confirm_design_scope" and req.decision == "approve":
-        change_repos = gate.payload.get("change_repos") or []
+        opts = req.options or {}
+        change_repos = opts.get("change_repos") or gate.payload.get("change_repos") or []
         if not isinstance(change_repos, list) or not change_repos:
             raise DomainError("INVALID_SCOPE", "确认点①必须指定至少 1 个可修改仓库 (change_repos)。")
         track.change_repos = change_repos
-        track.reference_repos = gate.payload.get("reference_repos") or []
+        track.reference_repos = opts.get("reference_repos") if "reference_repos" in opts else (gate.payload.get("reference_repos") or [])
         if gate.payload.get("figma_url"):
             story.figma_url = gate.payload["figma_url"]
         if story.req_status != "confirmed":
             story.req_status = "confirmed"
             story.req_snapshot_sha = gate.payload_sha256
+
+        # Persist Track-level scope tailoring notes WITHOUT modifying shared `01-requirement/req.md`
+        scope_notes = str(opts.get("scope_notes") or req.comment or "").strip()
+        if scope_notes:
+            gate.payload = {**(gate.payload or {}), "scope_notes": scope_notes}
+            note_rel = f"tracks/{track.track_key}/01-scope-decisions.md"
+            note_body = f"# {story.story_key} ({track.track_key}) 范围裁剪与补充口径\n\n{scope_notes}\n"
+            note_sha = sha256_hex(note_body)
+            max_v = int(
+                (
+                    await db.execute(
+                        select(func.coalesce(func.max(Artifact.version), 0)).where(
+                            Artifact.story_id == story.id,
+                            Artifact.track_id == track.id,
+                            Artifact.rel_path == note_rel,
+                        )
+                    )
+                ).scalar_one()
+            )
+            db.add(
+                Artifact(
+                    story_id=story.id,
+                    track_id=track.id,
+                    kind="scope_decisions",
+                    rel_path=note_rel,
+                    version=max_v + 1,
+                    sha256=note_sha,
+                    content_text=note_body,
+                    uploaded_by=user.id,
+                )
+            )
 
     if transition.lock_design_sha:
         track.design_snapshot_sha = gate.payload_sha256
@@ -1307,7 +1339,15 @@ async def upload_artifacts(
 
     committed = []
     for item in req.files:
-        lower_path = item.rel_path.lower()
+        norm_rel = item.rel_path.replace("\\", "/").lstrip("/")
+        if story.req_status == "confirmed" and norm_rel in ("01-requirement/req.md", "01-requirement/raw-source.md"):
+            raise DomainError(
+                "REQ_IMMUTABLE",
+                f"共享需求原文 {norm_rel} 在确认点①已锁定为只读基线，禁止覆盖篡改！"
+                "如需补充业务澄清，请追加至 01-requirement/clarifications.md；本端范围裁剪请记录在确认点① scope_notes 中。",
+                status_code=409,
+            )
+        lower_path = norm_rel.lower()
         if lower_path.endswith(FORBIDDEN_CODE_EXTS):
             raise DomainError(
                 "SOURCE_CODE_UPLOAD_FORBIDDEN",

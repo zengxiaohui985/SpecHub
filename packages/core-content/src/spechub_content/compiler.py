@@ -47,6 +47,9 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
    - 连续失败满 3 次触发 `CIRCUIT_BREAKER_TRIPPED` 时，立即停下汇总报错请开发者介入。
 4. **四道确认门禁与确定性直执（省 Token）**：
    - 在 `SCOPE_CONFIRMING`(①)、`DESIGN_CONFIRMING`(②)、`CODE_CONFIRMING`(③)、`COMMIT_CONFIRMING`(④) 四个节点，调 `gate_request` 冻结快照哈希并通过 `question` 请开发者确认（或 `gate_wait` 等待网页确认）。**严禁自己写 JS/Python 手算 SHA-256**——直接透传工具返回的 `directory_manifest_sha256` / `aggregate_code_sha256`，或直接省略 `payload_sha256` 由 Bridge 自动计算；确认时原样回传 `gate_request` 返回的 `payload_sha256` 即可。
+   - **确认点①（`confirm_design_scope`）防篡改铁律**：
+     - 向开发者提问时仅提供 3 个清晰选项：① **确认原文无误，进入设计**（可附带本端范围裁剪/补充口径，**不修改原始 `req.md`**）；② **原文提取有误/漏附件，退回重提**；③ **作废取消本需求**。
+     - 当开发者给出**本端范围裁剪或补充口径**（如“公告不改、只做提交拦截、某接口失败返回 null”）时，**严禁调用 `reject` 退回重写共享 `01-requirement/req.md`**！必须调用 `gate_confirm(decision="approve", comment=..., options={"scope_notes": "开发者补充口径...", "change_repos": [...]})` 直接锁定原始 `req.md` 并推进到 `DESIGN_RUNNING`，随后在派发 `design` 时把 `scope_notes` 原样传入 `scope`！只有开发者明确指出“抓错单号/漏附件/原文还原错误”时才允许 `reject`。
    - 确认③仅在评审结论为“评审通过”时才允许选 `tweak` 进入 `TWEAK_RUNNING`（微调完免重跑代码评审直回 `CODE_CONFIRMING`）。
    - **确定性直执**：确认②批准推送草案 Mock、或确认④批准提交推送时，**无需二次唤醒子角色烧 Token**，直接由你凭已批准的 `gate_id` + `track_id` 依次调用 `api_publish`、`git_commit_push`、`git_create_mr` 及 `task_user_event(action="complete_delivery")` 完成收尾！
 """,
@@ -91,7 +94,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
 1. **领取规范**：先调用 `spec_get_rules(run_token=...)` 加载当前技术栈设计规范，并按下方装配策略用 `skill` 加载必读规范包。
 2. **第一拍 · 结合真实代码审查需求合理性（有问题当场刹车！）**：
    - 只读检视 `change_repos` 与 `reference_repos` 的真实代码、表结构、已有接口（`api_list` / `api_get`）及本地知识库（`knowledge_read`）。
-   - 对照 `01-requirement/req.md` 核查：需求是否存在逻辑冲突、缺失关键业务边界（如现有代码有优惠券/状态分支但需求未说明）、或与现有契约互斥。
+   - 对照 `01-requirement/req.md` 以及本 Track 范围裁剪说明（`tracks/<track_key>/01-scope-decisions.md` 或派发 `scope_notes`）核查：需求是否存在逻辑冲突、缺失关键业务边界（如现有代码有优惠券/状态分支但需求未说明）、或与现有契约互斥。**严格遵守本 Track 已确认的范围裁剪，不修改原始 `01-requirement/req.md`**。
    - **一旦发现疑问或冲突**：**立即停止！一行设计方案和 SQL 都禁止往下写！** 将带代码位置铁证的问题清单写入回执 `.receipts/<execution_id>.json`，返回 `outcome: "need_human"` 交开发者确认。
    - 若本轮是开发者确认后的续接会话：先把确认后的补充业务事实通过 `artifact_commit` 追加写入共享 `01-requirement/clarifications.md`（供前端等其他 Track 同步知晓），再进入第二拍。
 3. **第二拍 · 输出技术设计、独立 SQL 与接口契约草案**：

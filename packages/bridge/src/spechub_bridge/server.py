@@ -1210,7 +1210,13 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         comment: str | None = None,
         options: dict[str, Any] | None = None,
     ) -> str:
-        """Submit human confirmation decision (`approve` | `reject` | `tweak`) with SHA256 snapshot verification."""
+        """Submit human confirmation decision (`approve` | `reject` | `tweak`) with SHA256 snapshot verification.
+
+        For `confirm_design_scope` (Gate 1):
+        - When original requirement facts are accurate and user adds Track scope tailoring / clarifications (e.g. "don't change X, only do Y"),
+          MUST use `decision="approve"` with `options={"scope_notes": "...", "change_repos": [...]}` — NEVER `reject` to rewrite shared `req.md`!
+        - Only use `decision="reject"` when extraction missed attachments/comments or misread the source requirement.
+        """
         return _wrap(
             rt.gate_confirm(
                 gate_id=gate_id,

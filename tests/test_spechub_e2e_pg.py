@@ -250,9 +250,34 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
         payload_sha256=req_sha,
     )
     assert g1["ok"]
-    g1_conf = rt.gate_confirm(gate_id=g1["data"]["gate_id"], decision="approve", payload_sha256=req_sha)
+    g1_conf = rt.gate_confirm(
+        gate_id=g1["data"]["gate_id"],
+        decision="approve",
+        payload_sha256=req_sha,
+        options={"scope_notes": "公告无需改动，仅做提交拦截"},
+    )
     assert g1_conf["ok"] and g1_conf["data"]["next_stage"] == "DESIGN_RUNNING"
+    assert g1_conf["data"]["payload"]["scope_notes"] == "公告无需改动，仅做提交拦截"
     ver = g1_conf["data"]["track_version"]
+
+    # Hard lock check: once Story req_status == 'confirmed', overwriting `01-requirement/req.md` is blocked (`REQ_IMMUTABLE`)!
+    import httpx as _httpx
+
+    raw_up = _httpx.post(
+        f"{live_pg_server}/api/v1/stories/{init_res['data']['story_id']}/artifacts",
+        json={
+            "track_id": None,
+            "files": [
+                {
+                    "rel_path": "01-requirement/req.md",
+                    "kind": "requirement_doc",
+                    "sha256": __import__("hashlib").sha256(b"tampered").hexdigest(),
+                    "content_text": "tampered",
+                }
+            ],
+        },
+    ).json()
+    assert not raw_up["ok"] and raw_up["code"] == "REQ_IMMUTABLE"
 
     # ---- FRONTEND PARALLEL JOIN: auto-skips REQUIREMENT_RUNNING -> straight to SCOPE_CONFIRMING! ----
     fe_init = rt.task_init(story_key=story_key, track_type="frontend", figma_url="https://figma.com/file/demo")
