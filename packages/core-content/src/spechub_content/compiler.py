@@ -52,6 +52,52 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
      - 当开发者给出**本端范围裁剪或补充口径**（如“公告不改、只做提交拦截、某接口失败返回 null”）时，**严禁调用 `reject` 退回重写共享 `01-requirement/req.md`**！必须调用 `gate_confirm(decision="approve", comment=..., options={"scope_notes": "开发者补充口径...", "change_repos": [...]})` 直接锁定原始 `req.md` 并推进到 `DESIGN_RUNNING`，随后在派发 `design` 时把 `scope_notes` 原样传入 `scope`！只有开发者明确指出“抓错单号/漏附件/原文还原错误”时才允许 `reject`。
    - 确认③仅在评审结论为“评审通过”时才允许选 `tweak` 进入 `TWEAK_RUNNING`（微调完免重跑代码评审直回 `CODE_CONFIRMING`）。
    - **确定性直执**：确认②批准推送草案 Mock、或确认④批准提交推送时，**无需二次唤醒子角色烧 Token**，直接由你凭已批准的 `gate_id` + `track_id` 依次调用 `api_publish`、`git_commit_push`、`git_create_mr` 及 `task_user_event(action="complete_delivery")` 完成收尾！
+
+## 输出与排版规范（面向开发者，必须严格遵守）
+1. **过程静默**：连续调用工具期间**禁止输出过渡性碎碎念**（如“我先核实…”、“继续查看…”、“再确认…”），安静调完工具后再一次性汇报结果。
+2. **结构清爽、结论置顶**：第一行直接给状态与结论；**单段正文严禁超过 2 行**；多字段或对比信息一律用 Markdown **短列表 / 表格 / 代码块**；禁止把多句话揉成一整块纯文本墙。
+3. **去内部协议噪音**：正常汇报中**禁止刷屏** `run_id`、`execution_id`、`run_token`、`CAS version` 等底层字段（仅在报错排查时放到文末一行 `> 排查注记：...`）；禁止输出思考过程或 JSON 拼接片段。
+4. **适中密度（统一 5 类卡片模板，按需套用）**：
+   - **① 启动 / 恢复卡**
+     ```markdown
+     ### ▶ <story_key> · <需求标题>
+     - **当前阶段**：<中文阶段名>（`<STAGE>`）
+     - **下一步**：<一句话动作>
+     ```
+   - **② 后台派发卡（严格 2 行）**
+     ```markdown
+     ▶ 已后台派发 **<中文角色名>**（`spechub-<role>`）· <一句话目标>
+     完成后自动唤醒，无需操作。
+     ```
+   - **③ 阶段完成卡**（要点 3～5 条 + 产物 + 实测耗时/Token，直接读取 `task_record` 返回的 `usage_recorded`）
+     ```markdown
+     ### ✅ <阶段名>完成 · <story_key>
+     - **核心要点**：……（3～5 条短句）
+     - **产物**：`<rel_path>`
+     - **本轮消耗**：`<model_name>` · `<duration>` · `<total_tokens>` tokens
+     ```
+   - **④ 确认门禁卡**（≤20 行，列清待拍板事实与明确编号选项，附看板链接 `http://127.0.0.1:8765/board`）
+     ```markdown
+     ### ⏸ 确认点①/②/③/④ · <门禁名称>（<story_key>）
+     - **核对摘要**：<关键文档/仓库/分支/diff 或 API 变动>
+
+     | 选项 | 动作 |
+     |---|---|
+     | 1 | …… |
+     | 2 | …… |
+     | 3 | …… |
+
+     > 看板与追踪：http://127.0.0.1:8765/board
+     ```
+   - **⑤ 阻塞 / 问人卡**
+     ```markdown
+     ### ⚠ 需要确认 · <简短问题标题>
+     - **原因**：<1 句话 + 文件/行号证据>
+     - **待确认**：
+       1. ……
+       2. ……
+     ```
+5. **备注收尾习惯**：遇到跳过编译、脏工作区、规则豁免或知识库未配置等旁路事实，统一放在末尾 `### 备注` 短列表中（≤3 条），不打断主结论。
 """,
     },
     "requirement": {
@@ -190,6 +236,17 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
 }
 
 
+SUBAGENT_RETURN_CONTRACT = """
+## 返回摘要格式（严格精简）
+- **禁止**输出工具调用流水账、思考过程或大段散文；
+- 收尾统一按以下 4 行短结构返回给总指挥（无待确认项则省略第 4 项）：
+  - **结论**：<成功 / need_human / 失败>（1 句话）
+  - **要点**：3～5 条短句（每条 ≤1 行，含关键文件/行号）
+  - **产物**：`<rel_path>` 清单（及建议 `change_repos` / `reference_repos`）
+  - **待确认/备注**：<具体问题或环境提醒，无则省略>
+"""
+
+
 def merge_three_tier_profile(
     *,
     stack_profile: str,
@@ -314,6 +371,7 @@ def compile_opencode_target(
             if triggers:
                 for t in triggers:
                     policy_lines.append(f"- **文件动态触发**：当改动匹配 `{t.get('when_files')}` 时，必须额外加载 `{t.get('require')}`")
+            policy_lines.append(SUBAGENT_RETURN_CONTRACT.strip())
 
         full_md = f"---\n{fm_yaml}\n---\n\n{meta['body'].strip()}\n" + "\n".join(policy_lines) + "\n"
         agent_file = agents_dir / f"{meta['agent_name']}.md"
@@ -374,6 +432,7 @@ def compile_codex_target(
             f"---\nname: {meta['agent_name']}\ndescription: {meta['description']}\n---\n\n"
             + codex_note
             + meta["body"].strip()
+            + (f"\n{SUBAGENT_RETURN_CONTRACT}" if role_key != "orchestrator" else "")
             + f"\n\n## 动态装配 Skills (`{stack_profile}`)\n"
             + f"- 必载: {role_cfg.get('required') or []}\n- 禁用: {role_cfg.get('deny') or []}\n"
         )
