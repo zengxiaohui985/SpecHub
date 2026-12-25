@@ -1957,6 +1957,10 @@ async def board_stories(
     ).all()
     ai_dur_by_track = {tid: int(dur or 0) for tid, dur in ai_dur_rows}
 
+    active_run_track_ids = set(
+        (await db.execute(select(Run.track_id).where(Run.status == "in_flight"))).scalars().all()
+    )
+
     cards = []
     for s in stories:
         tracks = (await db.execute(select(Track).where(Track.story_id == s.id).order_by(Track.created_at))).scalars().all()
@@ -1984,6 +1988,7 @@ async def board_stories(
                     "blocked_reason": t.blocked_reason,
                     "total_tokens": tot_tok,
                     "ai_duration_ms": ai_dur_by_track.get(t.id, 0),
+                    "has_active_run": t.id in active_run_track_ids,
                     "last_model": last_model,
                     "updated_at": t.updated_at.isoformat() if t.updated_at else None,
                     "completed_at": t.completed_at.isoformat() if t.completed_at else None,

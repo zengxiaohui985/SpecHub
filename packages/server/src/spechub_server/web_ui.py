@@ -876,11 +876,16 @@ function findTrack(trackId){
   }
   return null;
 }
+function isRunningStage(stage){ return String(stage || "").endsWith("_RUNNING"); }
+function isWaitingResume(t){
+  return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run;
+}
 function statusMeta(t){
   if(t.status === "cancelled") return { label: "已作废", cls: "", dot: "var(--sub)" };
   if(t.status === "blocked")   return { label: "已暂停·待排查", cls: "b-err", dot: "var(--err)" };
   if(t.status === "completed") return { label: "已完成", cls: "b-ok", dot: "var(--ok)" };
   if(t.pending_gate)           return { label: STAGE_TEXT[t.current_stage] || "等你确认", cls: "b-warn", dot: "var(--warn)" };
+  if(isWaitingResume(t))       return { label: `待终端接手 · ${STEPS[STAGE_TO_STEP[t.current_stage]??0]?.label || ""}`, cls: "b-warn", dot: "var(--warn)" };
   return { label: STAGE_TEXT[t.current_stage] || "进行中", cls: "b-pri", dot: "var(--pri)" };
 }
 function renderMiniProgress(t){
@@ -1024,16 +1029,16 @@ function updateNavBadges(){
 function renderMyView(){
   const items = [];
   state.stories.forEach(s => (s.tracks||[]).forEach(t => { if(isMyTrack(t)) items.push({ s, t }); }));
-  const needMe    = items.filter(x => x.t.status !== "cancelled" && (!!x.t.pending_gate || x.t.status === "blocked"));
-  const running   = items.filter(x => x.t.status === "active" && !x.t.pending_gate);
+  const needMe    = items.filter(x => x.t.status !== "cancelled" && (!!x.t.pending_gate || x.t.status === "blocked" || isWaitingResume(x.t)));
+  const running   = items.filter(x => x.t.status === "active" && !x.t.pending_gate && !isWaitingResume(x.t));
   const completed = items.filter(x => x.t.status === "completed");
   const cancelled = items.filter(x => x.t.status === "cancelled");
 
   const rowHtml = ({ s, t }, mode) => {
     const sm = statusMeta(t);
     const repo = (t.change_repos||[]).length ? t.change_repos.join(", ") : "";
-    const btnCls = mode === "warn" ? (t.status === "blocked" ? "btn btn-err-solid" : "btn btn-pri") : "btn";
-    const btnLbl = t.status === "blocked" ? "去处理" : (t.pending_gate ? "去确认 →" : "查看详情");
+    const btnCls = mode === "warn" ? (t.status === "blocked" ? "btn btn-err-solid" : (t.pending_gate ? "btn btn-pri" : "btn")) : "btn";
+    const btnLbl = t.status === "blocked" ? "去处理" : (t.pending_gate ? "去确认 →" : (isWaitingResume(t) ? "查看续跑" : "查看详情"));
     const targetTab = (t.pending_gate || t.status === "blocked") ? "confirm" : "overview";
     return `<div class="row-card ${mode==='warn'?'warn':(t.status==='cancelled'?'muted':'')}" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="overview">
       <div class="row-main">
@@ -1615,6 +1620,15 @@ function renderDetailView(){
     </div>`;
   } else if(t.status === "cancelled"){
     callout = `<div class="callout" style="background:var(--content)"><div class="callout-desc" style="margin:0">该需求已作废取消，以下仅保留历史记录供回溯。</div></div>`;
+  } else if(isWaitingResume(t)){
+    const resumeCmd = `继续 ${s.story_key}`;
+    callout = `<div class="callout warn">
+      <div style="min-width:0;flex:1">
+        <div class="callout-title">等待 OpenCode 终端接手</div>
+        <div class="callout-desc">当前服务端暂无在途执行（状态已就绪）。若终端曾中断或按了 ESC，请在 OpenCode 窗口发送 <code>${esc(resumeCmd)}</code> 即可自动拉取最新意见并继续。</div>
+      </div>
+      <button class="btn" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">复制指令</button>
+    </div>`;
   }
 
   // Left Tabs Body
@@ -2200,6 +2214,10 @@ document.addEventListener("click", ev => {
   else if(act === "toggle-status") patchUser(el.dataset.uid, { status: el.dataset.next });
   else if(act === "edit-project") editProject(el.dataset.key);
   else if(act === "pick-art"){ state.selectedArtifactIdx = Number(el.dataset.idx || 0); renderDetailView(); }
+  else if(act === "copy-resume"){
+    const cmd = el.dataset.cmd || "";
+    navigator.clipboard?.writeText(cmd).then(() => toast(`已复制：${cmd}`, "ok")).catch(() => toast(`请手动复制：${cmd}`));
+  }
 });
 document.addEventListener("change", ev => {
   const el = ev.target;

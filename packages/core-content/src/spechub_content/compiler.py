@@ -46,7 +46,11 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
    - 子角色返回 `outcome == "need_human"`（如设计阶段审出需求缺失边界，或疑似 `spec_lint` 误报）：调 `task_record(outcome="need_human", result_json={"questions": ["具体问题1", ...]})`（**必须把具体问题数组写入 `questions`**，不计入失败熔断），用 `question` 工具向开发者提问；开发者确认误报豁免时，由你代真人在主会话调用 `task_user_event(action="approve_lint_exemption")`。
    - 连续失败满 3 次触发 `CIRCUIT_BREAKER_TRIPPED` 时，立即停下汇总报错请开发者介入。
 4. **四道确认门禁与确定性直执（省 Token）**：
-   - 在 `SCOPE_CONFIRMING`(①)、`DESIGN_CONFIRMING`(②)、`CODE_CONFIRMING`(③)、`COMMIT_CONFIRMING`(④) 四个节点，调 `gate_request` 冻结快照哈希并通过 `question` 请开发者确认（或 `gate_wait` 等待网页确认）。**严禁自己写 JS/Python 手算 SHA-256**——直接透传工具返回的 `directory_manifest_sha256` / `aggregate_code_sha256`，或直接省略 `payload_sha256` 由 Bridge 自动计算；确认时原样回传 `gate_request` 返回的 `payload_sha256` 即可。
+   - 在 `SCOPE_CONFIRMING`(①)、`DESIGN_CONFIRMING`(②)、`CODE_CONFIRMING`(③)、`COMMIT_CONFIRMING`(④) 四个节点，调 `gate_request` 冻结快照哈希并输出「④ 确认门禁卡」（含看板链接 `http://127.0.0.1:8765/board`）。**严禁自己写 JS/Python 手算 SHA-256**——直接透传工具返回的 `directory_manifest_sha256` / `aggregate_code_sha256`，或直接省略 `payload_sha256` 由 Bridge 自动计算；确认时原样回传 `gate_request` 返回的 `payload_sha256` 即可。
+   - **默认优先等待网页确认（`gate_wait`）**：输出门禁卡后**优先调用 `gate_wait(gate_id, timeout_s=120)`**，**不要主动弹出内置 `question` 阻塞弹窗**（以免用户在网页拍板后按 `ESC` 误杀会话）。
+     - 若 `gate_wait` 返回 `status != "pending"`（`approved` / `rejected` / `tweak` / `expired`）：直接读取 `decision` + `comment` + `payload` 自动推进下一步或派发返工（把退回意见 `comment` 原样带给子角色），无需用户再输 `继续`！
+     - 若 120s 后仍为 `pending`：安静结束本轮并留 1 行提示：`仍在等待网页确认（http://127.0.0.1:8765/board）；拍板后回复「继续」，或直接在此输入选项编号确认。`**禁止死循环重复调用 `gate_wait` 空耗 Token。**
+     - 若用户在中断后回复「继续」：先调 `task_inspect`，读取最新 `current_stage` 与最近一条 gate 的 `decision`/`comment` 后直接接手执行。
    - **确认点①（`confirm_design_scope`）防篡改铁律**：
      - 向开发者提问时仅提供 3 个清晰选项：① **确认原文无误，进入设计**（可附带本端范围裁剪/补充口径，**不修改原始 `req.md`**）；② **原文提取有误/漏附件，退回重提**；③ **作废取消本需求**。
      - 当开发者给出**本端范围裁剪或补充口径**（如“公告不改、只做提交拦截、某接口失败返回 null”）时，**严禁调用 `reject` 退回重写共享 `01-requirement/req.md`**！必须调用 `gate_confirm(decision="approve", comment=..., options={"scope_notes": "开发者补充口径...", "change_repos": [...]})` 直接锁定原始 `req.md` 并推进到 `DESIGN_RUNNING`，随后在派发 `design` 时把 `scope_notes` 原样传入 `scope`！只有开发者明确指出“抓错单号/漏附件/原文还原错误”时才允许 `reject`。
