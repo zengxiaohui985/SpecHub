@@ -273,7 +273,21 @@ td.num,th.num{text-align:right}
 .dtab{padding:10px 0;border:none;border-bottom:2px solid transparent;background:transparent;color:var(--sub);font-size:13px;font-weight:500;cursor:pointer}
 .dtab.active{color:var(--pri);border-bottom-color:var(--pri);font-weight:600}
 .drawer-body{flex:1;overflow-y:auto;padding:18px 20px;display:flex;flex-direction:column;gap:14px}
-.tl-item{background:var(--content);border:1px solid var(--bd-soft);border-left:3px solid var(--bd);border-radius:0 8px 8px 0;padding:10px 12px;display:flex;flex-direction:column;gap:4px}
+.mile-list{display:flex;flex-direction:column;gap:8px;position:relative;padding-left:16px}
+.mile-list::before{content:"";position:absolute;left:5px;top:8px;bottom:8px;width:2px;background:var(--bd)}
+.mile-item{position:relative;background:var(--content);border:1px solid var(--bd-soft);border-radius:9px;padding:9px 12px;display:flex;flex-direction:column;gap:3px}
+.mile-item::before{content:"";position:absolute;left:-15px;top:14px;width:10px;height:10px;border-radius:99px;background:var(--pri);border:2px solid var(--card)}
+.mile-item.ok::before{background:var(--ok)}.mile-item.warn::before{background:var(--warn)}.mile-item.err::before{background:var(--err)}
+.mile-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+details.dbg{border:1px solid var(--bd-soft);border-radius:9px;padding:8px 12px;background:var(--content)}
+details.dbg>summary{cursor:pointer;font-size:12px;color:var(--sub);font-weight:500;user-select:none}
+details.dbg[open]>summary{margin-bottom:10px;color:var(--fg)}
+.drawer-cta{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 14px;border-radius:10px;font-size:12px;background:var(--warn-soft);color:var(--warn);flex-wrap:wrap}
+.drawer-cta.err{background:var(--err-soft);color:var(--err)}.drawer-cta.ok{background:var(--ok-soft);color:var(--ok)}
+.mini-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.mini-kpi{background:var(--content);border:1px solid var(--bd-soft);border-radius:9px;padding:10px 12px}
+.mini-kpi .lbl{font-size:11px;color:var(--sub)}.mini-kpi .val{font-size:17px;font-weight:700;margin-top:3px}.mini-kpi .sub{font-size:11px;color:var(--sub);margin-top:2px}
+.tl-item{background:var(--card);border:1px solid var(--bd-soft);border-left:3px solid var(--bd);border-radius:0 7px 7px 0;padding:7px 10px;display:flex;flex-direction:column;gap:3px;font-size:12px}
 .tl-item.ok{border-left-color:var(--ok)}.tl-item.warn{border-left-color:var(--warn)}.tl-item.err{border-left-color:var(--err)}.tl-item.info{border-left-color:var(--pri)}
 pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6;color:var(--fg);background:var(--card);border:1px solid var(--bd-soft);border-radius:8px;padding:12px;max-height:360px;overflow:auto}
 .modal-bg{position:fixed;inset:0;z-index:60;background:rgba(15,23,42,.42);display:none;align-items:center;justify-content:center;padding:16px}
@@ -549,10 +563,10 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
       </div>
     </div>
     <div class="drawer-tabs">
+      <button class="dtab active" data-dtab="trace" onclick="setDrawerTab('trace')">进展与消耗</button>
       <button class="dtab" data-dtab="confirm" id="dtab-confirm" onclick="setDrawerTab('confirm')">确认操作</button>
-      <button class="dtab active" data-dtab="trace" onclick="setDrawerTab('trace')">实时流水与 Runs</button>
-      <button class="dtab" data-dtab="artifacts" onclick="setDrawerTab('artifacts')">文档与范围预览</button>
-      <button class="dtab" data-dtab="findings" onclick="setDrawerTab('findings')">规范检查记录</button>
+      <button class="dtab" data-dtab="artifacts" onclick="setDrawerTab('artifacts')">文档与产物</button>
+      <button class="dtab" data-dtab="findings" onclick="setDrawerTab('findings')">规范检查</button>
     </div>
     <div id="drawer-body" class="drawer-body"></div>
   </div>
@@ -604,6 +618,59 @@ const GATE_LABELS = {
   confirm_code: "确认③ 代码评审",
   git_authorize: "确认④ 提交与发布"
 };
+const ROLE_LABELS = {
+  orchestrator: "总指挥调度（主会话）",
+  requirement: "需求提取",
+  design: "方案设计",
+  development: "编码实现",
+  "code-review": "独立评审",
+  delivery: "交付收尾"
+};
+const STATUS_LABELS = {
+  succeeded: "完成",
+  failed: "失败",
+  cancelled: "已取消",
+  in_flight: "进行中"
+};
+const DECISION_LABELS = { approve: "通过", reject: "退回", tweak: "微调" };
+function formatEventHuman(ev){
+  const p = ev.detail || {};
+  switch(ev.title){
+    case "story_created": {
+      const src = p.external_source==="zentao" && p.external_ref ? `禅道 #${p.external_ref}` : (p.external_source||"对话/文档");
+      return { cls: "", title: "创建需求", desc: `来源：${src}` };
+    }
+    case "track_initialized":
+      return { cls: "", title: "建立交付流", desc: `起始阶段：${STAGE_LABELS[p.initial_stage]||p.initial_stage||"-"} · 规范：${p.stack_profile||"-"}` };
+    case "track_dispatched":
+      return { cls: "", title: `开始${ROLE_LABELS[p.role]||p.role||"子任务"}`, desc: `由系统派发后台执行` };
+    case "stage_changed":
+      return { cls: "ok", title: `${ROLE_LABELS[p.role]||p.role||"本阶段"}完成`, desc: `推进至：${STAGE_LABELS[p.to]||p.to||"-"}` };
+    case "gate_requested":
+      return { cls: "warn", title: `发起${GATE_LABELS[p.gate_type]||p.gate_type||"人工确认"}`, desc: "等待开发者确认后继续推进" };
+    case "gate_decided": {
+      const d = DECISION_LABELS[p.decision] || p.decision || "处理";
+      return { cls: p.decision==="approve"?"ok":(p.decision==="reject"?"err":"warn"), title: `人工${d}了${GATE_LABELS[p.gate_type]||"确认"}`, desc: `渠道：${p.channel==="web"?"网页端":"终端"} · 下一阶段：${STAGE_LABELS[p.next_stage]||p.next_stage||"-"}` };
+    }
+    case "run_paused_need_human": {
+      const qs = Array.isArray(p.questions) && p.questions.length ? p.questions.join("；") : "等待补充业务确认";
+      return { cls: "warn", title: `${ROLE_LABELS[ev.actor]||ev.actor||"AI"}暂停并请求澄清`, desc: qs };
+    }
+    case "circuit_broken":
+      return { cls: "err", title: "触发自动熔断", desc: `连续失败满 ${p.consecutive_fail_count||3} 次，等待人工排查` };
+    case "circuit_reset":
+      return { cls: "ok", title: "人工解除熔断", desc: p.reason || "已清零失败计数并恢复" };
+    case "lint_exempted":
+      return { cls: "warn", title: "批准规范误报豁免", desc: `${(p.rule_codes||[]).join("、")} · 理由：${p.reason||"-"}` };
+    case "story_cancelled":
+    case "track_cancelled":
+      return { cls: "err", title: "已作废取消", desc: p.reason || "人工取消" };
+    case "track_completed":
+      return { cls: "ok", title: "交付完成", desc: "已完成提交发布流程" };
+    default:
+      return { cls: "", title: ev.title, desc: Object.keys(p).length ? JSON.stringify(p) : "" };
+  }
+}
 const VIEW_META = {
   my: { title: "我的需求", sub: "仅展示我负责的需求与待确认事项 · 点开卡片即可对照原文完成范围裁剪与确认" },
   team: { title: "团队看板", sub: "全局查看全团队前后端并行进度、契约变更对齐提醒、PR/MR 与熔断状态" },
@@ -862,7 +929,7 @@ function renderBoard(){
             ${t.rework_count?`<span class="badge b-warn">返工 ${t.rework_count}</span>`:""}
             ${t.contract_drift_pending?`<span class="badge b-warn">契约变更待前端对齐</span>`:""}
           </div>
-          <div class="track-sub">${esc(t.owner_display_name)}${t.last_model?` · ${esc(t.last_model)}`:""} · <span class="tnum">${fmtTok(t.total_tokens)} tok</span>${(t.change_repos||[]).length?` · <code>${esc(t.change_repos.join(", "))}</code>`:""}</div>
+          <div class="track-sub">${esc(t.owner_display_name)} · <span class="tnum">累计 ${fmtTok(t.total_tokens)} tok</span>${(t.change_repos||[]).length?` · <code>${esc(t.change_repos.join(", "))}</code>`:""}</div>
         </div>
         ${renderStepper(t.current_stage, t.status)}
         <div class="track-acts">
@@ -1155,36 +1222,91 @@ function renderDrawerBody(){
     </tbody></table>`; return;
   }
 
-  const tr = state.traceData; if(!tr){ body.innerHTML = `<div class="empty">正在加载执行追踪…</div>`; return; }
-  const runsHtml = tr.runs.length ? tr.runs.map(r => {
-    const tot = Math.max(1, r.total_tokens||0);
-    return `<div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:8px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-        <div><b>${esc(r.role)}</b> <span class="mono" style="color:var(--sub)">· ${esc(r.execution_id)}</span></div>
-        <span class="badge ${r.status==="succeeded"?"b-ok":(r.status==="failed"?"b-err":"b-pri")}">${esc(r.status)}</span>
-      </div>
-      <div class="stack-bar" style="height:8px">
-        <div style="width:${(r.input_tokens/tot)*100}%;background:var(--c1)"></div>
-        <div style="width:${(r.output_tokens/tot)*100}%;background:var(--c2)"></div>
-        <div style="width:${(r.cached_tokens/tot)*100}%;background:var(--c3)"></div>
-      </div>
-      <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--sub);flex-wrap:wrap;gap:6px">
-        <span>${esc(r.model_name)} · 耗时 ${fmtDur(r.duration_ms)}</span>
-        <span class="mono tnum">In ${fmtTok(r.input_tokens)} / Out ${fmtTok(r.output_tokens)} / Cache ${fmtTok(r.cached_tokens)}</span>
-      </div>
+  const tr = state.traceData; if(!tr){ body.innerHTML = `<div class="empty">正在加载进展与消耗…</div>`; return; }
+
+  // 1. Top action banner (1-second status clarity)
+  let ctaHtml = "";
+  if(track.pending_gate){
+    ctaHtml = `<div class="drawer-cta"><span><b>当前等待：</b>${esc(GATE_LABELS[track.pending_gate.gate_type]||"人工确认")} — 确认前流程会保持暂停。</span><button class="btn btn-pri btn-sm" onclick="setDrawerTab('confirm')">立即去确认</button></div>`;
+  } else if(track.status==="blocked"){
+    ctaHtml = `<div class="drawer-cta err"><span><b>已熔断暂停：</b>${esc(track.blocked_reason||"连续失败达到上限")}</span><button class="btn btn-sm" onclick="setDrawerTab('confirm')">去处理</button></div>`;
+  } else if(track.status==="completed"){
+    ctaHtml = `<div class="drawer-cta ok"><span><b>已完成交付：</b>全部阶段与确认均已闭环。</span></div>`;
+  } else if(track.status==="cancelled"){
+    ctaHtml = `<div class="drawer-cta" style="background:var(--content);color:var(--sub)"><span><b>已作废取消：</b>以下保留历史记录供回溯。</span></div>`;
+  } else {
+    ctaHtml = `<div class="drawer-cta" style="background:var(--pri-soft);color:var(--pri)"><span><b>当前阶段：</b>${esc(STAGE_LABELS[track.current_stage]||track.current_stage)}</span></div>`;
+  }
+
+  // 2. Separate subagent runs from orchestrator wrapper session
+  const subRuns = (tr.runs||[]).filter(r => r.role !== "orchestrator");
+  const orchRuns = (tr.runs||[]).filter(r => r.role === "orchestrator");
+  const subTok = subRuns.reduce((a,b) => a + (b.total_tokens||0), 0);
+  const subMs = subRuns.reduce((a,b) => a + (b.duration_ms||0), 0);
+  const orchTok = orchRuns.reduce((a,b) => a + (b.total_tokens||0), 0);
+  const stepNum = stageIndex(track.current_stage) + 1;
+
+  const kpiHtml = `<div class="mini-kpis">
+    <div class="mini-kpi"><div class="lbl">当前进度</div><div class="val tnum">第 ${stepNum} / 5 步</div><div class="sub">${esc(STAGE_LABELS[track.current_stage]||track.current_stage)}</div></div>
+    <div class="mini-kpi"><div class="lbl">子角色执行消耗</div><div class="val tnum">${fmtTok(subTok)}</div><div class="sub">${subRuns.length} 次 · 共 ${fmtDur(subMs)}</div></div>
+    <div class="mini-kpi"><div class="lbl">总指挥调度消耗</div><div class="val tnum">${fmtTok(orchTok)}</div><div class="sub">${orchRuns.length ? "主会话全程累计" : "暂无主会话数据"}</div></div>
+  </div>`;
+
+  // 3. Human-readable milestone timeline (ONLY business events, ZERO noisy RPC heartbeats!)
+  const eventsOnly = (tr.timeline||[]).filter(it => it.kind === "event");
+  const mileHtml = eventsOnly.length ? `<div class="mile-list">${eventsOnly.map(ev => {
+    const h = formatEventHuman(ev);
+    return `<div class="mile-item ${h.cls}">
+      <div class="mile-top"><b style="font-size:13px">${esc(h.title)}</b><span class="mono tnum" style="color:var(--sub);font-size:11px">${fmtTs(ev.ts)}</span></div>
+      ${h.desc ? `<div style="font-size:12px;color:var(--sub)">${esc(h.desc)}</div>` : ""}
     </div>`;
-  }).join("") : `<div class="empty">暂无子角色执行记录</div>`;
-  const tlHtml = tr.timeline.length ? tr.timeline.map(it => {
-    const cls = (it.status==="error"||it.status==="forbidden")?"err":(it.status==="warn"?"warn":(it.status==="ok"?"ok":"info"));
-    return `<div class="tl-item ${cls}">
-      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span class="badge">${it.kind==="tool_call"?"MCP工具":"事件"}</span><code>${esc(it.title)}</code><span style="color:var(--sub)">${esc(it.actor)}</span>${it.error_code?`<span class="badge b-err mono">${esc(it.error_code)}</span>`:""}${it.duration_ms!=null?`<span class="mono" style="color:var(--sub)">${it.duration_ms}ms</span>`:""}</div>
-        <span class="mono tnum" style="color:var(--sub)">${fmtTs(it.ts)}</span>
-      </div>
-      ${it.detail && Object.keys(it.detail).length ? `<div class="mono" style="color:var(--sub);word-break:break-all">${esc(JSON.stringify(it.detail))}</div>` : ""}
-    </div>`;
-  }).join("") : `<div class="empty">暂无流水</div>`;
-  body.innerHTML = `<div style="font-size:12px;font-weight:600">子角色与主控执行记录 (${tr.runs.length})</div>${runsHtml}<div style="font-size:12px;font-weight:600;margin-top:6px">实时事件与工具调用流水</div>${tlHtml}`;
+  }).join("")}</div>` : `<div class="empty">暂无关键进展记录</div>`;
+
+  // 4. Clean grouped AI usage summary (with legend!)
+  const allRuns = [...subRuns, ...orchRuns];
+  const runsHtml = allRuns.length ? `<div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:12px">
+    ${allRuns.map(r => {
+      const tot = Math.max(1, r.total_tokens||0);
+      const isOrch = r.role === "orchestrator";
+      return `<div style="display:flex;flex-direction:column;gap:5px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <b>${esc(ROLE_LABELS[r.role]||r.role)}</b>
+            <span class="badge">${esc(r.model_name)}</span>
+            ${isOrch ? `<span class="badge b-pri">主会话累计</span>` : `<span class="badge ${r.status==="succeeded"?"b-ok":(r.status==="failed"?"b-err":"")}">${esc(STATUS_LABELS[r.status]||r.status)}</span>`}
+          </div>
+          <span class="mono tnum" style="font-size:12px;color:var(--sub)">${isOrch ? fmtTok(r.total_tokens)+" tok" : `${fmtTok(r.total_tokens)} tok · ${fmtDur(r.duration_ms)}`}</span>
+        </div>
+        <div class="stack-bar" style="height:8px">
+          <div style="width:${(r.input_tokens/tot)*100}%;background:var(--c1)" title="输入 ${r.input_tokens.toLocaleString()}"></div>
+          <div style="width:${(r.output_tokens/tot)*100}%;background:var(--c2)" title="输出 ${r.output_tokens.toLocaleString()}"></div>
+          <div style="width:${(r.cached_tokens/tot)*100}%;background:var(--c3)" title="缓存命中 ${r.cached_tokens.toLocaleString()}"></div>
+        </div>
+        <div class="tnum" style="font-size:11px;color:var(--sub)">输入 ${fmtTok(r.input_tokens)} · 输出 ${fmtTok(r.output_tokens)} · 缓存 ${fmtTok(r.cached_tokens)}</div>
+      </div>`;
+    }).join("")}
+    <div class="legend" style="padding-top:8px"><span><span class="lg-dot" style="background:var(--c1)"></span>输入 Token</span><span><span class="lg-dot" style="background:var(--c2)"></span>输出 Token</span><span><span class="lg-dot" style="background:var(--c3)"></span>缓存命中</span></div>
+  </div>` : `<div class="empty">暂无 AI 执行记录</div>`;
+
+  // 5. Raw MCP tool logs tucked inside a collapsed <details> (for platform debugging ONLY!)
+  const toolCalls = (tr.timeline||[]).filter(it => it.kind === "tool_call");
+  const dbgHtml = toolCalls.length ? `<details class="dbg">
+    <summary>查看底层 MCP 调用日志（仅排障用 · ${toolCalls.length} 条）</summary>
+    <div style="display:flex;flex-direction:column;gap:6px">
+      ${toolCalls.map(it => {
+        const cls = (it.status==="error"||it.status==="forbidden")?"err":(it.status==="ok"?"ok":"info");
+        return `<div class="tl-item ${cls}">
+          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><code>${esc(it.title)}</code><span style="color:var(--sub)">${esc(it.actor)}</span>${it.error_code?`<span class="badge b-err mono">${esc(it.error_code)}</span>`:""}${it.duration_ms!=null?`<span class="mono" style="color:var(--sub)">${it.duration_ms}ms</span>`:""}</div>
+            <span class="mono tnum" style="color:var(--sub)">${fmtTs(it.ts)}</span>
+          </div>
+          ${it.detail && Object.keys(it.detail).length ? `<div class="mono" style="color:var(--sub);word-break:break-all">${esc(JSON.stringify(it.detail))}</div>` : ""}
+        </div>`;
+      }).join("")}
+    </div>
+  </details>` : "";
+
+  body.innerHTML = `${ctaHtml}${kpiHtml}<div style="font-size:13px;font-weight:600">需求进展时间线</div>${mileHtml}<div style="font-size:13px;font-weight:600">AI 消耗明细</div>${runsHtml}${dbgHtml}`;
 }
 
 async function submitGateDecision(decision){
