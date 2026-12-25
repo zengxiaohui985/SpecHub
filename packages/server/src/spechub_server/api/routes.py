@@ -1,0 +1,1846 @@
+"""FastAPI `/api/v1` endpoints implementing SpecHub's full referee logic."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import desc, func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from spechub_server.auth import (
+    generate_run_token,
+    generate_user_key,
+    get_current_user,
+    sha256_hex,
+)
+from spechub_server.config import settings
+from spechub_server.db import get_db
+from spechub_server.models import (
+    Artifact,
+    Event,
+    Gate,
+    Project,
+    Run,
+    SpecFinding,
+    Story,
+    ToolCall,
+    Track,
+    User,
+    utcnow,
+)
+from spechub_server.schemas import (
+    ArtifactUploadReq,
+    ContractPublishCallbackReq,
+    CreateProjectReq,
+    CreateUserReq,
+    DispatchReq,
+    GateConfirmReq,
+    GateRequestReq,
+    GitMetaPatchReq,
+    LintSyncReq,
+    RecordRunReq,
+    SpecAckReq,
+    TaskInitReq,
+    ToolCallBatchReq,
+    UpdateUserReq,
+    UserEventReq,
+    VerifyTokenReq,
+)
+from spechub_server.services.event_log import append_event
+from spechub_server.services.gate_waiter import gate_waiter
+from spechub_server.services.state_machine import (
+    STAGE_TO_PHASE,
+    DomainError,
+    check_can_dispatch,
+    check_can_request_gate,
+    resolve_gate_decision,
+    resolve_record_next_stage,
+)
+
+router = APIRouter(prefix="/api/v1")
+
+FORBIDDEN_CODE_EXTS = (".java", ".kt", ".py", ".ts", ".tsx", ".js", ".jsx", ".vue", ".go", ".rs")
+
+
+def _uuid(val: str, field_name: str = "id") -> uuid.UUID:
+    try:
+        return uuid.UUID(val)
+    except ValueError:
+        raise DomainError("INVALID_UUID", f"字段 {field_name} 不是合法的 UUID: {val}") from None
+
+
+def _check_cas(track: Track, expected_version: int) -> None:
+    if track.version != expected_version:
+        raise DomainError(
+            "VERSION_CONFLICT",
+            f"版本冲突：期望 version={expected_version}，服务端实际 version={track.version}。请先调用 task_inspect 对齐最新状态。",
+            {"expected_version": expected_version, "actual_version": track.version},
+            status_code=409,
+        )
+
+
+@router.get("/health")
+async def health() -> dict[str, Any]:
+    return {"ok": True, "data": {"service": "spechub-server", "auth_mode": settings.auth_mode}}
+
+
+@router.get("/me")
+async def get_me(user: User = Depends(get_current_user)) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "data": {
+            "user_id": str(user.id),
+            "username": user.username,
+            "display_name": user.display_name,
+            "allowed_gates": user.allowed_gates,
+            "is_admin": user.is_admin,
+        },
+    }
+
+
+# ==================== ADMIN & PROJECTS ====================
+
+
+@router.get("/admin/users")
+async def list_users(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    if not user.is_admin:
+        raise DomainError("ROLE_FORBIDDEN", "需要管理员权限。", status_code=403)
+    rows = (await db.execute(select(User).order_by(User.created_at))).scalars().all()
+    return {
+        "ok": True,
+        "data": [
+            {
+                "user_id": str(u.id),
+                "username": u.username,
+                "display_name": u.display_name,
+                "key_prefix": u.key_prefix,
+                "allowed_gates": u.allowed_gates,
+                "is_admin": u.is_admin,
+                "status": u.status,
+                "created_at": u.created_at.isoformat(),
+            }
+            for u in rows
+        ],
+    }
+
+
+@router.post("/admin/users")
+async def create_user(
+    req: CreateUserReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not user.is_admin:
+        raise DomainError("ROLE_FORBIDDEN", "需要管理员权限。", status_code=403)
+    raw_key, k_hash, k_prefix = generate_user_key()
+    new_u = User(
+        username=req.username,
+        display_name=req.display_name,
+        key_hash=k_hash,
+        key_prefix=k_prefix,
+        allowed_gates=req.allowed_gates,
+        is_admin=req.is_admin,
+        status="active",
+    )
+    db.add(new_u)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise DomainError("USER_EXISTS", f"用户名 {req.username} 已存在。", status_code=409) from None
+    return {
+        "ok": True,
+        "data": {
+            "user_id": str(new_u.id),
+            "username": new_u.username,
+            "display_name": new_u.display_name,
+            "issued_key": raw_key,  # Shown only once!
+            "key_prefix": k_prefix,
+        },
+    }
+
+
+@router.patch("/admin/users/{user_id}")
+async def update_user(
+    user_id: str,
+    req: UpdateUserReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not user.is_admin:
+        raise DomainError("ROLE_FORBIDDEN", "需要管理员权限。", status_code=403)
+    target = (await db.execute(select(User).where(User.id == _uuid(user_id)))).scalar_one_or_none()
+    if not target:
+        raise DomainError("NOT_FOUND", "用户不存在。", status_code=404)
+    issued_key = None
+    if req.display_name is not None:
+        target.display_name = req.display_name
+    if req.allowed_gates is not None:
+        target.allowed_gates = req.allowed_gates
+    if req.status is not None:
+        target.status = req.status
+    if req.reset_key:
+        issued_key, target.key_hash, target.key_prefix = generate_user_key()
+    await db.commit()
+    return {
+        "ok": True,
+        "data": {
+            "user_id": str(target.id),
+            "status": target.status,
+            "key_prefix": target.key_prefix,
+            "issued_key": issued_key,
+        },
+    }
+
+
+@router.get("/projects")
+async def list_projects(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)) -> dict[str, Any]:
+    rows = (await db.execute(select(Project).order_by(Project.project_key))).scalars().all()
+    return {
+        "ok": True,
+        "data": [
+            {
+                "project_id": str(p.id),
+                "project_key": p.project_key,
+                "name": p.name,
+                "repos_registry": p.repos_registry,
+                "default_profiles": p.default_profiles,
+            }
+            for p in rows
+        ],
+    }
+
+
+@router.post("/projects")
+async def upsert_project(
+    req: CreateProjectReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    proj = (await db.execute(select(Project).where(Project.project_key == req.project_key))).scalar_one_or_none()
+    if proj is None:
+        proj = Project(
+            project_key=req.project_key,
+            name=req.name,
+            repos_registry=req.repos_registry,
+            default_profiles=req.default_profiles,
+        )
+        db.add(proj)
+    else:
+        proj.name = req.name
+        proj.repos_registry = req.repos_registry
+        proj.default_profiles = req.default_profiles
+    await db.commit()
+    return {"ok": True, "data": {"project_id": str(proj.id), "project_key": proj.project_key}}
+
+
+# ==================== STORY & TRACK LIFECYCLE ====================
+
+
+async def _generate_story_key(db: AsyncSession, external_source: str, external_ref: str | None) -> str:
+    if external_source == "zentao" and external_ref and external_ref.isdigit():
+        candidate = f"SH-{external_ref}"
+        exists = (await db.execute(select(Story.id).where(Story.story_key == candidate))).scalar_one_or_none()
+        if not exists:
+            return candidate
+    count = (await db.execute(select(func.count(Story.id)))).scalar_one()
+    today = datetime.now(timezone.utc).strftime("%Y%m%d")
+    return f"SH-{today}-{int(count) + 1:02d}"
+
+
+@router.post("/tasks/init")
+async def task_init(
+    req: TaskInitReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    proj: Project | None = None
+    if req.project_key:
+        proj = (await db.execute(select(Project).where(Project.project_key == req.project_key))).scalar_one_or_none()
+
+    track_key = req.track_key or req.track_type
+    default_profile = "vue-frontend" if req.track_type == "frontend" else "java-backend"
+    if proj and req.track_type in proj.default_profiles:
+        default_profile = proj.default_profiles[req.track_type]
+    stack_profile = req.stack_profile or default_profile
+
+    if req.story_key:
+        # Join existing Story with a new Track
+        story = (await db.execute(select(Story).where(Story.story_key == req.story_key))).scalar_one_or_none()
+        if not story:
+            raise DomainError("NOT_FOUND", f"未找到需求 {req.story_key}。", status_code=404)
+        if story.status == "cancelled":
+            raise DomainError("STORY_CANCELLED", f"需求 {req.story_key} 已作废取消。")
+        if req.figma_url and not story.figma_url:
+            story.figma_url = req.figma_url
+        # Crucial fix (Vulnerability 1): skip REQUIREMENT_RUNNING when Story requirement is already confirmed
+        init_stage = "SCOPE_CONFIRMING" if story.req_status == "confirmed" else "REQUIREMENT_RUNNING"
+    else:
+        s_key = await _generate_story_key(db, req.external_source, req.external_ref)
+        story = Story(
+            story_key=s_key,
+            project_id=proj.id if proj else None,
+            external_source=req.external_source,
+            external_ref=req.external_ref,
+            title=req.title or (f"需求-{req.external_ref}" if req.external_ref else s_key),
+            req_status="draft",
+            figma_url=req.figma_url,
+            created_by=user.id,
+        )
+        db.add(story)
+        await db.flush()
+        init_stage = "REQUIREMENT_RUNNING"
+        await append_event(
+            db,
+            story_id=story.id,
+            track_id=None,
+            event_type="story_created",
+            actor=user.username,
+            payload={"story_key": story.story_key, "external_source": story.external_source, "external_ref": story.external_ref},
+        )
+
+    existing_track = (
+        await db.execute(select(Track).where(Track.story_id == story.id, Track.track_key == track_key))
+    ).scalar_one_or_none()
+    if existing_track:
+        raise DomainError(
+            "TRACK_ALREADY_EXISTS",
+            f"需求 {story.story_key} 下已存在名为 {track_key} 的交付流，请使用 task_inspect 查看或指定不同的 track_key。",
+            {"track_id": str(existing_track.id)},
+            status_code=409,
+        )
+
+    track = Track(
+        story_id=story.id,
+        track_key=track_key,
+        track_type=req.track_type,
+        stack_profile=stack_profile,
+        flow_profile=req.flow_profile,
+        owner_id=user.id,
+        current_stage=init_stage,
+        status="active",
+        version=1,
+        synced_contract_version=story.api_contract_version if req.track_type == "frontend" else 0,
+        workspace_hint=req.workspace_hint,
+    )
+    db.add(track)
+    await db.flush()
+    await append_event(
+        db,
+        story_id=story.id,
+        track_id=track.id,
+        event_type="track_initialized",
+        actor=user.username,
+        payload={"track_key": track_key, "initial_stage": init_stage, "stack_profile": stack_profile},
+    )
+    await db.commit()
+
+    return {
+        "ok": True,
+        "data": {
+            "story_id": str(story.id),
+            "story_key": story.story_key,
+            "story_title": story.title,
+            "req_status": story.req_status,
+            "track_id": str(track.id),
+            "track_key": track.track_key,
+            "track_type": track.track_type,
+            "stack_profile": track.stack_profile,
+            "current_stage": track.current_stage,
+            "version": track.version,
+        },
+    }
+
+
+async def _serialize_track_inspection(db: AsyncSession, story: Story, track: Track) -> dict[str, Any]:
+    active_run = (
+        await db.execute(select(Run).where(Run.track_id == track.id, Run.status == "in_flight"))
+    ).scalar_one_or_none()
+    pending_gate = (
+        await db.execute(select(Gate).where(Gate.track_id == track.id, Gate.status == "pending"))
+    ).scalar_one_or_none()
+    open_blockers = (
+        await db.execute(
+            select(func.count(SpecFinding.id)).where(
+                SpecFinding.track_id == track.id,
+                SpecFinding.status == "open",
+                SpecFinding.severity == "blocker",
+            )
+        )
+    ).scalar_one()
+
+    contract_drift_pending = (
+        track.track_type == "frontend"
+        and track.synced_contract_version < story.api_contract_version
+        and bool(story.api_drift_summary)
+    )
+
+    return {
+        "story": {
+            "story_id": str(story.id),
+            "story_key": story.story_key,
+            "title": story.title,
+            "external_source": story.external_source,
+            "external_ref": story.external_ref,
+            "req_status": story.req_status,
+            "req_snapshot_sha": story.req_snapshot_sha,
+            "figma_url": story.figma_url,
+            "api_contract_status": story.api_contract_status,
+            "api_target_group": story.api_target_group,
+            "api_refs": story.api_refs,
+            "api_contract_version": story.api_contract_version,
+            "api_drift_summary": story.api_drift_summary,
+            "status": story.status,
+        },
+        "track": {
+            "track_id": str(track.id),
+            "track_key": track.track_key,
+            "track_type": track.track_type,
+            "stack_profile": track.stack_profile,
+            "flow_profile": track.flow_profile,
+            "current_stage": track.current_stage,
+            "phase": STAGE_TO_PHASE.get(track.current_stage, "unknown"),
+            "status": track.status,
+            "blocked_reason": track.blocked_reason,
+            "version": track.version,
+            "change_repos": track.change_repos,
+            "reference_repos": track.reference_repos,
+            "target_branch": track.target_branch,
+            "design_snapshot_sha": track.design_snapshot_sha,
+            "code_tree_sha": track.code_tree_sha,
+            "synced_contract_version": track.synced_contract_version,
+            "contract_drift_pending": contract_drift_pending,
+            "rework_count": track.rework_count,
+            "consecutive_fail_count": track.consecutive_fail_count,
+            "mr_links": track.mr_links,
+        },
+        "active_run": (
+            {
+                "run_id": str(active_run.id),
+                "role": active_run.role,
+                "execution_id": active_run.execution_id,
+                "engine": active_run.engine,
+                "engine_session_id": active_run.engine_session_id,
+                "spec_bundle_id": active_run.spec_bundle_id,
+                "spec_acknowledged": active_run.spec_ack_at is not None,
+                "loaded_rule_codes": active_run.loaded_rule_codes,
+            }
+            if active_run
+            else None
+        ),
+        "pending_gate": (
+            {
+                "gate_id": str(pending_gate.id),
+                "gate_type": pending_gate.gate_type,
+                "summary": pending_gate.summary,
+                "payload": pending_gate.payload,
+                "payload_sha256": pending_gate.payload_sha256,
+            }
+            if pending_gate
+            else None
+        ),
+        "open_lint_blockers": int(open_blockers),
+    }
+
+
+@router.get("/tracks/{track_id}")
+async def inspect_track(
+    track_id: str,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
+    if not track:
+        raise DomainError("NOT_FOUND", f"未找到 Track: {track_id}", status_code=404)
+    story = (await db.execute(select(Story).where(Story.id == track.story_id))).scalar_one()
+    return {"ok": True, "data": await _serialize_track_inspection(db, story, track)}
+
+
+@router.get("/stories/{story_key}")
+async def inspect_story(
+    story_key: str,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    story = (await db.execute(select(Story).where(Story.story_key == story_key))).scalar_one_or_none()
+    if not story:
+        raise DomainError("NOT_FOUND", f"未找到需求: {story_key}", status_code=404)
+    tracks = (await db.execute(select(Track).where(Track.story_id == story.id).order_by(Track.created_at))).scalars().all()
+    items = [await _serialize_track_inspection(db, story, t) for t in tracks]
+    return {"ok": True, "data": {"story_key": story.story_key, "tracks": items}}
+
+
+@router.post("/tracks/{track_id}/dispatch")
+async def dispatch_role(
+    track_id: str,
+    req: DispatchReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
+    if not track:
+        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+
+    _check_cas(track, req.expected_version)
+    check_can_dispatch(track.current_stage, track.status, req.role)
+
+    inflight = (
+        await db.execute(select(Run).where(Run.track_id == track.id, Run.status == "in_flight"))
+    ).scalar_one_or_none()
+    if inflight:
+        raise DomainError(
+            "TRACK_ALREADY_IN_FLIGHT",
+            f"当前 Track 已有在途运行角色 ({inflight.role}, execution_id={inflight.execution_id})，禁止并发重复派发。",
+            {"active_run_id": str(inflight.id), "execution_id": inflight.execution_id},
+            status_code=409,
+        )
+
+    prev_run = (
+        await db.execute(
+            select(Run)
+            .where(Run.track_id == track.id, Run.role == req.role, Run.engine == req.engine)
+            .order_by(desc(Run.started_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    raw_token = generate_run_token()
+    exec_id = f"exec_{uuid.uuid4().hex[:12]}"
+    bundle_id = req.spec_bundle_id or f"bundle_{track.stack_profile}_{req.role}"
+
+    run = Run(
+        story_id=track.story_id,
+        track_id=track.id,
+        role=req.role,
+        engine=req.engine,
+        engine_session_id=req.engine_session_id,
+        execution_id=exec_id,
+        run_token_hash=sha256_hex(raw_token),
+        spec_bundle_id=bundle_id,
+        status="in_flight",
+        inherited_from=prev_run.id if prev_run else None,
+        input_scope=req.scope,
+    )
+    track.version += 1
+    db.add(run)
+    await db.flush()
+    await append_event(
+        db,
+        story_id=track.story_id,
+        track_id=track.id,
+        event_type="track_dispatched",
+        actor=user.username,
+        payload={"run_id": str(run.id), "role": req.role, "execution_id": exec_id, "engine": req.engine},
+    )
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise DomainError("TRACK_ALREADY_IN_FLIGHT", "并发冲突：已有在途 Run。", status_code=409) from None
+
+    return {
+        "ok": True,
+        "data": {
+            "run_id": str(run.id),
+            "execution_id": exec_id,
+            "run_token": raw_token,
+            "spec_bundle_id": bundle_id,
+            "resume_engine_session_id": prev_run.engine_session_id if prev_run else None,
+            "track_version": track.version,
+        },
+    }
+
+
+@router.post("/runs/verify-token")
+async def verify_run_token(
+    req: VerifyTokenReq,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    t_hash = sha256_hex(req.run_token)
+    run = (await db.execute(select(Run).where(Run.run_token_hash == t_hash))).scalar_one_or_none()
+    if not run:
+        raise DomainError("RUN_TOKEN_INVALID", "无效的 run_token。", status_code=401)
+    if run.status != "in_flight":
+        raise DomainError(
+            "RUN_NOT_IN_FLIGHT",
+            f"该 run_token 对应的执行已结束 (status={run.status})，不可继续调用子角色工具。",
+            status_code=403,
+        )
+    track = (await db.execute(select(Track).where(Track.id == run.track_id))).scalar_one()
+    story = (await db.execute(select(Story).where(Story.id == run.story_id))).scalar_one()
+    return {
+        "ok": True,
+        "data": {
+            "run_id": str(run.id),
+            "story_id": str(story.id),
+            "story_key": story.story_key,
+            "external_source": story.external_source,
+            "external_ref": story.external_ref,
+            "track_id": str(track.id),
+            "track_key": track.track_key,
+            "stack_profile": track.stack_profile,
+            "current_stage": track.current_stage,
+            "role": run.role,
+            "execution_id": run.execution_id,
+            "spec_bundle_id": run.spec_bundle_id,
+            "spec_acknowledged": run.spec_ack_at is not None,
+            "loaded_rule_codes": run.loaded_rule_codes,
+            "change_repos": track.change_repos,
+            "reference_repos": track.reference_repos,
+            "target_branch": track.target_branch,
+            "code_tree_sha": track.code_tree_sha,
+        },
+    }
+
+
+@router.post("/runs/{run_id}/spec-ack")
+async def acknowledge_spec(
+    run_id: str,
+    req: SpecAckReq,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    run = (await db.execute(select(Run).where(Run.id == _uuid(run_id, "run_id")))).scalar_one_or_none()
+    if not run or run.status != "in_flight":
+        raise DomainError("RUN_NOT_IN_FLIGHT", "Run 不存在或已结束。")
+    if run.spec_ack_at is None:
+        run.spec_ack_at = utcnow()
+    merged = list(dict.fromkeys([*(run.loaded_rule_codes or []), *req.rule_codes]))
+    run.loaded_rule_codes = merged
+    await db.commit()
+    return {"ok": True, "data": {"run_id": str(run.id), "spec_acknowledged": True, "loaded_rule_codes": merged}}
+
+
+@router.post("/tracks/{track_id}/lint-sync")
+async def sync_lint_findings(
+    track_id: str,
+    req: LintSyncReq,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    t_uuid = _uuid(track_id, "track_id")
+    r_uuid = _uuid(req.run_id, "run_id")
+    track = (await db.execute(select(Track).where(Track.id == t_uuid))).scalar_one_or_none()
+    run = (await db.execute(select(Run).where(Run.id == r_uuid))).scalar_one_or_none()
+    if not track or not run:
+        raise DomainError("NOT_FOUND", "Track 或 Run 不存在。", status_code=404)
+
+    if req.triggered_rule_codes:
+        run.loaded_rule_codes = list(dict.fromkeys([*(run.loaded_rule_codes or []), *req.triggered_rule_codes]))
+
+    existing_rows = (await db.execute(select(SpecFinding).where(SpecFinding.track_id == t_uuid))).scalars().all()
+    by_fp = {row.finding_fingerprint: row for row in existing_rows}
+    incoming_fps = {item.finding_fingerprint for item in req.findings}
+
+    # 1. Findings that disappeared in this scan become 'fixed' (exempted ones stay exempted)
+    for fp, row in by_fp.items():
+        if fp not in incoming_fps and row.status == "open":
+            row.status = "fixed"
+            row.resolved_in_run_id = r_uuid
+
+    # 2. Upsert incoming findings (preserve human-approved 'exempted' status!)
+    for item in req.findings:
+        existing = by_fp.get(item.finding_fingerprint)
+        if existing is None:
+            new_f = SpecFinding(
+                story_id=track.story_id,
+                track_id=t_uuid,
+                run_id=r_uuid,
+                finding_fingerprint=item.finding_fingerprint,
+                pack_name=item.pack_name,
+                rule_code=item.rule_code,
+                rule_title=item.rule_title,
+                severity=item.severity,
+                file_path=item.file_path,
+                line_no=item.line_no,
+                message=item.message,
+                status="open",
+            )
+            db.add(new_f)
+            by_fp[item.finding_fingerprint] = new_f
+        elif existing.status == "fixed":
+            existing.status = "open"
+            existing.resolved_in_run_id = None
+            existing.line_no = item.line_no
+            existing.message = item.message
+
+    await db.commit()
+
+    open_list = []
+    exempted_list = []
+    active_blockers = 0
+    for row in by_fp.values():
+        if row.status == "open":
+            if row.severity == "blocker":
+                active_blockers += 1
+            open_list.append(
+                {
+                    "finding_id": str(row.id),
+                    "pack_name": row.pack_name,
+                    "rule_code": row.rule_code,
+                    "severity": row.severity,
+                    "file_path": row.file_path,
+                    "line_no": row.line_no,
+                    "message": row.message,
+                    "status": row.status,
+                }
+            )
+        elif row.status == "exempted":
+            exempted_list.append(
+                {
+                    "finding_id": str(row.id),
+                    "rule_code": row.rule_code,
+                    "file_path": row.file_path,
+                    "status": "exempted",
+                    "exemption_reason": row.exemption_reason,
+                }
+            )
+
+    return {
+        "ok": True,
+        "data": {
+            "active_blocker_count": active_blockers,
+            "exempted_count": len(exempted_list),
+            "open_findings": open_list,
+            "exempted_findings": exempted_list,
+        },
+    }
+
+
+def _validate_spec_compliance(
+    loaded_rules: list[str],
+    compliance_items: list[dict[str, Any]],
+    open_finding_rules: set[str],
+    exempted_rules: set[str],
+    changed_files: list[str] | None,
+) -> None:
+    by_code = {item.get("rule_code"): item for item in compliance_items if isinstance(item, dict)}
+    missing = [code for code in loaded_rules if code not in by_code and code not in exempted_rules]
+    if missing:
+        raise DomainError(
+            "SELF_CHECK_INCOMPLETE",
+            f"第 3 道规范对账未通过：以下已加载规则缺少 spec_compliance 自检结论: {missing}",
+            {"missing_rule_codes": missing},
+        )
+
+    changed_set = set(changed_files) if changed_files is not None else None
+    for code, item in by_code.items():
+        st = item.get("status")
+        if st == "compliant":
+            if code in open_finding_rules:
+                raise DomainError(
+                    "SELF_CHECK_CONTRADICTED",
+                    f"规则 {code} 在 spec_lint 机器扫描中仍存在未决违规，自检表禁止谎报为 compliant！",
+                    {"contradicted_rule": code},
+                )
+            ev = item.get("evidence") or []
+            if not isinstance(ev, list) or not ev:
+                raise DomainError(
+                    "SELF_CHECK_INCOMPLETE",
+                    f"规则 {code} 标记为 compliant 时必须提供非空 evidence (包含本次改动文件与行号)。",
+                )
+            for e in ev:
+                f_path = e.get("file") if isinstance(e, dict) else None
+                line = e.get("line") if isinstance(e, dict) else None
+                if not f_path or not isinstance(line, int) or line < 1:
+                    raise DomainError(
+                        "SELF_CHECK_INCOMPLETE",
+                        f"规则 {code} 的 evidence 格式无效，必须包含真实 file 与正整数 line。",
+                    )
+                if changed_set is not None and f_path not in changed_set:
+                    raise DomainError(
+                        "SELF_CHECK_INCOMPLETE",
+                        f"规则 {code} 提供的证据文件 {f_path} 不在本次实际改动文件列表中，禁止用未改动历史文件凑数！",
+                    )
+        elif st == "not_applicable":
+            reason = str(item.get("reason") or "").strip()
+            if len(reason) < 4 or reason in ("略", "无", "不适用"):
+                raise DomainError(
+                    "SELF_CHECK_INCOMPLETE",
+                    f"规则 {code} 标记为 not_applicable 时必须填写具体不适用原因（不少于4个字，禁填‘略/无’）。",
+                )
+        elif st == "exempted":
+            if code not in exempted_rules:
+                raise DomainError(
+                    "ROLE_FORBIDDEN",
+                    f"规则 {code} 尚未获得开发者人工批准豁免，子角色无权自行标记 exempted！",
+                )
+        else:
+            raise DomainError("SELF_CHECK_INCOMPLETE", f"规则 {code} 的自检状态无效: {st}")
+
+
+@router.post("/tracks/{track_id}/record")
+async def record_run(
+    track_id: str,
+    req: RecordRunReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
+    if not track:
+        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    _check_cas(track, req.expected_version)
+
+    run = (await db.execute(select(Run).where(Run.id == _uuid(req.run_id, "run_id"), Run.track_id == track.id))).scalar_one_or_none()
+    if not run:
+        raise DomainError("NOT_FOUND", "Run 不存在。", status_code=404)
+    if run.execution_id != req.execution_id:
+        raise DomainError("EXECUTION_MISMATCH", "execution_id 与 run_id 不匹配。")
+    if run.status != "in_flight":
+        raise DomainError("EXECUTION_CONSUMED", f"execution_id={req.execution_id} 已消费，禁止重复提交。", status_code=409)
+
+    # Record usage metrics
+    if req.engine_session_id:
+        run.engine_session_id = req.engine_session_id
+    run.model_name = req.model_name
+    run.input_tokens = req.input_tokens
+    run.output_tokens = req.output_tokens
+    run.cached_tokens = req.cached_tokens
+    run.total_tokens = req.total_tokens or (req.input_tokens + req.output_tokens)
+    run.usage_source = req.usage_source
+    run.usage_detail = req.usage_detail
+    run.duration_ms = req.duration_ms
+    run.output_json = req.result_json
+    run.finished_at = utcnow()
+
+    prev_stage = track.current_stage
+
+    # Case 1: Ambiguity / proactive human clarification (NEVER counts as failure!)
+    if req.outcome == "need_human":
+        run.status = "succeeded"
+        track.version += 1
+        await append_event(
+            db,
+            story_id=track.story_id,
+            track_id=track.id,
+            event_type="run_paused_need_human",
+            actor=run.role,
+            payload={"run_id": str(run.id), "questions": req.result_json.get("questions", [])},
+        )
+        await db.commit()
+        return {
+            "ok": True,
+            "data": {
+                "accepted": True,
+                "previous_stage": prev_stage,
+                "next_stage": track.current_stage,
+                "track_status": track.status,
+                "version": track.version,
+                "consecutive_fail_count": track.consecutive_fail_count,
+            },
+        }
+
+    # Case 2: Execution failure -> increment consecutive_fail_count & trip circuit breaker at 3
+    if req.outcome == "failed":
+        run.status = "failed"
+        track.consecutive_fail_count += 1
+        track.version += 1
+        tripped = track.consecutive_fail_count >= settings.max_consecutive_failures
+        if tripped:
+            track.status = "blocked"
+            track.blocked_reason = f"连续失败满 {track.consecutive_fail_count} 次触发自动熔断"
+            await append_event(
+                db,
+                story_id=track.story_id,
+                track_id=track.id,
+                event_type="circuit_broken",
+                actor="system",
+                payload={"consecutive_fail_count": track.consecutive_fail_count, "run_id": str(run.id)},
+            )
+        await db.commit()
+        if tripped:
+            raise DomainError(
+                "CIRCUIT_BREAKER_TRIPPED",
+                f"连续失败已满 {track.consecutive_fail_count} 次，系统已自动熔断暂停（status=blocked），请开发者介入排查。",
+                {"consecutive_fail_count": track.consecutive_fail_count, "version": track.version},
+            )
+        return {
+            "ok": True,
+            "data": {
+                "accepted": False,
+                "previous_stage": prev_stage,
+                "next_stage": track.current_stage,
+                "track_status": track.status,
+                "version": track.version,
+                "consecutive_fail_count": track.consecutive_fail_count,
+            },
+        }
+
+    # Case 3: outcome == "succeeded" -> run compliance gates for development / tweak
+    if run.role == "development":
+        if run.spec_ack_at is None:
+            raise DomainError("SPEC_NOT_LOADED", "开发角色尚未完成规范领取确认，禁止提交结果。")
+
+        findings = (await db.execute(select(SpecFinding).where(SpecFinding.track_id == track.id))).scalars().all()
+        open_blockers = [f for f in findings if f.status == "open" and f.severity == "blocker"]
+        if open_blockers:
+            raise DomainError(
+                "LINT_BLOCKERS_OPEN",
+                f"仍存在 {len(open_blockers)} 个未解决且未获人工豁免的 blocker 级规范违规，禁止进入下一阶段。",
+                {"blocker_rules": [f.rule_code for f in open_blockers]},
+            )
+        open_rule_codes = {f.rule_code for f in findings if f.status == "open"}
+        exempted_rule_codes = {f.rule_code for f in findings if f.status == "exempted"}
+        _validate_spec_compliance(
+            run.loaded_rule_codes or [],
+            req.result_json.get("spec_compliance", []),
+            open_rule_codes,
+            exempted_rule_codes,
+            req.changed_files,
+        )
+        if "code_tree_sha" in req.result_json and isinstance(req.result_json["code_tree_sha"], dict):
+            track.code_tree_sha = req.result_json["code_tree_sha"]
+
+    if "synced_contract_version" in req.result_json:
+        track.synced_contract_version = int(req.result_json["synced_contract_version"])
+
+    next_stage = resolve_record_next_stage(track.current_stage, run.role, "succeeded")
+    run.status = "succeeded"
+    track.current_stage = next_stage
+    track.consecutive_fail_count = 0
+    if next_stage == "COMPLETED":
+        track.status = "completed"
+        track.completed_at = utcnow()
+    track.version += 1
+
+    await append_event(
+        db,
+        story_id=track.story_id,
+        track_id=track.id,
+        event_type="stage_changed",
+        actor=user.username,
+        payload={"from": prev_stage, "to": next_stage, "run_id": str(run.id), "role": run.role},
+    )
+    await db.commit()
+
+    return {
+        "ok": True,
+        "data": {
+            "accepted": True,
+            "previous_stage": prev_stage,
+            "next_stage": next_stage,
+            "track_status": track.status,
+            "version": track.version,
+            "consecutive_fail_count": 0,
+            "usage_recorded": {
+                "model_name": run.model_name,
+                "total_tokens": run.total_tokens,
+                "source": run.usage_source,
+            },
+        },
+    }
+
+
+@router.patch("/tracks/{track_id}/git-meta")
+async def patch_git_meta(
+    track_id: str,
+    req: GitMetaPatchReq,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
+    if not track:
+        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    if req.target_branch is not None:
+        track.target_branch = req.target_branch
+    if req.code_tree_sha is not None:
+        track.code_tree_sha = req.code_tree_sha
+    if req.mr_links is not None:
+        track.mr_links = req.mr_links
+    await db.commit()
+    return {"ok": True, "data": {"track_id": str(track.id), "target_branch": track.target_branch, "mr_links": track.mr_links}}
+
+
+@router.post("/tracks/{track_id}/user-events")
+async def handle_user_event(
+    track_id: str,
+    req: UserEventReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
+    if not track:
+        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    _check_cas(track, req.expected_version)
+    story = (await db.execute(select(Story).where(Story.id == track.story_id))).scalar_one()
+
+    if req.action in ("cancel_story", "cancel_track"):
+        reason = str(req.payload.get("reason") or "用户取消")
+        targets = [track]
+        if req.action == "cancel_story":
+            story.status = "cancelled"
+            targets = list((await db.execute(select(Track).where(Track.story_id == story.id))).scalars().all())
+        for t in targets:
+            t.status = "cancelled"
+            t.version += 1
+            for r in (await db.execute(select(Run).where(Run.track_id == t.id, Run.status == "in_flight"))).scalars():
+                r.status = "cancelled"
+                r.finished_at = utcnow()
+            for g in (await db.execute(select(Gate).where(Gate.track_id == t.id, Gate.status == "pending"))).scalars():
+                g.status = "expired"
+        await append_event(
+            db,
+            story_id=story.id,
+            track_id=track.id,
+            event_type="story_cancelled" if req.action == "cancel_story" else "track_cancelled",
+            actor=user.username,
+            payload={"reason": reason},
+        )
+        await db.commit()
+        return {"ok": True, "data": {"status": track.status, "version": track.version}}
+
+    if req.action == "approve_lint_exemption":
+        reason = str(req.payload.get("reason") or "").strip()
+        f_ids = req.payload.get("finding_ids") or []
+        if len(reason) < 4 or not f_ids:
+            raise DomainError("INVALID_EXEMPTION", "人工批准误报豁免必须传入 finding_ids 和不少于4个字的具体理由。")
+        exempted_codes = []
+        for fid in f_ids:
+            finding = (
+                await db.execute(select(SpecFinding).where(SpecFinding.id == _uuid(fid, "finding_id"), SpecFinding.track_id == track.id))
+            ).scalar_one_or_none()
+            if not finding:
+                raise DomainError("NOT_FOUND", f"未找到违规记录: {fid}", status_code=404)
+            finding.status = "exempted"
+            finding.exemption_reason = reason
+            finding.approved_by = user.id
+            finding.approved_at = utcnow()
+            exempted_codes.append(finding.rule_code)
+        track.version += 1
+        await append_event(
+            db,
+            story_id=story.id,
+            track_id=track.id,
+            event_type="lint_exempted",
+            actor=user.username,
+            payload={"finding_ids": f_ids, "rule_codes": exempted_codes, "reason": reason},
+        )
+        await db.commit()
+        return {"ok": True, "data": {"exempted_rules": exempted_codes, "version": track.version}}
+
+    if req.action == "reset_circuit_breaker":
+        track.status = "active"
+        track.consecutive_fail_count = 0
+        track.blocked_reason = None
+        track.version += 1
+        await append_event(
+            db,
+            story_id=story.id,
+            track_id=track.id,
+            event_type="circuit_reset",
+            actor=user.username,
+            payload=req.payload,
+        )
+        await db.commit()
+        return {"ok": True, "data": {"status": "active", "version": track.version}}
+
+    if req.action == "ack_contract_sync":
+        ver = int(req.payload.get("contract_version", story.api_contract_version))
+        track.synced_contract_version = ver
+        track.version += 1
+        await append_event(
+            db,
+            story_id=story.id,
+            track_id=track.id,
+            event_type="contract_sync_acknowledged",
+            actor=user.username,
+            payload={"synced_contract_version": ver, "note": req.payload.get("note")},
+        )
+        await db.commit()
+        return {"ok": True, "data": {"synced_contract_version": ver, "version": track.version}}
+
+    if req.action == "complete_delivery":
+        # Deterministic completion after approved git_authorize gate & push/MR execution
+        gate_id = str(req.payload.get("gate_id") or "")
+        gate = (await db.execute(select(Gate).where(Gate.id == _uuid(gate_id, "gate_id"), Gate.track_id == track.id))).scalar_one_or_none()
+        if not gate or gate.gate_type != "git_authorize" or gate.status != "approved":
+            raise DomainError("GATE_NOT_APPROVED", "确认点④ (git_authorize) 尚未批准，不可标记交付完成。")
+        track.current_stage = "COMPLETED"
+        track.status = "completed"
+        track.completed_at = utcnow()
+        track.version += 1
+        other_active = (
+            await db.execute(select(func.count(Track.id)).where(Track.story_id == story.id, Track.status != "completed"))
+        ).scalar_one()
+        if int(other_active) == 0:
+            story.status = "completed"
+        await append_event(
+            db,
+            story_id=story.id,
+            track_id=track.id,
+            event_type="track_completed",
+            actor=user.username,
+            payload=req.payload,
+        )
+        await db.commit()
+        return {"ok": True, "data": {"current_stage": "COMPLETED", "status": "completed", "version": track.version}}
+
+    raise DomainError("INVALID_ACTION", f"不支持的 user_event action: {req.action}")
+
+
+# ==================== CONFIRMATION GATES ====================
+
+
+@router.post("/gates")
+async def request_gate(
+    req: GateRequestReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    track = (await db.execute(select(Track).where(Track.id == _uuid(req.track_id, "track_id")))).scalar_one_or_none()
+    if not track:
+        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    _check_cas(track, req.expected_version)
+    check_can_request_gate(track.current_stage, req.gate_type)
+
+    # Expire any prior pending gate on this track
+    for old_g in (await db.execute(select(Gate).where(Gate.track_id == track.id, Gate.status == "pending"))).scalars():
+        old_g.status = "expired"
+    await db.flush()
+
+    gate = Gate(
+        story_id=track.story_id,
+        track_id=track.id,
+        gate_type=req.gate_type,
+        status="pending",
+        summary=req.summary,
+        payload=req.payload,
+        payload_sha256=req.payload_sha256,
+    )
+    track.version += 1
+    db.add(gate)
+    await db.flush()
+    await append_event(
+        db,
+        story_id=track.story_id,
+        track_id=track.id,
+        event_type="gate_requested",
+        actor=user.username,
+        payload={"gate_id": str(gate.id), "gate_type": req.gate_type, "payload_sha256": req.payload_sha256},
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "data": {
+            "gate_id": str(gate.id),
+            "gate_type": gate.gate_type,
+            "status": "pending",
+            "track_version": track.version,
+        },
+    }
+
+
+@router.post("/gates/{gate_id}/confirm")
+async def confirm_gate(
+    gate_id: str,
+    req: GateConfirmReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    gate = (await db.execute(select(Gate).where(Gate.id == _uuid(gate_id, "gate_id")))).scalar_one_or_none()
+    if not gate:
+        raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
+    track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
+    story = (await db.execute(select(Story).where(Story.id == gate.story_id))).scalar_one()
+
+    # Idempotency: if already decided with the same decision, return existing state
+    if gate.status in ("approved", "rejected", "tweak"):
+        return {
+            "ok": True,
+            "data": {
+                "gate_id": str(gate.id),
+                "status": gate.status,
+                "decision": gate.decision,
+                "next_stage": track.current_stage,
+                "track_version": track.version,
+            },
+        }
+    if gate.status == "expired":
+        raise DomainError("GATE_EXPIRED", "该确认门禁已过期，请使用最新发起的门禁。")
+
+    if gate.gate_type not in (user.allowed_gates or []):
+        raise DomainError("ROLE_FORBIDDEN", f"当前用户无权确认门禁 {gate.gate_type}。", status_code=403)
+
+    if req.payload_sha256 != gate.payload_sha256:
+        raise DomainError(
+            "SNAPSHOT_MISMATCH",
+            "快照 SHA256 不一致！被确认的文档或代码快照在门禁发起后发生了改动，请重新核实并重新发起门禁。",
+            {"expected_sha256": gate.payload_sha256, "actual_sha256": req.payload_sha256},
+            status_code=409,
+        )
+
+    if req.decision in ("reject", "tweak") and not (req.comment or "").strip():
+        raise DomainError("COMMENT_REQUIRED", f"选择 {req.decision} 时必须填写具体意见 (comment)。")
+
+    review_passed = str(gate.payload.get("review_conclusion") or "") in ("评审通过", "approved", "passed")
+    transition = resolve_gate_decision(
+        gate.gate_type,
+        track.current_stage,
+        req.decision,
+        story_req_already_confirmed=(story.req_status == "confirmed"),
+        review_passed=review_passed,
+    )
+
+    # Apply locked metadata
+    if gate.gate_type == "confirm_design_scope" and req.decision == "approve":
+        change_repos = gate.payload.get("change_repos") or []
+        if not isinstance(change_repos, list) or not change_repos:
+            raise DomainError("INVALID_SCOPE", "确认点①必须指定至少 1 个可修改仓库 (change_repos)。")
+        track.change_repos = change_repos
+        track.reference_repos = gate.payload.get("reference_repos") or []
+        if gate.payload.get("figma_url"):
+            story.figma_url = gate.payload["figma_url"]
+        if story.req_status != "confirmed":
+            story.req_status = "confirmed"
+            story.req_snapshot_sha = gate.payload_sha256
+
+    if transition.lock_design_sha:
+        track.design_snapshot_sha = gate.payload_sha256
+    if transition.lock_code_sha and isinstance(gate.payload.get("code_tree_sha"), dict):
+        track.code_tree_sha = gate.payload["code_tree_sha"]
+    if transition.increment_rework:
+        track.rework_count += 1
+
+    if req.options:
+        gate.payload = {**(gate.payload or {}), "confirmed_options": req.options}
+
+    status_map = {"approve": "approved", "reject": "rejected", "tweak": "tweak"}
+    gate.status = status_map[req.decision]
+    gate.decision = req.decision
+    gate.comment = req.comment
+    gate.decided_by = user.id
+    gate.channel = req.channel
+    gate.decided_at = utcnow()
+
+    track.current_stage = transition.next_stage
+    track.version += 1
+
+    await append_event(
+        db,
+        story_id=story.id,
+        track_id=track.id,
+        event_type="gate_decided",
+        actor=user.username,
+        payload={
+            "gate_id": str(gate.id),
+            "gate_type": gate.gate_type,
+            "decision": req.decision,
+            "channel": req.channel,
+            "next_stage": transition.next_stage,
+        },
+    )
+    # Commit DB FIRST, then wake long-polling clients!
+    await db.commit()
+    gate_waiter.notify(str(gate.id))
+
+    return {
+        "ok": True,
+        "data": {
+            "gate_id": str(gate.id),
+            "status": gate.status,
+            "decision": gate.decision,
+            "comment": gate.comment,
+            "next_stage": track.current_stage,
+            "track_version": track.version,
+            "payload": gate.payload,
+        },
+    }
+
+
+@router.get("/gates/{gate_id}")
+async def get_or_wait_gate(
+    gate_id: str,
+    wait: int = Query(default=0, ge=0, le=120),
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    g_uuid = _uuid(gate_id, "gate_id")
+    gate = (await db.execute(select(Gate).where(Gate.id == g_uuid))).scalar_one_or_none()
+    if not gate:
+        raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
+
+    if gate.status == "pending" and wait > 0:
+        await gate_waiter.wait_for_decision(str(gate.id), float(wait))
+        db.expire_all()
+        gate = (await db.execute(select(Gate).where(Gate.id == g_uuid))).scalar_one()
+
+    track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
+    return {
+        "ok": True,
+        "data": {
+            "gate_id": str(gate.id),
+            "gate_type": gate.gate_type,
+            "status": gate.status,
+            "decision": gate.decision,
+            "comment": gate.comment,
+            "payload": gate.payload,
+            "payload_sha256": gate.payload_sha256,
+            "next_stage": track.current_stage,
+            "track_version": track.version,
+        },
+    }
+
+
+# ==================== ARTIFACTS, CONTRACTS & AUDIT ====================
+
+
+@router.post("/stories/{story_id}/artifacts")
+async def upload_artifacts(
+    story_id: str,
+    req: ArtifactUploadReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    s_uuid = _uuid(story_id, "story_id")
+    story = (await db.execute(select(Story).where(Story.id == s_uuid))).scalar_one_or_none()
+    if not story:
+        raise DomainError("NOT_FOUND", "Story 不存在。", status_code=404)
+
+    t_uuid = _uuid(req.track_id, "track_id") if req.track_id else None
+    if req.story_title and req.story_title.strip():
+        story.title = req.story_title.strip()
+
+    committed = []
+    for item in req.files:
+        lower_path = item.rel_path.lower()
+        if lower_path.endswith(FORBIDDEN_CODE_EXTS):
+            raise DomainError(
+                "SOURCE_CODE_UPLOAD_FORBIDDEN",
+                f"安全红线拦截：严禁将业务源代码文件 ({item.rel_path}) 上传至中心数据库！",
+            )
+        actual_sha = sha256_hex(item.content_text)
+        if actual_sha != item.sha256:
+            raise DomainError("ARTIFACT_SHA_MISMATCH", f"产物 {item.rel_path} 的 SHA256 校验不匹配。")
+
+        max_ver_stmt = select(func.coalesce(func.max(Artifact.version), 0)).where(
+            Artifact.story_id == s_uuid,
+            Artifact.track_id.is_(None) if t_uuid is None else Artifact.track_id == t_uuid,
+            Artifact.rel_path == item.rel_path,
+        )
+        next_ver = int((await db.execute(max_ver_stmt)).scalar_one()) + 1
+        art = Artifact(
+            story_id=s_uuid,
+            track_id=t_uuid,
+            kind=item.kind,
+            rel_path=item.rel_path,
+            version=next_ver,
+            sha256=item.sha256,
+            content_text=item.content_text,
+            uploaded_by=user.id,
+        )
+        db.add(art)
+        committed.append({"rel_path": item.rel_path, "version": next_ver, "sha256": item.sha256})
+
+    await db.commit()
+    return {"ok": True, "data": {"story_title": story.title, "committed": committed}}
+
+
+@router.get("/stories/{story_id}/artifacts/latest")
+async def get_latest_artifacts(
+    story_id: str,
+    track_id: str | None = Query(default=None),
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    s_uuid = _uuid(story_id, "story_id")
+    stmt = select(Artifact).where(Artifact.story_id == s_uuid).order_by(Artifact.rel_path, desc(Artifact.version))
+    rows = (await db.execute(stmt)).scalars().all()
+
+    seen: set[tuple[str | None, str]] = set()
+    latest = []
+    for r in rows:
+        t_str = str(r.track_id) if r.track_id else None
+        if track_id and t_str is not None and t_str != track_id:
+            continue
+        key = (t_str, r.rel_path)
+        if key in seen:
+            continue
+        seen.add(key)
+        latest.append(
+            {
+                "rel_path": r.rel_path,
+                "kind": r.kind,
+                "version": r.version,
+                "sha256": r.sha256,
+                "track_id": t_str,
+                "content_text": r.content_text,
+            }
+        )
+    return {"ok": True, "data": latest}
+
+
+@router.post("/stories/{story_id}/contracts/publish-callback")
+async def contract_publish_callback(
+    story_id: str,
+    req: ContractPublishCallbackReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    story = (await db.execute(select(Story).where(Story.id == _uuid(story_id, "story_id")))).scalar_one_or_none()
+    if not story:
+        raise DomainError("NOT_FOUND", "Story 不存在。", status_code=404)
+    gate = (await db.execute(select(Gate).where(Gate.id == _uuid(req.gate_id, "gate_id")))).scalar_one_or_none()
+    if not gate or gate.status != "approved":
+        raise DomainError("GATE_NOT_APPROVED", "关联的确认门禁未获批准，拒绝更新契约基线。")
+    expected_preview = (gate.payload or {}).get("api_preview_hash")
+    if expected_preview and expected_preview != req.preview_hash:
+        raise DomainError("SNAPSHOT_MISMATCH", "preview_hash 与门禁批准时的接口预览哈希不一致！")
+
+    story.api_contract_status = req.publish_mode
+    story.api_target_group = req.target_group
+    story.api_refs = req.api_refs
+    story.api_contract_version += 1
+    story.api_contract_hash = req.preview_hash
+    if req.drift_summary:
+        story.api_drift_summary = req.drift_summary
+
+    await append_event(
+        db,
+        story_id=story.id,
+        track_id=gate.track_id,
+        event_type="contract_published",
+        actor=user.username,
+        payload={
+            "publish_mode": req.publish_mode,
+            "api_contract_version": story.api_contract_version,
+            "drift_count": len(req.drift_summary),
+        },
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "data": {
+            "api_contract_status": story.api_contract_status,
+            "api_contract_version": story.api_contract_version,
+        },
+    }
+
+
+@router.post("/audit/tool-calls")
+async def record_tool_calls(
+    req: ToolCallBatchReq,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    for item in req.items:
+        db.add(
+            ToolCall(
+                track_id=_uuid(item.track_id) if item.track_id else None,
+                run_id=_uuid(item.run_id) if item.run_id else None,
+                tool_name=item.tool_name,
+                role=item.role,
+                status=item.status,
+                error_code=item.error_code,
+                duration_ms=item.duration_ms,
+                summary=item.summary,
+            )
+        )
+    await db.commit()
+    return {"ok": True, "data": {"recorded": len(req.items)}}
+
+
+# ==================== BOARD & METRICS ====================
+
+
+@router.get("/board/stories")
+async def board_stories(
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    stories = (await db.execute(select(Story).order_by(desc(Story.updated_at)).limit(100))).scalars().all()
+    cards = []
+    for s in stories:
+        tracks = (await db.execute(select(Track).where(Track.story_id == s.id).order_by(Track.created_at))).scalars().all()
+        cards.append(
+            {
+                "story_id": str(s.id),
+                "story_key": s.story_key,
+                "title": s.title,
+                "status": s.status,
+                "req_status": s.req_status,
+                "api_contract_status": s.api_contract_status,
+                "api_contract_version": s.api_contract_version,
+                "tracks": [
+                    {
+                        "track_id": str(t.id),
+                        "track_key": t.track_key,
+                        "track_type": t.track_type,
+                        "current_stage": t.current_stage,
+                        "status": t.status,
+                        "rework_count": t.rework_count,
+                        "mr_links": t.mr_links,
+                        "contract_drift_pending": (
+                            t.track_type == "frontend"
+                            and t.synced_contract_version < s.api_contract_version
+                            and bool(s.api_drift_summary)
+                        ),
+                    }
+                    for t in tracks
+                ],
+            }
+        )
+    return {"ok": True, "data": cards}
+
+
+def _percentile_int(values: list[int], pct: float) -> int:
+    if not values:
+        return 0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int((len(ordered) - 1) * pct)))
+    return int(ordered[idx])
+
+
+@router.get("/tracks/{track_id}/trace")
+async def track_trace(
+    track_id: str,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    t_uuid = _uuid(track_id, "track_id")
+    track = (await db.execute(select(Track).where(Track.id == t_uuid))).scalar_one_or_none()
+    if not track:
+        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    story = (await db.execute(select(Story).where(Story.id == track.story_id))).scalar_one()
+
+    runs = (await db.execute(select(Run).where(Run.track_id == t_uuid).order_by(Run.started_at))).scalars().all()
+    gates = (await db.execute(select(Gate).where(Gate.track_id == t_uuid).order_by(Gate.created_at))).scalars().all()
+    findings = (
+        await db.execute(select(SpecFinding).where(SpecFinding.track_id == t_uuid).order_by(desc(SpecFinding.created_at)))
+    ).scalars().all()
+    events = (await db.execute(select(Event).where(Event.track_id == t_uuid).order_by(Event.created_at))).scalars().all()
+    tool_calls = (
+        await db.execute(select(ToolCall).where(ToolCall.track_id == t_uuid).order_by(ToolCall.created_at))
+    ).scalars().all()
+
+    timeline: list[dict[str, Any]] = []
+    for ev in events:
+        timeline.append(
+            {
+                "ts": ev.created_at.isoformat() if ev.created_at else "",
+                "kind": "event",
+                "title": ev.event_type,
+                "actor": ev.actor,
+                "status": "warn" if ev.event_type in ("circuit_broken", "run_paused_need_human") else "info",
+                "detail": ev.payload,
+            }
+        )
+    for tc in tool_calls:
+        timeline.append(
+            {
+                "ts": tc.created_at.isoformat() if tc.created_at else "",
+                "kind": "tool_call",
+                "title": tc.tool_name,
+                "actor": tc.role,
+                "status": tc.status,
+                "error_code": tc.error_code,
+                "duration_ms": tc.duration_ms,
+                "detail": tc.summary or {},
+            }
+        )
+    timeline.sort(key=lambda x: x["ts"], reverse=True)
+
+    return {
+        "ok": True,
+        "data": {
+            "story_key": story.story_key,
+            "story_title": story.title,
+            "track_id": str(track.id),
+            "track_key": track.track_key,
+            "current_stage": track.current_stage,
+            "status": track.status,
+            "rework_count": track.rework_count,
+            "consecutive_fail_count": track.consecutive_fail_count,
+            "runs": [
+                {
+                    "run_id": str(r.id),
+                    "role": r.role,
+                    "execution_id": r.execution_id,
+                    "engine": r.engine,
+                    "engine_session_id": r.engine_session_id,
+                    "model_name": r.model_name or "unknown",
+                    "status": r.status,
+                    "input_tokens": r.input_tokens,
+                    "output_tokens": r.output_tokens,
+                    "cached_tokens": r.cached_tokens,
+                    "total_tokens": r.total_tokens,
+                    "usage_source": r.usage_source,
+                    "duration_ms": r.duration_ms,
+                    "started_at": r.started_at.isoformat() if r.started_at else None,
+                    "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+                }
+                for r in runs
+            ],
+            "gates": [
+                {
+                    "gate_id": str(g.id),
+                    "gate_type": g.gate_type,
+                    "status": g.status,
+                    "decision": g.decision,
+                    "channel": g.channel,
+                    "comment": g.comment,
+                    "summary": g.summary,
+                    "wait_ms": (
+                        int((g.decided_at - g.created_at).total_seconds() * 1000)
+                        if g.decided_at and g.created_at
+                        else None
+                    ),
+                    "created_at": g.created_at.isoformat() if g.created_at else None,
+                    "decided_at": g.decided_at.isoformat() if g.decided_at else None,
+                }
+                for g in gates
+            ],
+            "findings": [
+                {
+                    "rule_code": f.rule_code,
+                    "severity": f.severity,
+                    "status": f.status,
+                    "file_path": f.file_path,
+                    "line_no": f.line_no,
+                    "message": f.message,
+                    "exemption_reason": f.exemption_reason,
+                }
+                for f in findings
+            ],
+            "timeline": timeline[:150],
+        },
+    }
+
+
+@router.get("/metrics/overview")
+async def metrics_overview(
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    all_runs = (await db.execute(select(Run))).scalars().all()
+    all_tracks = (await db.execute(select(Track))).scalars().all()
+    all_stories_cnt = int((await db.execute(select(func.count(Story.id)))).scalar_one())
+    all_calls = (await db.execute(select(ToolCall).order_by(desc(ToolCall.created_at)).limit(5000))).scalars().all()
+    all_gates = (await db.execute(select(Gate))).scalars().all()
+    all_findings = (await db.execute(select(SpecFinding))).scalars().all()
+    need_human_events = (
+        await db.execute(select(Event).where(Event.event_type == "run_paused_need_human"))
+    ).scalars().all()
+
+    # 1. Track & Story summary
+    total_tracks = len(all_tracks)
+    completed_tracks = sum(1 for t in all_tracks if t.status == "completed")
+    active_tracks = sum(1 for t in all_tracks if t.status == "active")
+    blocked_tracks = sum(1 for t in all_tracks if t.status == "blocked")
+    first_pass_tracks = sum(1 for t in all_tracks if t.status == "completed" and t.rework_count == 0)
+
+    # 2. Model breakdown
+    by_model: dict[str, dict[str, Any]] = {}
+    for r in all_runs:
+        m = r.model_name or "unknown"
+        st = by_model.setdefault(
+            m,
+            {"model_name": m, "runs": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "total_tokens": 0, "ai_duration_ms": 0},
+        )
+        st["runs"] += 1
+        st["input_tokens"] += int(r.input_tokens or 0)
+        st["output_tokens"] += int(r.output_tokens or 0)
+        st["cached_tokens"] += int(r.cached_tokens or 0)
+        st["total_tokens"] += int(r.total_tokens or 0)
+        st["ai_duration_ms"] += int(r.duration_ms or 0)
+
+    models_list = []
+    for st in sorted(by_model.values(), key=lambda x: x["total_tokens"], reverse=True):
+        denom = st["input_tokens"] + st["cached_tokens"]
+        st["cache_hit_rate"] = round(st["cached_tokens"] / denom, 4) if denom > 0 else 0.0
+        st["avg_duration_ms"] = int(st["ai_duration_ms"] / st["runs"]) if st["runs"] else 0
+        models_list.append(st)
+
+    # 3. Role / stage breakdown
+    need_human_by_role: dict[str, int] = {}
+    for ev in need_human_events:
+        need_human_by_role[ev.actor] = need_human_by_role.get(ev.actor, 0) + 1
+
+    by_role: dict[str, dict[str, Any]] = {}
+    for r in all_runs:
+        rs = by_role.setdefault(
+            r.role,
+            {
+                "role": r.role,
+                "runs": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "in_flight": 0,
+                "total_tokens": 0,
+                "total_duration_ms": 0,
+                "duration_samples": 0,
+                "need_human_count": need_human_by_role.get(r.role, 0),
+            },
+        )
+        rs["runs"] += 1
+        if r.status in ("succeeded", "failed", "in_flight"):
+            rs[r.status] += 1
+        rs["total_tokens"] += int(r.total_tokens or 0)
+        if r.duration_ms is not None:
+            rs["total_duration_ms"] += int(r.duration_ms)
+            rs["duration_samples"] += 1
+
+    roles_list = []
+    for rs in by_role.values():
+        roles_list.append(
+            {
+                "role": rs["role"],
+                "runs": rs["runs"],
+                "succeeded": rs["succeeded"],
+                "failed": rs["failed"],
+                "in_flight": rs["in_flight"],
+                "total_tokens": rs["total_tokens"],
+                "avg_tokens": int(rs["total_tokens"] / rs["runs"]) if rs["runs"] else 0,
+                "avg_duration_ms": int(rs["total_duration_ms"] / rs["duration_samples"]) if rs["duration_samples"] else 0,
+                "need_human_count": rs["need_human_count"],
+            }
+        )
+
+    # 4. Tool call latency & error heatmap + error_code Top N
+    by_tool: dict[str, dict[str, Any]] = {}
+    by_err: dict[str, dict[str, Any]] = {}
+    recent_errors: list[dict[str, Any]] = []
+    tool_error_count = 0
+
+    for tc in all_calls:
+        ts = by_tool.setdefault(
+            tc.tool_name,
+            {"tool_name": tc.tool_name, "calls": 0, "errors": 0, "durations": []},
+        )
+        ts["calls"] += 1
+        if tc.duration_ms is not None:
+            ts["durations"].append(int(tc.duration_ms))
+        if tc.status != "ok":
+            ts["errors"] += 1
+            tool_error_count += 1
+            code = tc.error_code or "UNKNOWN"
+            es = by_err.setdefault(
+                code,
+                {"error_code": code, "count": 0, "tools": set(), "roles": set(), "last_message": "", "last_at": ""},
+            )
+            es["count"] += 1
+            es["tools"].add(tc.tool_name)
+            es["roles"].add(tc.role)
+            msg = (tc.summary or {}).get("message") or (tc.summary or {}).get("exception") or ""
+            if not es["last_at"]:
+                es["last_message"] = str(msg)[:160]
+                es["last_at"] = tc.created_at.isoformat() if tc.created_at else ""
+            if len(recent_errors) < 20:
+                recent_errors.append(
+                    {
+                        "created_at": tc.created_at.isoformat() if tc.created_at else "",
+                        "track_id": str(tc.track_id) if tc.track_id else None,
+                        "role": tc.role,
+                        "tool_name": tc.tool_name,
+                        "status": tc.status,
+                        "error_code": code,
+                        "duration_ms": tc.duration_ms,
+                        "message": str(msg)[:180],
+                    }
+                )
+
+    tools_list = []
+    for ts in sorted(by_tool.values(), key=lambda x: (x["errors"], x["calls"]), reverse=True):
+        durs = ts["durations"]
+        tools_list.append(
+            {
+                "tool_name": ts["tool_name"],
+                "calls": ts["calls"],
+                "errors": ts["errors"],
+                "error_rate": round(ts["errors"] / ts["calls"], 4) if ts["calls"] else 0.0,
+                "avg_ms": int(sum(durs) / len(durs)) if durs else 0,
+                "p95_ms": _percentile_int(durs, 0.95),
+            }
+        )
+
+    error_codes_list = [
+        {
+            "error_code": es["error_code"],
+            "count": es["count"],
+            "tools": sorted(es["tools"]),
+            "roles": sorted(es["roles"]),
+            "last_message": es["last_message"],
+            "last_at": es["last_at"],
+        }
+        for es in sorted(by_err.values(), key=lambda x: x["count"], reverse=True)
+    ]
+
+    # 5. Gate decision stats
+    by_gate: dict[str, dict[str, Any]] = {}
+    for g in all_gates:
+        gs = by_gate.setdefault(
+            g.gate_type,
+            {"gate_type": g.gate_type, "total": 0, "approve": 0, "reject": 0, "tweak": 0, "pending": 0, "wait_ms_list": []},
+        )
+        gs["total"] += 1
+        if g.status == "pending":
+            gs["pending"] += 1
+        elif g.decision in ("approve", "reject", "tweak"):
+            gs[g.decision] += 1
+        if g.decided_at and g.created_at:
+            gs["wait_ms_list"].append(int((g.decided_at - g.created_at).total_seconds() * 1000))
+
+    gates_list = [
+        {
+            "gate_type": gs["gate_type"],
+            "total": gs["total"],
+            "approve": gs["approve"],
+            "reject": gs["reject"],
+            "tweak": gs["tweak"],
+            "pending": gs["pending"],
+            "avg_wait_s": round(sum(gs["wait_ms_list"]) / len(gs["wait_ms_list"]) / 1000.0, 1) if gs["wait_ms_list"] else 0.0,
+        }
+        for gs in by_gate.values()
+    ]
+
+    # 6. Spec findings & exemption rate by rule
+    by_rule: dict[str, dict[str, Any]] = {}
+    rule_status_flat: dict[tuple[str, str], int] = {}
+    for f in all_findings:
+        rule_status_flat[(f.rule_code, f.status)] = rule_status_flat.get((f.rule_code, f.status), 0) + 1
+        rs = by_rule.setdefault(f.rule_code, {"rule_code": f.rule_code, "total": 0, "open": 0, "fixed": 0, "exempted": 0})
+        rs["total"] += 1
+        if f.status in ("open", "fixed", "exempted"):
+            rs[f.status] += 1
+
+    rules_summary = [
+        {**rs, "exemption_rate": round(rs["exempted"] / rs["total"], 4) if rs["total"] else 0.0}
+        for rs in sorted(by_rule.values(), key=lambda x: x["total"], reverse=True)
+    ]
+
+    total_inp = sum(int(r.input_tokens or 0) for r in all_runs)
+    total_cached = sum(int(r.cached_tokens or 0) for r in all_runs)
+    total_tokens = sum(int(r.total_tokens or 0) for r in all_runs)
+    total_calls_cnt = len(all_calls)
+
+    return {
+        "ok": True,
+        "data": {
+            "total_stories": all_stories_cnt,
+            "total_tracks": total_tracks,
+            "active_tracks": active_tracks,
+            "blocked_tracks": blocked_tracks,
+            "completed_tracks": completed_tracks,
+            "first_pass_rate": round(first_pass_tracks / completed_tracks, 4) if completed_tracks else None,
+            "total_tokens": total_tokens,
+            "cache_hit_rate": round(total_cached / (total_inp + total_cached), 4) if (total_inp + total_cached) > 0 else 0.0,
+            "total_tool_calls": total_calls_cnt,
+            "tool_error_count": tool_error_count,
+            "tool_error_rate": round(tool_error_count / total_calls_cnt, 4) if total_calls_cnt else 0.0,
+            "exempted_findings": sum(1 for f in all_findings if f.status == "exempted"),
+            "models": models_list,
+            "roles": roles_list,
+            "tools": tools_list,
+            "error_codes": error_codes_list,
+            "gates": gates_list,
+            "rules_summary": rules_summary,
+            "recent_errors": recent_errors,
+            "findings_by_rule": [
+                {"rule_code": rc, "status": st, "count": cnt} for (rc, st), cnt in rule_status_flat.items()
+            ],
+        },
+    }

@@ -1,0 +1,166 @@
+"""Pydantic v2 request schemas for SpecHub Server `/api/v1`."""
+
+from __future__ import annotations
+
+from typing import Any
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class CreateUserReq(StrictModel):
+    username: str
+    display_name: str
+    allowed_gates: list[str] = Field(
+        default_factory=lambda: ["confirm_design_scope", "confirm_design", "confirm_code", "git_authorize"]
+    )
+    is_admin: bool = False
+
+
+class UpdateUserReq(StrictModel):
+    display_name: str | None = None
+    allowed_gates: list[str] | None = None
+    status: str | None = None
+    reset_key: bool = False
+
+
+class CreateProjectReq(StrictModel):
+    project_key: str
+    name: str
+    repos_registry: list[dict[str, Any]] = Field(default_factory=list)
+    default_profiles: dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskInitReq(StrictModel):
+    story_key: str | None = None
+    project_key: str | None = None
+    external_source: str = "inline"
+    external_ref: str | None = None
+    title: str | None = None
+    figma_url: str | None = None
+    track_type: str
+    track_key: str | None = None
+    stack_profile: str | None = None
+    flow_profile: str = "standard"
+    workspace_hint: str | None = None
+
+
+class DispatchReq(StrictModel):
+    role: str
+    expected_version: int
+    engine: str
+    engine_session_id: str | None = None
+    spec_bundle_id: str | None = None
+    scope: dict[str, Any] = Field(default_factory=dict)
+
+
+class VerifyTokenReq(StrictModel):
+    run_token: str
+
+
+class SpecAckReq(StrictModel):
+    spec_bundle_id: str | None = None
+    rule_codes: list[str] = Field(default_factory=list)
+
+
+class RecordRunReq(StrictModel):
+    run_id: str
+    execution_id: str
+    expected_version: int
+    outcome: str  # "succeeded" | "failed" | "need_human"
+    engine_session_id: str | None = None
+    result_json: dict[str, Any] = Field(default_factory=dict)
+    changed_files: list[str] | None = None
+    model_name: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    usage_source: str = "unavailable"
+    usage_detail: dict[str, Any] | None = None
+    duration_ms: int | None = None
+
+
+class UserEventReq(StrictModel):
+    expected_version: int
+    action: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class GitMetaPatchReq(StrictModel):
+    target_branch: str | None = None
+    code_tree_sha: dict[str, Any] | None = None
+    mr_links: list[dict[str, Any]] | None = None
+
+
+class GateRequestReq(StrictModel):
+    track_id: str
+    gate_type: str
+    expected_version: int
+    summary: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    payload_sha256: str
+
+
+class GateConfirmReq(StrictModel):
+    decision: str  # "approve" | "reject" | "tweak"
+    payload_sha256: str
+    comment: str | None = None
+    channel: str = "terminal"
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class LintFindingItem(StrictModel):
+    finding_fingerprint: str
+    pack_name: str
+    rule_code: str
+    rule_title: str
+    severity: str
+    file_path: str
+    line_no: int | None = None
+    message: str
+
+
+class LintSyncReq(StrictModel):
+    run_id: str
+    findings: list[LintFindingItem]
+    triggered_rule_codes: list[str] = Field(default_factory=list)
+
+
+class ContractPublishCallbackReq(StrictModel):
+    gate_id: str
+    target_group: str
+    publish_mode: str  # "draft_mock" | "published"
+    preview_hash: str
+    api_refs: list[dict[str, Any]] = Field(default_factory=list)
+    drift_summary: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ArtifactItemReq(StrictModel):
+    rel_path: str
+    kind: str
+    sha256: str
+    content_text: str
+
+
+class ArtifactUploadReq(StrictModel):
+    track_id: str | None = None
+    story_title: str | None = None
+    files: list[ArtifactItemReq]
+
+
+class ToolCallAuditItem(StrictModel):
+    track_id: str | None = None
+    run_id: str | None = None
+    tool_name: str
+    role: str
+    status: str
+    error_code: str | None = None
+    duration_ms: int
+    summary: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolCallBatchReq(StrictModel):
+    items: list[ToolCallAuditItem]

@@ -1,0 +1,1413 @@
+"""SpecHub Local MCP Bridge Server exposing all 23 authoritative tools (aligned with docs/15)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+from pydantic import BaseModel, Field
+
+try:
+    from mcp.server.mcpserver import MCPServer
+except ImportError:  # pragma: no cover - fallback for mcp 1.x
+    from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[no-redef]
+
+
+class ArtifactFileInput(BaseModel):
+    """Single workspace file entry submitted via `artifact_commit`."""
+
+    rel_path: str = Field(
+        ...,
+        description="相对工作区根目录的路径，例如 '01-requirement/req.md'、'02-design/design.md' 或 '.receipts/<execution_id>.json'",
+    )
+    kind: str = Field(
+        default="doc",
+        description="产物类别，如 'requirement_doc' | 'design_doc' | 'sql_script' | 'handoff_json' | 'release_checklist'",
+    )
+    content: str | None = Field(
+        default=None,
+        description="文件文本正文（推荐直接传入，由 Bridge 负责原子落盘并同步中心库）",
+    )
+
+# Import builtin SPI adapters so `__init_subclass__` auto-registers them on startup
+import spechub_bridge.adapters.api_platform_builtin  # noqa: F401
+import spechub_bridge.adapters.git_host_builtin  # noqa: F401
+import spechub_bridge.adapters.requirement_builtin  # noqa: F401
+import spechub_bridge.adapters.usage_builtin  # noqa: F401
+from spechub_bridge.adapters.base import (
+    ApiPlatformAdapter,
+    GitHostAdapter,
+    RequirementSourceAdapter,
+    UsageCollectorAdapter,
+    load_external_plugin_dirs,
+)
+from spechub_bridge.compliance_engine import PackManager, enforce_spec_admission_gate
+from spechub_bridge.config import LocalBridgeConfig, config_file_path, load_local_config
+from spechub_bridge.executors.git_exec import (
+    build_review_snapshot,
+    commit_and_push_repos,
+    inspect_repos_root,
+    prepare_clean_branches,
+    resolve_repo_path,
+)
+from spechub_bridge.executors.knowledge_exec import read_knowledge_file
+from spechub_bridge.executors.review_report_exec import render_review_html_report
+from spechub_bridge.local_store import BridgeError, LocalBridgeStore
+from spechub_bridge.remote_client import ServerApiClient
+
+# 23 Tools x 6 Roles Whitelist Matrix (docs/15 Section 1.3)
+WORKER_TOOL_ROLES: dict[str, set[str]] = {
+    "spec_get_rules": {"requirement", "design", "development", "code-review", "delivery"},
+    "spec_lint_files": {"design", "development", "code-review"},
+    "knowledge_read": {"requirement", "design", "development", "code-review", "delivery"},
+    "git_prepare_branch": {"development"},
+    "git_review_snapshot": {"code-review", "delivery"},
+    "git_commit_push": {"delivery", "orchestrator"},
+    "git_create_mr": {"delivery", "orchestrator"},
+    "requirement_fetch": {"requirement"},
+    "artifact_commit": {"requirement", "design", "development", "code-review", "delivery"},
+    "review_report_render": {"code-review"},
+    "api_list": {"design", "development", "code-review", "delivery"},
+    "api_get": {"design", "development", "code-review", "delivery"},
+    "api_diff": {"design", "delivery"},
+    "api_publish": {"design", "delivery", "orchestrator"},
+}
+
+
+class SpecHubBridgeRuntime:
+    """Core runtime backing all 23 MCP tools (directly testable in Python as well as over stdio JSON-RPC)."""
+
+    def __init__(self, cfg: LocalBridgeConfig | None = None) -> None:
+        self._cfg_from_disk = cfg is None
+        self._cfg_mtime: float = self._read_cfg_mtime() if self._cfg_from_disk else 0.0
+        self.cfg = cfg or load_local_config()
+        self.store = LocalBridgeStore(self.cfg.local_db_path)
+        self.api = ServerApiClient(self.cfg, self.store)
+        self.pack_mgr = PackManager(self.cfg.pack_paths)
+        self._audit_ctx: dict[str, str | None] = {}
+        # Scan user global & project external adapter directories (`~/.spechub/adapters/*.py`)
+        load_external_plugin_dirs([self.cfg.home_dir / "adapters", Path.cwd() / ".spechub" / "adapters"])
+
+    @staticmethod
+    def _read_cfg_mtime() -> float:
+        try:
+            p = config_file_path()
+            return p.stat().st_mtime if p.exists() else 0.0
+        except OSError:
+            return 0.0
+
+    def _maybe_reload_config(self) -> None:
+        """Hot-reload `~/.spechub/config.json` when modified on disk (no MCP restart needed)."""
+        if not self._cfg_from_disk:
+            return
+        cur_mtime = self._read_cfg_mtime()
+        if cur_mtime != self._cfg_mtime:
+            self.cfg = load_local_config()
+            self.api.cfg = self.cfg
+            self.pack_mgr = PackManager(self.cfg.pack_paths)
+            self._cfg_mtime = cur_mtime
+
+    # ---------- Gateway Auth & Audit Wrapper ----------
+
+    def _verify_worker_token(self, run_token: str, tool_name: str) -> dict[str, Any]:
+        tok = (run_token or "").strip()
+        if not tok:
+            raise BridgeError(
+                "RUN_TOKEN_REQUIRED",
+                f"工具 {tool_name} 属于子角色执行工具，必须显式传入派发时获得的 run_token (rt_xxx)。",
+            )
+        ctx = self.api.request("POST", "/api/v1/runs/verify-token", json_body={"run_token": tok})
+        self._audit_ctx = {
+            "role": ctx.get("role") or "orchestrator",
+            "track_id": ctx.get("track_id"),
+            "run_id": ctx.get("run_id"),
+        }
+        allowed_roles = WORKER_TOOL_ROLES.get(tool_name, set())
+        if ctx["role"] not in allowed_roles:
+            raise BridgeError(
+                "ROLE_FORBIDDEN",
+                f"角色越权拦截：工具 {tool_name} 仅允许角色 {sorted(allowed_roles)} 调用，当前 run_token 绑定角色为 '{ctx['role']}'。",
+            )
+        return ctx
+
+    def _forbid_worker_token_on_master(self, run_token: str | None, tool_name: str) -> None:
+        if run_token and run_token.strip():
+            raise BridgeError(
+                "ROLE_FORBIDDEN",
+                f"主控工具 {tool_name} 仅允许总指挥 (orchestrator) 在主会话调用，严禁子角色持 run_token 越权调用！",
+            )
+
+    def _ack_spec_on_server(self, run_id: str, bundle_id: str, rule_codes: list[str]) -> None:
+        self.api.request(
+            "POST",
+            f"/api/v1/runs/{run_id}/spec-ack",
+            json_body={"spec_bundle_id": bundle_id, "rule_codes": rule_codes},
+            is_write=True,
+        )
+
+    def _execute_audited(
+        self,
+        tool_name: str,
+        fn: Callable[[], tuple[str, str | None, str | None, dict[str, Any]]],
+    ) -> dict[str, Any]:
+        start = time.monotonic()
+        self._maybe_reload_config()
+        self._audit_ctx = {"role": "orchestrator", "track_id": None, "run_id": None}
+        try:
+            role, track_id, run_id, data = fn()
+            dur = int((time.monotonic() - start) * 1000)
+            self.api.record_audit_best_effort(
+                track_id=track_id,
+                run_id=run_id,
+                tool_name=tool_name,
+                role=role,
+                status="ok",
+                error_code=None,
+                duration_ms=dur,
+            )
+            return {"ok": True, "data": data}
+        except BridgeError as exc:
+            dur = int((time.monotonic() - start) * 1000)
+            st = "forbidden" if exc.code == "ROLE_FORBIDDEN" else "error"
+            self.api.record_audit_best_effort(
+                track_id=self._audit_ctx.get("track_id"),
+                run_id=self._audit_ctx.get("run_id"),
+                tool_name=tool_name,
+                role=self._audit_ctx.get("role") or "orchestrator",
+                status=st,
+                error_code=exc.code,
+                duration_ms=dur,
+                summary={"message": exc.message[:200]},
+            )
+            return exc.to_envelope()
+        except Exception as exc:  # noqa: BLE001
+            dur = int((time.monotonic() - start) * 1000)
+            self.api.record_audit_best_effort(
+                track_id=self._audit_ctx.get("track_id"),
+                run_id=self._audit_ctx.get("run_id"),
+                tool_name=tool_name,
+                role=self._audit_ctx.get("role") or "orchestrator",
+                status="error",
+                error_code="INTERNAL_BRIDGE_ERROR",
+                duration_ms=dur,
+                summary={"exception": f"{type(exc).__name__}: {exc}"[:200]},
+            )
+            return {
+                "ok": False,
+                "code": "INTERNAL_BRIDGE_ERROR",
+                "message": f"Bridge 内部执行异常: {type(exc).__name__}: {exc}",
+                "details": {},
+                "retryable": False,
+            }
+        finally:
+            self._audit_ctx = {}
+
+    # ==================== DOMAIN A: TASK & STATE MACHINE (5) ====================
+
+    def task_init(
+        self,
+        *,
+        track_type: str,
+        story_key: str | None = None,
+        project_key: str | None = None,
+        external_source: str = "inline",
+        external_ref: str | None = None,
+        title: str | None = None,
+        figma_url: str | None = None,
+        track_key: str | None = None,
+        stack_profile: str | None = None,
+        run_token: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            self._forbid_worker_token_on_master(run_token, "task_init")
+            ws_root = Path(self.cfg.workspace_root)
+            res = self.api.request(
+                "POST",
+                "/api/v1/tasks/init",
+                json_body={
+                    "story_key": story_key,
+                    "project_key": project_key,
+                    "external_source": external_source,
+                    "external_ref": external_ref,
+                    "title": title,
+                    "figma_url": figma_url,
+                    "track_type": track_type,
+                    "track_key": track_key,
+                    "stack_profile": stack_profile,
+                    "workspace_hint": str(ws_root),
+                },
+                is_write=True,
+            )
+            ws_dir = self.store.ensure_workspace_dir(ws_root, res["story_key"], res["track_key"])
+            synced_files: list[str] = []
+            # When joining an existing Story with confirmed requirements, auto-sync shared 01-requirement/*
+            if story_key and res.get("req_status") == "confirmed":
+                synced_files = self._sync_artifacts_to_disk(res["story_id"], res["track_id"], ws_dir)
+            res["workspace_dir"] = str(ws_dir)
+            res["synced_shared_files"] = synced_files
+            return "orchestrator", res["track_id"], None, res
+
+        return self._execute_audited("task_init", _run)
+
+    def task_inspect(
+        self,
+        *,
+        track_id: str | None = None,
+        story_key: str | None = None,
+        run_token: str | None = None,
+        sync_artifacts: bool = False,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            role = "orchestrator"
+            r_id: str | None = None
+            t_id = track_id
+            if run_token and run_token.strip():
+                ctx = self.api.request("POST", "/api/v1/runs/verify-token", json_body={"run_token": run_token.strip()})
+                role = ctx["role"]
+                r_id = ctx["run_id"]
+                t_id = ctx["track_id"]
+
+            if t_id:
+                data = self.api.request("GET", f"/api/v1/tracks/{t_id}")
+                ws_dir = self.store.get_workspace_dir(
+                    Path(self.cfg.workspace_root),
+                    data["story"]["story_key"],
+                    data["track"]["track_key"],
+                )
+                data["workspace_dir"] = str(ws_dir)
+                # Zero-loss receipt check for OC2 async subagent recovery!
+                active = data.get("active_run")
+                if active:
+                    receipt_file = ws_dir / "tracks" / data["track"]["track_key"] / ".receipts" / f"{active['execution_id']}.json"
+                    data["active_run"]["local_receipt_ready"] = receipt_file.is_file()
+                    if receipt_file.is_file():
+                        data["active_run"]["local_receipt_path"] = str(receipt_file)
+                if sync_artifacts:
+                    data["synced_files"] = self._sync_artifacts_to_disk(data["story"]["story_id"], t_id, ws_dir)
+                return role, t_id, r_id, data
+
+            if story_key:
+                data = self.api.request("GET", f"/api/v1/stories/{story_key}")
+                return role, None, r_id, data
+
+            raise BridgeError("INVALID_ARGUMENTS", "task_inspect 必须传入 track_id、story_key 或 run_token 之一。")
+
+        return self._execute_audited("task_inspect", _run)
+
+    def _sync_artifacts_to_disk(self, story_id: str, track_id: str, ws_dir: Path) -> list[str]:
+        items = self.api.request("GET", f"/api/v1/stories/{story_id}/artifacts/latest", params={"track_id": track_id})
+        written: list[str] = []
+        for it in items:
+            dest = (ws_dir / it["rel_path"]).resolve()
+            if dest.is_relative_to(ws_dir):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(it["content_text"], encoding="utf-8")
+                written.append(it["rel_path"])
+        return written
+
+    def task_dispatch(
+        self,
+        *,
+        track_id: str,
+        role: str,
+        expected_version: int,
+        engine: str = "opencode2",
+        engine_session_id: str | None = None,
+        scope: dict[str, Any] | None = None,
+        run_token: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            self._forbid_worker_token_on_master(run_token, "task_dispatch")
+            inspected = self.api.request("GET", f"/api/v1/tracks/{track_id}")
+            stack_prof = inspected["track"]["stack_profile"]
+            prof_cfg = self.pack_mgr.load_profile(stack_prof)
+            req_packs = ((prof_cfg.get("roles") or {}).get(role) or {}).get("required") or []
+            bundle_id = f"bundle_{stack_prof}_{role}_" + hashlib.sha256(",".join(req_packs).encode()).hexdigest()[:8]
+
+            data = self.api.request(
+                "POST",
+                f"/api/v1/tracks/{track_id}/dispatch",
+                json_body={
+                    "role": role,
+                    "expected_version": expected_version,
+                    "engine": engine,
+                    "engine_session_id": engine_session_id,
+                    "spec_bundle_id": bundle_id,
+                    "scope": scope or {},
+                },
+                is_write=True,
+            )
+            data["required_packs"] = req_packs
+            return "orchestrator", track_id, data["run_id"], data
+
+        return self._execute_audited("task_dispatch", _run)
+
+    def task_record(
+        self,
+        *,
+        track_id: str,
+        run_id: str,
+        execution_id: str,
+        expected_version: int,
+        outcome: str,
+        result_json: dict[str, Any],
+        engine: str = "opencode2",
+        engine_session_id: str | None = None,
+        duration_ms: int | None = None,
+        run_token: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            self._forbid_worker_token_on_master(run_token, "task_record")
+
+            inspected = self.api.request("GET", f"/api/v1/tracks/{track_id}")
+            active_role = (inspected.get("active_run") or {}).get("role")
+
+            # Auto-collect host model & token usage via UsageCollector SPI
+            usage: dict[str, Any] = {
+                "model_name": None,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cached_tokens": 0,
+                "total_tokens": 0,
+                "usage_source": "unavailable",
+                "usage_detail": None,
+            }
+            resolved_session_id = engine_session_id
+            resolved_duration_ms = duration_ms
+            if engine in UsageCollectorAdapter.registered_names():
+                collector: UsageCollectorAdapter = UsageCollectorAdapter.create(engine)
+                if engine == "opencode2":
+                    usage = collector.collect(engine_session_id, role=active_role)  # type: ignore[call-arg]
+                else:
+                    usage = collector.collect(engine_session_id)
+                resolved_session_id = resolved_session_id or usage.pop("_resolved_session_id", None)
+                resolved_duration_ms = resolved_duration_ms if resolved_duration_ms is not None else usage.pop("_resolved_duration_ms", None)
+                usage.pop("_resolved_session_id", None)
+                usage.pop("_resolved_duration_ms", None)
+
+            # Gather actual changed files when recording development / tweak for Gate #3 evidence verification
+            payload_json = dict(result_json or {})
+            changed_files: list[str] | None = None
+            change_repos = inspected["track"].get("change_repos") or []
+            if outcome == "succeeded" and change_repos and self.cfg.code_roots:
+                try:
+                    snap = build_review_snapshot(repos=change_repos, code_roots=self.cfg.code_roots)
+                    flat_files: list[str] = []
+                    for rs in snap["snapshots"]:
+                        flat_files.extend(rs["changed_files"])
+                        flat_files.extend(f"{rs['repo']}/{cf}" for cf in rs["changed_files"])
+                    changed_files = flat_files
+                    if "code_tree_sha" not in payload_json:
+                        payload_json = {**payload_json, "code_tree_sha": snap["code_tree_sha"]}
+                except BridgeError:
+                    pass
+
+            data = self.api.request(
+                "POST",
+                f"/api/v1/tracks/{track_id}/record",
+                json_body={
+                    "run_id": run_id,
+                    "execution_id": execution_id,
+                    "expected_version": expected_version,
+                    "outcome": outcome,
+                    "engine_session_id": resolved_session_id,
+                    "result_json": payload_json,
+                    "changed_files": changed_files,
+                    "duration_ms": resolved_duration_ms,
+                    **usage,
+                },
+                is_write=True,
+            )
+            return "orchestrator", track_id, run_id, data
+
+        return self._execute_audited("task_record", _run)
+
+    def task_user_event(
+        self,
+        *,
+        track_id: str,
+        expected_version: int,
+        action: str,
+        payload: dict[str, Any],
+        run_token: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            self._forbid_worker_token_on_master(run_token, "task_user_event")
+            data = self.api.request(
+                "POST",
+                f"/api/v1/tracks/{track_id}/user-events",
+                json_body={"expected_version": expected_version, "action": action, "payload": payload},
+                is_write=True,
+            )
+            if action in ("cancel_story", "cancel_track"):
+                self.store.release_track_locks(track_id)
+            return "orchestrator", track_id, None, data
+
+        return self._execute_audited("task_user_event", _run)
+
+    # ==================== DOMAIN B: CONFIRMATION GATES (3) ====================
+
+    def gate_request(
+        self,
+        *,
+        track_id: str,
+        gate_type: str,
+        expected_version: int,
+        summary: str,
+        payload: dict[str, Any],
+        payload_sha256: str | None = None,
+        run_token: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            self._forbid_worker_token_on_master(run_token, "gate_request")
+            sha = (payload_sha256 or "").strip()
+            if not sha:
+                canonical = json.dumps(payload or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            data = self.api.request(
+                "POST",
+                "/api/v1/gates",
+                json_body={
+                    "track_id": track_id,
+                    "gate_type": gate_type,
+                    "expected_version": expected_version,
+                    "summary": summary,
+                    "payload": payload,
+                    "payload_sha256": sha,
+                },
+                is_write=True,
+            )
+            data["payload_sha256"] = sha
+            data["web_gate_url"] = f"{self.cfg.server_url.rstrip('/')}/board"
+            return "orchestrator", track_id, None, data
+
+        return self._execute_audited("gate_request", _run)
+
+    def gate_confirm(
+        self,
+        *,
+        gate_id: str,
+        decision: str,
+        payload_sha256: str,
+        comment: str | None = None,
+        options: dict[str, Any] | None = None,
+        run_token: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            self._forbid_worker_token_on_master(run_token, "gate_confirm")
+            data = self.api.request(
+                "POST",
+                f"/api/v1/gates/{gate_id}/confirm",
+                json_body={
+                    "decision": decision,
+                    "payload_sha256": payload_sha256,
+                    "comment": comment,
+                    "channel": "terminal",
+                    "options": options or {},
+                },
+                is_write=True,
+            )
+            return "orchestrator", None, None, data
+
+        return self._execute_audited("gate_confirm", _run)
+
+    def gate_wait(
+        self,
+        *,
+        gate_id: str,
+        timeout_s: int = 90,
+        run_token: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            self._forbid_worker_token_on_master(run_token, "gate_wait")
+            bounded = min(max(1, int(timeout_s)), 120)
+            data = self.api.request(
+                "GET",
+                f"/api/v1/gates/{gate_id}",
+                params={"wait": bounded},
+                timeout=float(bounded) + 10.0,
+            )
+            return "orchestrator", None, None, data
+
+        return self._execute_audited("gate_wait", _run)
+
+    # ==================== DOMAIN C: SPEC COMPLIANCE & KNOWLEDGE (3) ====================
+
+    def spec_get_rules(
+        self,
+        *,
+        run_token: str,
+        changed_files: list[str] | None = None,
+        extra_tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "spec_get_rules")
+            rules = self.pack_mgr.select_rules_for_context(
+                stack_profile=ctx["stack_profile"],
+                role=ctx["role"],
+                changed_files=changed_files,
+                extra_tags=extra_tags,
+            )
+            codes = [r["rule_code"] for r in rules]
+            self._ack_spec_on_server(ctx["run_id"], ctx["spec_bundle_id"] or "", codes)
+            return (
+                ctx["role"],
+                ctx["track_id"],
+                ctx["run_id"],
+                {
+                    "spec_bundle_id": ctx["spec_bundle_id"],
+                    "acknowledged": True,
+                    "rule_count": len(rules),
+                    "rules": rules,
+                },
+            )
+
+        return self._execute_audited("spec_get_rules", _run)
+
+    def spec_lint_files(
+        self,
+        *,
+        run_token: str,
+        repos: list[str] | None = None,
+        ack_spec_bundle_id: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "spec_lint_files")
+            enforce_spec_admission_gate(
+                run_ctx=ctx,
+                ack_spec_bundle_id=ack_spec_bundle_id,
+                pack_mgr=self.pack_mgr,
+                ack_callback=self._ack_spec_on_server,
+            )
+            ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"])
+            design_dir = ws_dir / "tracks" / ctx["track_key"] / "02-design"
+            target_repos = repos if repos is not None else (ctx["change_repos"] if ctx["role"] != "design" else [])
+
+            adapter_name, findings, triggered_codes = self.pack_mgr.run_diff_scoped_linters(
+                stack_profile=ctx["stack_profile"],
+                repos=target_repos,
+                code_roots=self.cfg.code_roots,
+                run_context=ctx,
+                extra_sql_dir=design_dir if design_dir.exists() else None,
+            )
+            synced = self.api.request(
+                "POST",
+                f"/api/v1/tracks/{ctx['track_id']}/lint-sync",
+                json_body={
+                    "run_id": ctx["run_id"],
+                    "findings": findings,
+                    "triggered_rule_codes": triggered_codes,
+                },
+                is_write=True,
+            )
+            return ctx["role"], ctx["track_id"], ctx["run_id"], {"linter_adapter": adapter_name, **synced}
+
+        return self._execute_audited("spec_lint_files", _run)
+
+    def knowledge_read(
+        self,
+        *,
+        run_token: str,
+        rel_path: str,
+        offset: int = 1,
+        limit: int = 80,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "knowledge_read")
+            res = read_knowledge_file(self.cfg.knowledge_root, rel_path, offset=offset, limit=limit)
+            return ctx["role"], ctx["track_id"], ctx["run_id"], res
+
+        return self._execute_audited("knowledge_read", _run)
+
+    # ==================== DOMAIN D: LOCAL REPO, GIT & MR/PR (5) ====================
+
+    def repo_root(
+        self,
+        *,
+        track_id: str | None = None,
+        repo_names: list[str] | None = None,
+        run_token: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            self._forbid_worker_token_on_master(run_token, "repo_root")
+            res = inspect_repos_root(
+                code_roots=self.cfg.code_roots,
+                workspace_root=self.cfg.workspace_root,
+                store=self.store,
+                repo_names=repo_names,
+            )
+            return "orchestrator", track_id, None, res
+
+        return self._execute_audited("repo_root", _run)
+
+    def git_prepare_branch(
+        self,
+        *,
+        run_token: str,
+        branch_name: str,
+        base_ref: str | None = None,
+        ack_spec_bundle_id: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "git_prepare_branch")
+            enforce_spec_admission_gate(
+                run_ctx=ctx,
+                ack_spec_bundle_id=ack_spec_bundle_id,
+                pack_mgr=self.pack_mgr,
+                ack_callback=self._ack_spec_on_server,
+            )
+            res = prepare_clean_branches(
+                change_repos=ctx["change_repos"],
+                code_roots=self.cfg.code_roots,
+                branch_name=branch_name,
+                base_ref=base_ref,
+                story_key=ctx["story_key"],
+                track_id=ctx["track_id"],
+                existing_target_branch=ctx.get("target_branch"),
+                store=self.store,
+            )
+            self.api.request(
+                "PATCH",
+                f"/api/v1/tracks/{ctx['track_id']}/git-meta",
+                json_body={"target_branch": branch_name},
+                is_write=True,
+            )
+            return ctx["role"], ctx["track_id"], ctx["run_id"], res
+
+        return self._execute_audited("git_prepare_branch", _run)
+
+    def git_review_snapshot(
+        self,
+        *,
+        run_token: str,
+        repos: list[str] | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "git_review_snapshot")
+            targets = repos or ctx["change_repos"]
+            res = build_review_snapshot(repos=targets, code_roots=self.cfg.code_roots)
+            return ctx["role"], ctx["track_id"], ctx["run_id"], res
+
+        return self._execute_audited("git_review_snapshot", _run)
+
+    def _resolve_gate_authorized_context(
+        self,
+        *,
+        tool_name: str,
+        gate_id: str,
+        expected_gate_types: set[str],
+        run_token: str | None,
+        track_id: str | None,
+    ) -> tuple[str, str, str | None, dict[str, Any], dict[str, Any]]:
+        """Supports both worker `run_token` AND deterministic `orchestrator` direct execution after human approves gate!"""
+        gate_data = self.api.request("GET", f"/api/v1/gates/{gate_id}")
+        if gate_data["gate_type"] not in expected_gate_types or gate_data["status"] != "approved":
+            raise BridgeError(
+                "GATE_NOT_APPROVED",
+                f"执行 {tool_name} 被拒绝：门禁 {gate_id} 状态为 '{gate_data['status']}' (类型 {gate_data['gate_type']})，尚未获批！",
+            )
+        if run_token and run_token.strip():
+            ctx = self._verify_worker_token(run_token, tool_name)
+            inspected = self.api.request("GET", f"/api/v1/tracks/{ctx['track_id']}")
+            return ctx["role"], ctx["track_id"], ctx["run_id"], gate_data, inspected
+
+        if not track_id:
+            raise BridgeError("INVALID_ARGUMENTS", f"总指挥直接触发 {tool_name} 时必须传入 track_id。")
+        inspected = self.api.request("GET", f"/api/v1/tracks/{track_id}")
+        return "orchestrator", track_id, None, gate_data, inspected
+
+    def git_commit_push(
+        self,
+        *,
+        gate_id: str,
+        commit_message: str,
+        run_token: str | None = None,
+        track_id: str | None = None,
+        push_remote: bool = True,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            role, t_id, r_id, _, inspected = self._resolve_gate_authorized_context(
+                tool_name="git_commit_push",
+                gate_id=gate_id,
+                expected_gate_types={"git_authorize"},
+                run_token=run_token,
+                track_id=track_id,
+            )
+            tr = inspected["track"]
+            res = commit_and_push_repos(
+                change_repos=tr["change_repos"],
+                code_roots=self.cfg.code_roots,
+                expected_branch=tr["target_branch"] or "",
+                approved_code_tree_sha=tr["code_tree_sha"] or {},
+                commit_message=commit_message,
+                track_id=t_id,
+                store=self.store,
+                push_remote=push_remote,
+            )
+            return role, t_id, r_id, res
+
+        return self._execute_audited("git_commit_push", _run)
+
+    def git_create_mr(
+        self,
+        *,
+        gate_id: str,
+        title: str,
+        description_md: str,
+        target_base_branch: str = "main",
+        run_token: str | None = None,
+        track_id: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            role, t_id, r_id, _, inspected = self._resolve_gate_authorized_context(
+                tool_name="git_create_mr",
+                gate_id=gate_id,
+                expected_gate_types={"git_authorize"},
+                run_token=run_token,
+                track_id=track_id,
+            )
+            tr = inspected["track"]
+            adapter: GitHostAdapter = GitHostAdapter.create(
+                self.cfg.git_host.adapter,
+                **(self.cfg.git_host.options or {}),
+            )
+            mr_links = []
+            for r_name in tr["change_repos"]:
+                _, remote_url = resolve_repo_path(r_name, self.cfg.code_roots)
+                mr = adapter.create_or_get_mr(
+                    remote_url=remote_url,
+                    source_branch=tr["target_branch"] or "",
+                    target_branch=target_base_branch,
+                    title=title,
+                    description_md=description_md,
+                )
+                mr_links.append({"repo": r_name, **mr})
+
+            self.api.request(
+                "PATCH",
+                f"/api/v1/tracks/{t_id}/git-meta",
+                json_body={"mr_links": mr_links},
+                is_write=True,
+            )
+            return role, t_id, r_id, {"mr_links": mr_links}
+
+        return self._execute_audited("git_create_mr", _run)
+
+    # ==================== DOMAIN E: REQUIREMENT, ARTIFACT & REPORT (3) ====================
+
+    def requirement_fetch(
+        self,
+        *,
+        run_token: str,
+        source_type: str | None = None,
+        source_ref: str | None = None,
+        inline_content: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "requirement_fetch")
+            s_type = source_type or ctx.get("external_source") or "inline"
+            s_ref = source_ref or ctx.get("external_ref")
+            opts = (self.cfg.requirement_sources or {}).get(s_type) or {}
+            adapter: RequirementSourceAdapter = RequirementSourceAdapter.create(s_type, **opts)
+            ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"])
+            res = adapter.fetch(source_ref=s_ref, inline_content=inline_content, target_dir=ws_dir / "01-requirement")
+            return ctx["role"], ctx["track_id"], ctx["run_id"], res
+
+        return self._execute_audited("requirement_fetch", _run)
+
+    def artifact_commit(
+        self,
+        *,
+        run_token: str,
+        files: list[dict[str, Any]],
+        story_title: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "artifact_commit")
+            role = ctx["role"]
+            track_key = ctx["track_key"]
+            ws_dir = self.store.ensure_workspace_dir(
+                Path(self.cfg.workspace_root),
+                ctx["story_key"],
+                track_key,
+                final_title=story_title if role == "requirement" else None,
+            )
+
+            shared_uploads: list[dict[str, Any]] = []
+            track_uploads: list[dict[str, Any]] = []
+            manifest_entries: list[str] = []
+
+            for raw_item in files:
+                f_item = raw_item.model_dump() if isinstance(raw_item, BaseModel) else dict(raw_item)
+                raw_rel = f_item.get("rel_path") or f_item.get("path") or f_item.get("file_path") or ""
+                rel = str(raw_rel).replace("\\", "/").lstrip("/")
+                kind = str(f_item.get("kind") or "doc")
+                if not rel or ".." in rel.split("/"):
+                    raise BridgeError(
+                        "INVALID_ARTIFACT_PATH",
+                        f"非法的产物相对路径: {rel!r}（请使用 rel_path 字段传入如 '01-requirement/req.md' 或 '.receipts/<execution_id>.json'）",
+                    )
+
+                # Enforce strict role directory write isolation (docs/15 & docs/16)
+                is_shared_req = rel.startswith("01-requirement/")
+                if is_shared_req:
+                    if role == "requirement":
+                        pass
+                    elif role == "design" and rel == "01-requirement/clarifications.md":
+                        pass
+                    else:
+                        raise BridgeError("ROLE_FORBIDDEN", f"角色 {role} 无权写入共享需求目录: {rel}")
+                else:
+                    expected_prefix = f"tracks/{track_key}/"
+                    if not rel.startswith(expected_prefix):
+                        rel = f"{expected_prefix}{rel}"
+
+                dest = (ws_dir / rel).resolve()
+                if not dest.is_relative_to(ws_dir):
+                    raise BridgeError("INVALID_ARTIFACT_PATH", "产物路径越界。")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+
+                if "content" in f_item and f_item["content"] is not None:
+                    dest.write_text(str(f_item["content"]), encoding="utf-8")
+                elif not dest.is_file():
+                    raise BridgeError("ARTIFACT_NOT_FOUND", f"本地工作区未找到待提交文件: {dest}，也可直接在 content 字段传入正文。")
+
+                text_body = dest.read_text(encoding="utf-8")
+                sha = hashlib.sha256(text_body.encode("utf-8")).hexdigest()
+                manifest_entries.append(f"{rel}:{sha}")
+                entry = {"rel_path": rel, "kind": kind, "sha256": sha, "content_text": text_body}
+                if is_shared_req:
+                    shared_uploads.append(entry)
+                else:
+                    track_uploads.append(entry)
+
+            manifest_sha = hashlib.sha256("\n".join(sorted(manifest_entries)).encode("utf-8")).hexdigest()
+            committed_list: list[dict[str, Any]] = []
+            sync_status = "synced"
+
+            for t_id_param, batch in ((None, shared_uploads), (ctx["track_id"], track_uploads)):
+                if not batch:
+                    continue
+                payload = {"track_id": t_id_param, "story_title": story_title, "files": batch}
+                try:
+                    up_res = self.api.request(
+                        "POST",
+                        f"/api/v1/stories/{ctx['story_id']}/artifacts",
+                        json_body=payload,
+                        is_write=True,
+                    )
+                    committed_list.extend(up_res["committed"])
+                except BridgeError as exc:
+                    if exc.code == "OFFLINE_OR_TIMEOUT":
+                        self.store.enqueue_outbox(ctx["story_id"], payload)
+                        sync_status = "queued_outbox"
+                        committed_list.extend({"rel_path": b["rel_path"], "sha256": b["sha256"], "version": 0} for b in batch)
+                    else:
+                        raise
+
+            return (
+                role,
+                ctx["track_id"],
+                ctx["run_id"],
+                {
+                    "workspace_dir": str(ws_dir),
+                    "committed": committed_list,
+                    "directory_manifest_sha256": manifest_sha,
+                    "sync_status": sync_status,
+                },
+            )
+
+        return self._execute_audited("artifact_commit", _run)
+
+    def review_report_render(
+        self,
+        *,
+        run_token: str,
+        report_type: str,
+        report: dict[str, Any],
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "review_report_render")
+            ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"])
+            review_dir = ws_dir / "tracks" / ctx["track_key"] / "03-review"
+            rendered = render_review_html_report(report_type, report, review_dir)
+            rel_path = f"tracks/{ctx['track_key']}/03-review/{rendered['filename']}"
+
+            # Sync HTML replica to server artifacts for Web board preview
+            self.api.request(
+                "POST",
+                f"/api/v1/stories/{ctx['story_id']}/artifacts",
+                json_body={
+                    "track_id": ctx["track_id"],
+                    "files": [
+                        {
+                            "rel_path": rel_path,
+                            "kind": "review_html",
+                            "sha256": rendered["sha256"],
+                            "content_text": rendered["html_content"],
+                        }
+                    ],
+                },
+                is_write=True,
+            )
+            return (
+                ctx["role"],
+                ctx["track_id"],
+                ctx["run_id"],
+                {
+                    "report_path": rendered["report_path"],
+                    "report_rel_path": rel_path,
+                    "sha256": rendered["sha256"],
+                    "issue_count": rendered["issue_count"],
+                    "severity_counts": rendered["severity_counts"],
+                    "review_conclusion": rendered["review_conclusion"],
+                },
+            )
+
+        return self._execute_audited("review_report_render", _run)
+
+    # ==================== DOMAIN F: API CONTRACT PLATFORM (4) ====================
+
+    def _get_api_adapter(self) -> ApiPlatformAdapter:
+        return ApiPlatformAdapter.create(self.cfg.api_platform.adapter, **(self.cfg.api_platform.options or {}))
+
+    def api_list(self, *, run_token: str, keyword: str = "", group: str = "") -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "api_list")
+            res = self._get_api_adapter().api_list(keyword=keyword, group=group)
+            return ctx["role"], ctx["track_id"], ctx["run_id"], res
+
+        return self._execute_audited("api_list", _run)
+
+    def api_get(self, *, run_token: str, api_id: str = "", method: str = "", path: str = "") -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "api_get")
+            res = self._get_api_adapter().api_get(api_id=api_id, method=method, path=path)
+            return ctx["role"], ctx["track_id"], ctx["run_id"], res
+
+        return self._execute_audited("api_get", _run)
+
+    def api_diff(
+        self,
+        *,
+        run_token: str,
+        target_group: str,
+        publish_mode: str,
+        apis: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "api_diff")
+            res = self._get_api_adapter().api_diff(apis=apis, target_group=target_group, publish_mode=publish_mode)
+            return ctx["role"], ctx["track_id"], ctx["run_id"], res
+
+        return self._execute_audited("api_diff", _run)
+
+    def api_publish(
+        self,
+        *,
+        gate_id: str,
+        target_group: str,
+        publish_mode: str,
+        apis: list[dict[str, Any]],
+        preview_hash: str,
+        drift_summary: list[dict[str, Any]] | None = None,
+        run_token: str | None = None,
+        track_id: str | None = None,
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            allowed_gates = {"confirm_design"} if publish_mode == "draft_mock" else {"git_authorize"}
+            role, t_id, r_id, gate_data, inspected = self._resolve_gate_authorized_context(
+                tool_name="api_publish",
+                gate_id=gate_id,
+                expected_gate_types=allowed_gates,
+                run_token=run_token,
+                track_id=track_id,
+            )
+            expected_hash = (gate_data.get("payload") or {}).get("api_preview_hash")
+            if expected_hash and expected_hash != preview_hash:
+                raise BridgeError("SNAPSHOT_MISMATCH", "传入的 preview_hash 与确认门禁锁定的 api_preview_hash 不匹配！")
+
+            pub_res = self._get_api_adapter().api_publish(
+                apis=apis,
+                target_group=target_group,
+                publish_mode=publish_mode,
+                preview_hash=preview_hash,
+            )
+            api_refs = [
+                {"api_id": f"{str(a['method']).upper()}:{a['path']}", "method": str(a["method"]).upper(), "path": a["path"], "name": a["name"]}
+                for a in apis
+            ]
+            cb_res = self.api.request(
+                "POST",
+                f"/api/v1/stories/{inspected['story']['story_id']}/contracts/publish-callback",
+                json_body={
+                    "gate_id": gate_id,
+                    "target_group": target_group,
+                    "publish_mode": publish_mode,
+                    "preview_hash": preview_hash,
+                    "api_refs": api_refs,
+                    "drift_summary": drift_summary or [],
+                },
+                is_write=True,
+            )
+            return role, t_id, r_id, {**pub_res, **cb_res}
+
+        return self._execute_audited("api_publish", _run)
+
+
+def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
+    """Register all 23 tools onto an official MCPServer instance."""
+    rt = runtime or SpecHubBridgeRuntime()
+    mcp = MCPServer("spechub")
+
+    def _wrap(res: dict[str, Any]) -> str:
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    # A. Task & State Machine (5)
+    @mcp.tool()
+    def task_init(
+        track_type: str,
+        story_key: str | None = None,
+        project_key: str | None = None,
+        external_source: str = "inline",
+        external_ref: str | None = None,
+        title: str | None = None,
+        figma_url: str | None = None,
+        track_key: str | None = None,
+        stack_profile: str | None = None,
+    ) -> str:
+        """Create a new Story + initial Track, or join an existing Story with a new Track (e.g. backend / frontend)."""
+        return _wrap(
+            rt.task_init(
+                track_type=track_type,
+                story_key=story_key,
+                project_key=project_key,
+                external_source=external_source,
+                external_ref=external_ref,
+                title=title,
+                figma_url=figma_url,
+                track_key=track_key,
+                stack_profile=stack_profile,
+            )
+        )
+
+    @mcp.tool()
+    def task_inspect(
+        track_id: str | None = None,
+        story_key: str | None = None,
+        run_token: str | None = None,
+        sync_artifacts: bool = False,
+    ) -> str:
+        """Inspect authoritative Story/Track state, active run, local receipt status, and pending confirmation gates."""
+        return _wrap(
+            rt.task_inspect(
+                track_id=track_id,
+                story_key=story_key,
+                run_token=run_token,
+                sync_artifacts=sync_artifacts,
+            )
+        )
+
+    @mcp.tool()
+    def task_dispatch(
+        track_id: str,
+        role: Literal["requirement", "design", "development", "code-review", "delivery"],
+        expected_version: int,
+        engine: Literal["opencode2", "codex"] = "opencode2",
+        engine_session_id: str | None = None,
+        scope: dict[str, Any] | None = None,
+    ) -> str:
+        """Dispatch a sub-agent role with CAS version check and receive an `execution_id` and `run_token` (`rt_xxx`)."""
+        return _wrap(
+            rt.task_dispatch(
+                track_id=track_id,
+                role=role,
+                expected_version=expected_version,
+                engine=engine,
+                engine_session_id=engine_session_id,
+                scope=scope,
+            )
+        )
+
+    @mcp.tool()
+    def task_record(
+        track_id: str,
+        run_id: str,
+        execution_id: str,
+        expected_version: int,
+        outcome: Literal["succeeded", "failed", "need_human"],
+        result_json: dict[str, Any],
+        engine: Literal["opencode2", "codex"] = "opencode2",
+        engine_session_id: str | None = None,
+        duration_ms: int | None = None,
+    ) -> str:
+        """Record sub-agent structured result (`succeeded` | `failed` | `need_human`), verify compliance & collect token usage."""
+        return _wrap(
+            rt.task_record(
+                track_id=track_id,
+                run_id=run_id,
+                execution_id=execution_id,
+                expected_version=expected_version,
+                outcome=outcome,
+                result_json=result_json,
+                engine=engine,
+                engine_session_id=engine_session_id,
+                duration_ms=duration_ms,
+            )
+        )
+
+    @mcp.tool()
+    def task_user_event(
+        track_id: str,
+        expected_version: int,
+        action: Literal[
+            "cancel_story",
+            "cancel_track",
+            "approve_lint_exemption",
+            "reset_circuit_breaker",
+            "ack_contract_sync",
+            "complete_delivery",
+        ],
+        payload: dict[str, Any],
+    ) -> str:
+        """Record human intervention (`cancel_story` | `cancel_track` | `approve_lint_exemption` | `reset_circuit_breaker` | `ack_contract_sync` | `complete_delivery`)."""
+        return _wrap(rt.task_user_event(track_id=track_id, expected_version=expected_version, action=action, payload=payload))
+
+    # B. Confirmation Gates (3)
+    @mcp.tool()
+    def gate_request(
+        track_id: str,
+        gate_type: Literal["confirm_design_scope", "confirm_design", "confirm_code", "git_authorize"],
+        expected_version: int,
+        summary: str,
+        payload: dict[str, Any],
+        payload_sha256: str | None = None,
+    ) -> str:
+        """Freeze current artifact/code snapshot SHA256 and open one of the 4 human confirmation gates.
+
+        `payload_sha256` is optional: pass `directory_manifest_sha256` / `aggregate_code_sha256` if already available,
+        or omit it and Bridge will compute the canonical SHA256 automatically (NEVER compute SHA256 manually in JS!).
+        """
+        return _wrap(
+            rt.gate_request(
+                track_id=track_id,
+                gate_type=gate_type,
+                expected_version=expected_version,
+                summary=summary,
+                payload=payload,
+                payload_sha256=payload_sha256,
+            )
+        )
+
+    @mcp.tool()
+    def gate_confirm(
+        gate_id: str,
+        decision: Literal["approve", "reject", "tweak"],
+        payload_sha256: str,
+        comment: str | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> str:
+        """Submit human confirmation decision (`approve` | `reject` | `tweak`) with SHA256 snapshot verification."""
+        return _wrap(
+            rt.gate_confirm(
+                gate_id=gate_id,
+                decision=decision,
+                payload_sha256=payload_sha256,
+                comment=comment,
+                options=options,
+            )
+        )
+
+    @mcp.tool()
+    def gate_wait(gate_id: str, timeout_s: int = 90) -> str:
+        """Long-poll (<=120s) waiting for human confirmation from Web board or terminal."""
+        return _wrap(rt.gate_wait(gate_id=gate_id, timeout_s=timeout_s))
+
+    # C. Spec Compliance & Knowledge (3)
+    @mcp.tool()
+    def spec_get_rules(
+        run_token: str,
+        changed_files: list[str] | None = None,
+        extra_tags: list[str] | None = None,
+    ) -> str:
+        """Fetch active scenario spec rules for this run and acknowledge spec admission gate."""
+        return _wrap(rt.spec_get_rules(run_token=run_token, changed_files=changed_files, extra_tags=extra_tags))
+
+    @mcp.tool()
+    def spec_lint_files(
+        run_token: str,
+        repos: list[str] | None = None,
+        ack_spec_bundle_id: str | None = None,
+    ) -> str:
+        """Run Diff-Hunk scoped stack linters (protecting untouched historical code) and sync findings/exemptions."""
+        return _wrap(rt.spec_lint_files(run_token=run_token, repos=repos, ack_spec_bundle_id=ack_spec_bundle_id))
+
+    @mcp.tool()
+    def knowledge_read(run_token: str, rel_path: str, offset: int = 1, limit: int = 80) -> str:
+        """Read paginated lines from local knowledge Git repository (`INDEX.md` -> category -> article)."""
+        return _wrap(rt.knowledge_read(run_token=run_token, rel_path=rel_path, offset=offset, limit=limit))
+
+    # D. Local Repo, Git & MR/PR (5)
+    @mcp.tool()
+    def repo_root(track_id: str | None = None, repo_names: list[str] | None = None) -> str:
+        """Resolve local workspace root and trusted IDEA repository paths with git remote verification."""
+        return _wrap(rt.repo_root(track_id=track_id, repo_names=repo_names))
+
+    @mcp.tool()
+    def git_prepare_branch(
+        run_token: str,
+        branch_name: str,
+        base_ref: str | None = None,
+        ack_spec_bundle_id: str | None = None,
+    ) -> str:
+        """Create clean feature branches across `change_repos` and acquire single-machine local directory lock."""
+        return _wrap(
+            rt.git_prepare_branch(
+                run_token=run_token,
+                branch_name=branch_name,
+                base_ref=base_ref,
+                ack_spec_bundle_id=ack_spec_bundle_id,
+            )
+        )
+
+    @mcp.tool()
+    def git_review_snapshot(run_token: str, repos: list[str] | None = None) -> str:
+        """Read-only git diff snapshot and cryptographic `code_tree_sha` fingerprint (diff never uploaded to server)."""
+        return _wrap(rt.git_review_snapshot(run_token=run_token, repos=repos))
+
+    @mcp.tool()
+    def git_commit_push(
+        gate_id: str,
+        commit_message: str,
+        run_token: str | None = None,
+        track_id: str | None = None,
+        push_remote: bool = True,
+    ) -> str:
+        """Verify approved `git_authorize` gate & untampered `code_tree_sha`, commit & push repos, and release local locks."""
+        return _wrap(
+            rt.git_commit_push(
+                gate_id=gate_id,
+                commit_message=commit_message,
+                run_token=run_token,
+                track_id=track_id,
+                push_remote=push_remote,
+            )
+        )
+
+    @mcp.tool()
+    def git_create_mr(
+        gate_id: str,
+        title: str,
+        description_md: str,
+        target_base_branch: str = "main",
+        run_token: str | None = None,
+        track_id: str | None = None,
+    ) -> str:
+        """Create or reuse GitHub PR / GitLab MR via pluggable GitHostAdapter and attach links to Track."""
+        return _wrap(
+            rt.git_create_mr(
+                gate_id=gate_id,
+                title=title,
+                description_md=description_md,
+                target_base_branch=target_base_branch,
+                run_token=run_token,
+                track_id=track_id,
+            )
+        )
+
+    # E. Requirement, Artifact & Review Report (3)
+    @mcp.tool()
+    def requirement_fetch(
+        run_token: str,
+        source_type: str | None = None,
+        source_ref: str | None = None,
+        inline_content: str | None = None,
+    ) -> str:
+        """Fetch raw requirement facts read-only via pluggable adapter (`zentao` | `file` | `inline`)."""
+        return _wrap(
+            rt.requirement_fetch(
+                run_token=run_token,
+                source_type=source_type,
+                source_ref=source_ref,
+                inline_content=inline_content,
+            )
+        )
+
+    @mcp.tool()
+    def artifact_commit(
+        run_token: str,
+        files: list[ArtifactFileInput],
+        story_title: str | None = None,
+    ) -> str:
+        """Write workspace artifacts (and `.receipts/<execution_id>.json`), compute manifest SHA256, and sync replica.
+
+        Each item in `files` MUST have `rel_path` (e.g. '01-requirement/req.md' or '.receipts/<execution_id>.json'),
+        `kind` (e.g. 'requirement_doc' / 'handoff_json'), and `content` (UTF-8 text).
+        """
+        return _wrap(
+            rt.artifact_commit(
+                run_token=run_token,
+                files=[f.model_dump() if isinstance(f, BaseModel) else f for f in files],
+                story_title=story_title,
+            )
+        )
+
+    @mcp.tool()
+    def review_report_render(
+        run_token: str,
+        report_type: Literal["code", "sql"],
+        report: dict[str, Any],
+    ) -> str:
+        """Validate conclusion priority rules and render HTML code/SQL review report (`code-review` role exclusive)."""
+        return _wrap(rt.review_report_render(run_token=run_token, report_type=report_type, report=report))
+
+    # F. API Contract Platform (4)
+    @mcp.tool()
+    def api_list(run_token: str, keyword: str = "", group: str = "") -> str:
+        """List API contracts on configured platform (Apifox / YApi)."""
+        return _wrap(rt.api_list(run_token=run_token, keyword=keyword, group=group))
+
+    @mcp.tool()
+    def api_get(run_token: str, api_id: str = "", method: str = "", path: str = "") -> str:
+        """Read a single API contract in platform-neutral JSON format."""
+        return _wrap(rt.api_get(run_token=run_token, api_id=api_id, method=method, path=path))
+
+    @mcp.tool()
+    def api_diff(
+        run_token: str,
+        target_group: str,
+        publish_mode: Literal["draft_mock", "published"],
+        apis: list[dict[str, Any]],
+    ) -> str:
+        """Read-only preflight diff of neutral API contracts against platform, enforcing redlines & returning `preview_hash`."""
+        return _wrap(rt.api_diff(run_token=run_token, target_group=target_group, publish_mode=publish_mode, apis=apis))
+
+    @mcp.tool()
+    def api_publish(
+        gate_id: str,
+        target_group: str,
+        publish_mode: Literal["draft_mock", "published"],
+        apis: list[dict[str, Any]],
+        preview_hash: str,
+        drift_summary: list[dict[str, Any]] | None = None,
+        run_token: str | None = None,
+        track_id: str | None = None,
+    ) -> str:
+        """Publish verified API contracts (`draft_mock` or `published`) after human gate confirmation & notify frontend tracks."""
+        return _wrap(
+            rt.api_publish(
+                gate_id=gate_id,
+                target_group=target_group,
+                publish_mode=publish_mode,
+                apis=apis,
+                preview_hash=preview_hash,
+                drift_summary=drift_summary,
+                run_token=run_token,
+                track_id=track_id,
+            )
+        )
+
+    return mcp

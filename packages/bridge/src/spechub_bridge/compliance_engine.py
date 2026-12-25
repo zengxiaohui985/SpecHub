@@ -1,0 +1,266 @@
+"""Spec compliance engine:
+1. Gate #1 (Spec Admission): Rejects write/lint actions when `spec_acknowledged == False` and attaches baseline rules inline!
+2. Gate #2 (Scenario Slice Injection): Matches changed files & diff regexes against `spec_index.yaml` across active packs.
+3. Diff-Hunk Scoped Linter Dispatch: Runs pluggable LinterRulePlugin adapters strictly inside modified/added diff lines.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import re
+from pathlib import Path
+from typing import Any
+import yaml
+
+from spechub_bridge.adapters.base import LinterRulePlugin, load_external_plugin_dirs
+from spechub_bridge.diff_filter import DiffScope, parse_unified_diff_hunks
+from spechub_bridge.executors.git_exec import build_review_snapshot, resolve_repo_path
+from spechub_bridge.local_store import BridgeError
+
+
+class PackManager:
+    """Loads pluggable Stack / Company Packs (`profile.yaml` + `skills/*/spec_index.yaml` + `linter_rules/*.py`)."""
+
+    def __init__(self, pack_paths: list[str]) -> None:
+        self.pack_dirs = [Path(p).expanduser().resolve() for p in pack_paths if p.strip()]
+        self._loaded_plugins = False
+
+    def ensure_linter_plugins_loaded(self) -> None:
+        if self._loaded_plugins:
+            return
+        rule_dirs = [d / "linter_rules" for d in self.pack_dirs if (d / "linter_rules").is_dir()]
+        load_external_plugin_dirs(rule_dirs)
+        self._loaded_plugins = True
+
+    def load_profile(self, stack_profile: str) -> dict[str, Any]:
+        for d in self.pack_dirs:
+            pf = d / "profile.yaml"
+            if pf.exists():
+                raw = yaml.safe_load(pf.read_text(encoding="utf-8")) or {}
+                profiles = raw.get("profiles") or {}
+                if stack_profile in profiles:
+                    return profiles[stack_profile]
+        return {}
+
+    def load_spec_indices(self, pack_names: list[str] | None = None) -> list[tuple[Path, dict[str, Any]]]:
+        indices: list[tuple[Path, dict[str, Any]]] = []
+        for d in self.pack_dirs:
+            skills_root = d / "skills"
+            search_roots = [skills_root] if skills_root.is_dir() else [d]
+            for sr in search_roots:
+                for idx_file in sorted(sr.glob("*/spec_index.yaml")):
+                    data = yaml.safe_load(idx_file.read_text(encoding="utf-8")) or {}
+                    p_name = str(data.get("pack") or idx_file.parent.name)
+                    if pack_names and p_name not in pack_names:
+                        continue
+                    indices.append((idx_file.parent, data))
+        return indices
+
+    def select_rules_for_context(
+        self,
+        *,
+        stack_profile: str,
+        role: str,
+        changed_files: list[str] | None = None,
+        diff_text: str = "",
+        extra_tags: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        prof = self.load_profile(stack_profile)
+        role_cfg = (prof.get("roles") or {}).get(role) or {}
+        required_packs: list[str] = list(role_cfg.get("required") or [])
+        optional_packs: list[str] = list(role_cfg.get("optional") or [])
+        denied_packs: set[str] = set(role_cfg.get("deny") or [])
+
+        files = [f.replace("\\", "/") for f in (changed_files or [])]
+        # Dynamic file triggers in profile.yaml (e.g. `**/*.sql` -> require `database-standards`)
+        for trig in role_cfg.get("triggers") or []:
+            patterns = trig.get("when_files") or []
+            if any(fnmatch.fnmatch(f, pat) or f.endswith(pat.lstrip("*")) for f in files for pat in patterns):
+                for p in trig.get("require") or []:
+                    if p not in required_packs:
+                        required_packs.append(p)
+
+        active_packs = [p for p in dict.fromkeys([*required_packs, *optional_packs]) if p not in denied_packs]
+        indices = self.load_spec_indices(active_packs or None)
+
+        selected: list[dict[str, Any]] = []
+        seen_codes: set[str] = set()
+        tag_set = set(extra_tags or [])
+
+        for pack_dir, idx_data in indices:
+            p_name = str(idx_data.get("pack") or pack_dir.name)
+            if p_name in denied_packs:
+                continue
+
+            # 1. Baseline rules (always injected for required packs)
+            if not active_packs or p_name in required_packs:
+                for br in idx_data.get("baseline_rules") or []:
+                    code = str(br.get("rule_code") or "")
+                    if code and code not in seen_codes:
+                        seen_codes.add(code)
+                        selected.append(self._enrich_rule(pack_dir, p_name, br))
+
+            # 2. Scenario-triggered rules (by changed file glob, diff regex, or extra_tags)
+            for trig in idx_data.get("triggers") or []:
+                matched = False
+                for pat in trig.get("match_files") or []:
+                    if any(fnmatch.fnmatch(f, pat) or f.endswith(pat.lstrip("*")) for f in files):
+                        matched = True
+                        break
+                if not matched and diff_text and trig.get("match_diff_regex"):
+                    if re.search(str(trig["match_diff_regex"]), diff_text):
+                        matched = True
+                if not matched and tag_set and set(trig.get("tags") or []) & tag_set:
+                    matched = True
+
+                if matched:
+                    snippet = self._read_snippet(pack_dir, trig.get("inject_files") or [])
+                    for r_item in trig.get("rules") or []:
+                        code = str(r_item.get("rule_code") or "")
+                        if code and code not in seen_codes:
+                            seen_codes.add(code)
+                            enriched = self._enrich_rule(pack_dir, p_name, r_item)
+                            if snippet and not enriched.get("reference_excerpt"):
+                                enriched["reference_excerpt"] = snippet
+                            selected.append(enriched)
+
+        return selected
+
+    def _enrich_rule(self, pack_dir: Path, pack_name: str, rule_dict: dict[str, Any]) -> dict[str, Any]:
+        excerpt = ""
+        if rel_f := rule_dict.get("file"):
+            excerpt = self._read_snippet(pack_dir, [str(rel_f)], max_chars=900)
+        return {
+            "pack_name": pack_name,
+            "rule_code": rule_dict["rule_code"],
+            "severity": rule_dict.get("severity", "major"),
+            "title": rule_dict.get("title") or rule_dict.get("summary") or rule_dict["rule_code"],
+            "summary": rule_dict.get("summary") or rule_dict.get("title") or "",
+            "reference_excerpt": excerpt,
+        }
+
+    def _read_snippet(self, pack_dir: Path, rel_files: list[str], max_chars: int = 1200) -> str:
+        chunks = []
+        for rf in rel_files:
+            fp = (pack_dir / rf).resolve()
+            if fp.is_relative_to(pack_dir) and fp.is_file():
+                txt = fp.read_text(encoding="utf-8", errors="replace").strip()
+                chunks.append(f"[{rf}]\n{txt[:max_chars]}")
+        return "\n\n".join(chunks)
+
+    def run_diff_scoped_linters(
+        self,
+        *,
+        stack_profile: str,
+        repos: list[str],
+        code_roots: list[str],
+        run_context: dict[str, Any],
+        extra_sql_dir: Path | None = None,
+    ) -> tuple[str, list[dict[str, Any]], list[str]]:
+        self.ensure_linter_plugins_loaded()
+        prof = self.load_profile(stack_profile)
+        adapter_name = str(prof.get("linter") or "")
+        if not adapter_name or adapter_name not in LinterRulePlugin.registered_names():
+            return (adapter_name or "none", [], [])
+
+        linter: LinterRulePlugin = LinterRulePlugin.create(adapter_name)
+        all_findings: list[dict[str, Any]] = []
+        all_changed_files: list[str] = []
+        combined_diff = ""
+
+        if repos:
+            snap = build_review_snapshot(repos=repos, code_roots=code_roots)
+            for repo_snap in snap["snapshots"]:
+                r_name = repo_snap["repo"]
+                r_path, _ = resolve_repo_path(r_name, code_roots)
+                diff_scope = parse_unified_diff_hunks(repo_snap["diff_text"], repo_snap["untracked_files"])
+                combined_diff += "\n" + repo_snap["diff_text"]
+                all_changed_files.extend(repo_snap["changed_files"])
+
+                raw_list = linter.scan_repo(
+                    repo_dir=r_path,
+                    diff_scope=diff_scope,
+                    context={**run_context, "repo_name": r_name, "full_diff_text": repo_snap["diff_text"]},
+                )
+                for f in raw_list:
+                    # Double guarantee: drop any finding outside DiffScope!
+                    if not diff_scope.includes(f["file_path"], f.get("line_no")):
+                        continue
+                    fp = _compute_finding_fp(
+                        run_context["track_id"],
+                        f["pack_name"],
+                        f["rule_code"],
+                        f"{r_name}/{f['file_path']}",
+                        f.get("anchor") or str(f.get("line_no") or 0),
+                    )
+                    all_findings.append({**f, "file_path": f"{r_name}/{f['file_path']}", "finding_fingerprint": fp})
+
+        # Also support scanning standalone design `.sql` files in `02-design/`
+        if extra_sql_dir and extra_sql_dir.is_dir():
+            sql_files = [p.name for p in sorted(extra_sql_dir.glob("*.sql"))]
+            if sql_files:
+                sql_scope = DiffScope(added_lines_by_file={fn: set() for fn in sql_files}, new_files=set(sql_files))
+                all_changed_files.extend(sql_files)
+                for f in linter.scan_repo(repo_dir=extra_sql_dir, diff_scope=sql_scope, context={**run_context, "design_sql_only": True}):
+                    fp = _compute_finding_fp(
+                        run_context["track_id"],
+                        f["pack_name"],
+                        f["rule_code"],
+                        f"02-design/{f['file_path']}",
+                        f.get("anchor") or str(f.get("line_no") or 0),
+                    )
+                    all_findings.append({**f, "file_path": f"02-design/{f['file_path']}", "finding_fingerprint": fp})
+
+        triggered = [
+            r["rule_code"]
+            for r in self.select_rules_for_context(
+                stack_profile=stack_profile,
+                role=run_context.get("role", "development"),
+                changed_files=all_changed_files,
+                diff_text=combined_diff,
+            )
+        ]
+        # Deduplicate by fingerprint
+        dedup = {item["finding_fingerprint"]: item for item in all_findings}
+        cleaned = [{k: v for k, v in val.items() if k != "anchor"} for val in dedup.values()]
+        return adapter_name, cleaned, triggered
+
+
+def enforce_spec_admission_gate(
+    *,
+    run_ctx: dict[str, Any],
+    ack_spec_bundle_id: str | None,
+    pack_mgr: PackManager,
+    ack_callback: Any,
+) -> None:
+    """Gate #1: If sub-agent hasn't loaded required specs yet, block execution and attach baseline rules right inside the error!"""
+    if run_ctx.get("spec_acknowledged"):
+        return
+    expected_bundle = run_ctx.get("spec_bundle_id") or ""
+    if ack_spec_bundle_id and ack_spec_bundle_id == expected_bundle:
+        rules = pack_mgr.select_rules_for_context(
+            stack_profile=run_ctx.get("stack_profile", "java-backend"),
+            role=run_ctx["role"],
+        )
+        ack_callback(run_ctx["run_id"], expected_bundle, [r["rule_code"] for r in rules])
+        run_ctx["spec_acknowledged"] = True
+        return
+
+    rules = pack_mgr.select_rules_for_context(
+        stack_profile=run_ctx.get("stack_profile", "java-backend"),
+        role=run_ctx["role"],
+    )
+    raise BridgeError(
+        "SPEC_NOT_LOADED",
+        f"规范准入拦截：本任务要求先加载 {run_ctx['role']} 必读规范 (bundle: {expected_bundle})。"
+        f"本次操作尚未执行；下方 attached_rules 已直接为你附上必读规范切片，请阅读后带上 ack_spec_bundle_id='{expected_bundle}' 重试原操作。",
+        details={"expected_spec_bundle_id": expected_bundle},
+        attached_rules=rules,
+        retryable=True,
+    )
+
+
+def _compute_finding_fp(track_id: str, pack_name: str, rule_code: str, file_path: str, anchor: str) -> str:
+    raw = f"{track_id}|{pack_name}|{rule_code}|{file_path}|{anchor}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()

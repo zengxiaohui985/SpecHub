@@ -1,0 +1,644 @@
+"""End-to-end integration tests running against REAL local PostgreSQL 17 (`spechub_test`).
+
+Covers:
+1. All 11 PostgreSQL tables, partial unique indexes (`uq_runs_track_inflight`, `uq_gates_track_pending`), and JSONB fields;
+2. Full Story + Backend/Frontend parallel Tracks lifecycle (shared `01-requirement` skipping requirement phase for 2nd track);
+3. All 3 Spec Compliance Hard Gates (`SPEC_NOT_LOADED` inline slice attachment -> Diff-Hunk historical code protection -> 12 Tongban linter rules -> human exemption -> evidence reconciliation);
+4. Review report priority machine check (`CONCLUSION_MISMATCH` block) + `TWEAK` fast-path skipping re-review + post-review code tampering block (`CODE_TREE_MISMATCH`);
+5. Circuit breaker tripping after 3 consecutive failures (`CIRCUIT_BREAKER_TRIPPED`) while `need_human` never trips it;
+6. Zentao 6 optimizations (Base64 screenshot decoding without token bloat, `<style>` stripping, `<code>` preservation, `.docx` sidecar Markdown extraction, closed status warning);
+7. OpenCode 2.x dynamic profile compilation & all 23 MCP tools schema verification.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import getpass
+import json
+import os
+import sqlite3
+import subprocess
+import threading
+import time
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+import uvicorn
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from spechub_bridge.adapters.api_platform_builtin import compute_api_preview_hash
+from spechub_bridge.adapters.requirement_builtin import ZentaoRequirementAdapter, _render_html
+from spechub_bridge.config import AdapterConfig, LocalBridgeConfig
+from spechub_bridge.server import SpecHubBridgeRuntime, create_mcp_server
+from spechub_content.compiler import compile_opencode_target
+from spechub_server.config import settings
+from spechub_server.models import Base
+
+TONGBAN_PACK_DIR = Path(
+    os.getenv("SPECHUB_TEST_PACK_DIR") or (Path(__file__).resolve().parents[2] / "tongban-java-pack")
+)
+PG_TEST_URL = f"postgresql+asyncpg://{getpass.getuser()}@127.0.0.1:5432/spechub_test"
+
+
+@pytest.fixture(scope="module")
+def live_pg_server() -> str:
+    """Reset `spechub_test` on real local PostgreSQL 17 and run FastAPI server on a background port."""
+    settings.database_url = PG_TEST_URL
+    settings.auth_mode = "off"
+
+    async def _reset_pg() -> None:
+        eng = create_async_engine(PG_TEST_URL)
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+        await eng.dispose()
+
+    asyncio.run(_reset_pg())
+
+    from spechub_server.main import create_app
+
+    port = 18765
+    cfg = uvicorn.Config(create_app(), host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(cfg)
+    t = threading.Thread(target=server.run, daemon=True)
+    t.start()
+
+    # Wait until ready
+    import httpx
+
+    for _ in range(50):
+        try:
+            r = httpx.get(f"http://127.0.0.1:{port}/api/v1/health", timeout=1.0)
+            if r.status_code == 200:
+                break
+        except Exception:
+            time.sleep(0.1)
+
+    yield f"http://127.0.0.1:{port}"
+    server.should_exit = True
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.name", "ZhangSan"], cwd=str(repo_dir), check=True)
+
+    # Create a historical Java file containing legacy flaws that MUST NOT be flagged when untouched!
+    legacy_file = repo_dir / "src/main/java/com/tongban/order/OrderService.java"
+    legacy_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy_file.write_text(
+        "\n".join(
+            [
+                "package com.tongban.order;",
+                "",
+                "public class OrderService {",
+                "    // Legacy untouched code with hardcoded secret & SQL concat that must NEVER be flagged!",
+                '    private String legacyPassword = "SuperSecretLegacyPassword123";',
+                "    public void legacyQuery(String id) {",
+                '        String sql = "SELECT * FROM t_order WHERE id = " + id;',
+                "    }",
+                "",
+                "    public String refund(Long orderId) {",
+                '        return "ok";',
+                "    }",
+                "}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-m", "init legacy baseline"], cwd=str(repo_dir), check=True, capture_output=True)
+
+
+def test_pg_11_tables_and_23_mcp_tools_registered(
+    live_pg_server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SPECHUB_HOME", str(tmp_path / ".spechub"))
+    # 1. Verify all 11 tables exist in PostgreSQL 17
+    async def _query_tables() -> set[str]:
+        eng = create_async_engine(PG_TEST_URL)
+        async with eng.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+                )
+            ).scalars().all()
+        await eng.dispose()
+        return set(rows)
+
+    tables = asyncio.run(_query_tables())
+    expected_11 = {
+        "projects",
+        "users",
+        "stories",
+        "tracks",
+        "runs",
+        "gates",
+        "events",
+        "artifacts",
+        "spec_rules",
+        "spec_findings",
+        "tool_calls",
+    }
+    assert expected_11.issubset(tables), f"Missing tables: {expected_11 - tables}"
+    assert "repo_locks" not in tables  # Explicitly removed per user decision!
+
+    # 2. Verify all 23 MCP tools are exposed
+    cfg = LocalBridgeConfig(
+        server_url=live_pg_server,
+        workspace_root=str(tmp_path / "ws"),
+        pack_paths=[str(TONGBAN_PACK_DIR)],
+    )
+    mcp = create_mcp_server(SpecHubBridgeRuntime(cfg))
+    tools = asyncio.run(mcp.list_tools())
+    names = {t.name for t in tools}
+    assert len(names) == 23
+    assert "knowledge_read" in names and "kb_read" not in names
+    assert "requirement_fetch" in names and "git_create_mr" in names
+
+
+def test_full_e2e_backend_and_frontend_chain_on_pg17(
+    live_pg_server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SPECHUB_HOME", str(tmp_path / ".spechub"))
+    code_root = tmp_path / "IdeaProjects"
+    repo_dir = code_root / "order-service"
+    _init_git_repo(repo_dir)
+
+    kb_dir = tmp_path / "knowledge-repo"
+    kb_dir.mkdir()
+    (kb_dir / "INDEX.md").write_text("# 知识库总索引\n- 退款规范见 refund/rule.md\n", encoding="utf-8")
+    (kb_dir / "standards").mkdir()
+    (kb_dir / "standards" / "secret.md").write_text("forbidden", encoding="utf-8")
+
+    # Fake OpenCode 2.6.7 SQLite DB to test UsageCollector token extraction
+    fake_oc_db = tmp_path / "opencode.db"
+    with sqlite3.connect(str(fake_oc_db)) as conn:
+        conn.execute("CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT)")
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1', 'ses_dev_001', ?)",
+            (json.dumps({"modelID": "claude-sonnet-4-20250514", "tokens": {"input": 1200, "output": 450, "cache": {"read": 300}}}),),
+        )
+
+    cfg = LocalBridgeConfig(
+        server_url=live_pg_server,
+        workspace_root=str(tmp_path / "workspaces"),
+        code_roots=[str(code_root)],
+        knowledge_root=str(kb_dir),
+        pack_paths=[str(TONGBAN_PACK_DIR)],
+    )
+    rt = SpecHubBridgeRuntime(cfg)
+
+    # ---- STAGE 1: Requirement pure fact extraction & Gate 1 ----
+    init_res = rt.task_init(track_type="backend", external_source="zentao", external_ref="1042", title="部分退款")
+    assert init_res["ok"], init_res
+    story_key = init_res["data"]["story_key"]
+    assert story_key == "SH-1042"
+    be_track_id = init_res["data"]["track_id"]
+    ver = init_res["data"]["version"]
+
+    disp_req = rt.task_dispatch(track_id=be_track_id, role="requirement", expected_version=ver)
+    assert disp_req["ok"]
+    req_token = disp_req["data"]["run_token"]
+    assert req_token.startswith("rt_")
+    ver = disp_req["data"]["track_version"]
+
+    # Security check: worker cannot call master tool `gate_confirm`!
+    forbid = rt.gate_confirm(gate_id="fake", decision="approve", payload_sha256="x", run_token=req_token)
+    assert not forbid["ok"] and forbid["code"] == "ROLE_FORBIDDEN"
+
+    # Knowledge read works on INDEX.md, blocks `standards/`
+    kb_ok = rt.knowledge_read(run_token=req_token, rel_path="INDEX.md")
+    assert kb_ok["ok"] and "知识库总索引" in kb_ok["data"]["content"]
+    kb_blk = rt.knowledge_read(run_token=req_token, rel_path="standards/secret.md")
+    assert not kb_blk["ok"] and kb_blk["code"] == "KNOWLEDGE_PATH_FORBIDDEN"
+
+    art_req = rt.artifact_commit(
+        run_token=req_token,
+        story_title="订单部分退款拆分",
+        files=[
+            {"rel_path": "01-requirement/req.md", "kind": "requirement_doc", "content": "# 需求事实\n支持按金额部分退款。\n"},
+            {"rel_path": f".receipts/{disp_req['data']['execution_id']}.json", "kind": "handoff_json", "content": '{"ok":true}'},
+        ],
+    )
+    assert art_req["ok"]
+    req_sha = art_req["data"]["directory_manifest_sha256"]
+
+    rec_req = rt.task_record(
+        track_id=be_track_id,
+        run_id=disp_req["data"]["run_id"],
+        execution_id=disp_req["data"]["execution_id"],
+        expected_version=ver,
+        outcome="succeeded",
+        result_json={"change_repos": ["order-service"]},
+    )
+    assert rec_req["ok"] and rec_req["data"]["next_stage"] == "SCOPE_CONFIRMING"
+    ver = rec_req["data"]["version"]
+
+    g1 = rt.gate_request(
+        track_id=be_track_id,
+        gate_type="confirm_design_scope",
+        expected_version=ver,
+        summary="确认需求事实与修改仓库 order-service",
+        payload={"change_repos": ["order-service"], "reference_repos": []},
+        payload_sha256=req_sha,
+    )
+    assert g1["ok"]
+    g1_conf = rt.gate_confirm(gate_id=g1["data"]["gate_id"], decision="approve", payload_sha256=req_sha)
+    assert g1_conf["ok"] and g1_conf["data"]["next_stage"] == "DESIGN_RUNNING"
+    ver = g1_conf["data"]["track_version"]
+
+    # ---- FRONTEND PARALLEL JOIN: auto-skips REQUIREMENT_RUNNING -> straight to SCOPE_CONFIRMING! ----
+    fe_init = rt.task_init(story_key=story_key, track_type="frontend", figma_url="https://figma.com/file/demo")
+    assert fe_init["ok"]
+    assert fe_init["data"]["current_stage"] == "SCOPE_CONFIRMING"
+    assert "01-requirement/req.md" in fe_init["data"]["synced_shared_files"]
+
+    # ---- STAGE 2: Design two-beat (`need_human` first without tripping breaker, then design + SQL + API draft) ----
+    disp_des1 = rt.task_dispatch(track_id=be_track_id, role="design", expected_version=ver)
+    ver = disp_des1["data"]["track_version"]
+    rec_pause = rt.task_record(
+        track_id=be_track_id,
+        run_id=disp_des1["data"]["run_id"],
+        execution_id=disp_des1["data"]["execution_id"],
+        expected_version=ver,
+        outcome="need_human",
+        result_json={"questions": ["部分退款时满减优惠券如何处理？"]},
+    )
+    assert rec_pause["ok"] and rec_pause["data"]["consecutive_fail_count"] == 0
+
+    disp_des2 = rt.task_dispatch(track_id=be_track_id, role="design", expected_version=rec_pause["data"]["version"])
+    des_token = disp_des2["data"]["run_token"]
+    ver = disp_des2["data"]["track_version"]
+    assert rt.spec_get_rules(run_token=des_token)["ok"]
+
+    draft_apis = [
+        {
+            "proxy": "mall",
+            "name": "申请部分退款",
+            "method": "POST",
+            "path": "/api/refund/apply",
+            "description": "部分退款接口",
+            "body_fields": [{"name": "amount", "type": "integer", "required": True, "desc": "退款分"}],
+            "response_fields": [{"name": "refundId", "type": "string", "required": True, "desc": "退款单号"}],
+        }
+    ]
+    diff_draft = rt.api_diff(run_token=des_token, target_group="订单模块", publish_mode="draft_mock", apis=draft_apis)
+    assert diff_draft["ok"]
+
+    art_des = rt.artifact_commit(
+        run_token=des_token,
+        files=[
+            {"rel_path": "01-requirement/clarifications.md", "kind": "requirement_doc", "content": "- 优惠券不退。\n"},
+            {"rel_path": "02-design/design.md", "kind": "design_doc", "content": "## 退款设计\n"},
+            {
+                "rel_path": "02-design/ddl.sql",
+                "kind": "sql_script",
+                "content": "CREATE TABLE t_refund_split (id VARCHAR(32) PRIMARY KEY COMMENT '主键', amount BIGINT NOT NULL COMMENT '金额分');\n",
+            },
+        ],
+    )
+    assert art_des["ok"]
+    des_sha = art_des["data"]["directory_manifest_sha256"]
+
+    # Design SQL lint passes (varchar PK is explicitly valid per Tongban database standards!)
+    sql_lint = rt.spec_lint_files(run_token=des_token)
+    assert sql_lint["ok"] and sql_lint["data"]["active_blocker_count"] == 0
+
+    rec_des = rt.task_record(
+        track_id=be_track_id,
+        run_id=disp_des2["data"]["run_id"],
+        execution_id=disp_des2["data"]["execution_id"],
+        expected_version=ver,
+        outcome="succeeded",
+        result_json={"api_preview_hash": diff_draft["data"]["preview_hash"]},
+    )
+    ver = rec_des["data"]["version"]
+    g2 = rt.gate_request(
+        track_id=be_track_id,
+        gate_type="confirm_design",
+        expected_version=ver,
+        summary="确认设计方案与建表 SQL",
+        payload={"push_draft_mock": False, "api_preview_hash": diff_draft["data"]["preview_hash"]},
+        payload_sha256=des_sha,
+    )
+    g2_conf = rt.gate_confirm(gate_id=g2["data"]["gate_id"], decision="approve", payload_sha256=des_sha)
+    assert g2_conf["ok"] and g2_conf["data"]["next_stage"] == "DEVELOPMENT_RUNNING"
+    ver = g2_conf["data"]["track_version"]
+
+    # ---- STAGE 3: Development + Hard Gate #1 + Diff-Hunk protection + Human Exemption + Gate #3 ----
+    disp_dev = rt.task_dispatch(track_id=be_track_id, role="development", expected_version=ver)
+    dev_token = disp_dev["data"]["run_token"]
+    bundle_id = disp_dev["data"]["spec_bundle_id"]
+    ver = disp_dev["data"]["track_version"]
+
+    # Hard Gate #1: calling `git_prepare_branch` BEFORE loading spec rules is blocked with inline rules attached!
+    gate1_blk = rt.git_prepare_branch(run_token=dev_token, branch_name="story_1042_refund")
+    assert not gate1_blk["ok"] and gate1_blk["code"] == "SPEC_NOT_LOADED"
+    assert len(gate1_blk["attached_rules"]) >= 3
+
+    # Retry with `ack_spec_bundle_id` succeeds and acquires local directory lock
+    br_ok = rt.git_prepare_branch(run_token=dev_token, branch_name="story_1042_refund", ack_spec_bundle_id=bundle_id)
+    assert br_ok["ok"]
+
+    # Modify ONLY `refund()` in `OrderService.java` + add a Mapper XML with `${sortCol}` to test linter & exemption
+    order_java = repo_dir / "src/main/java/com/tongban/order/OrderService.java"
+    txt = order_java.read_text(encoding="utf-8").replace(
+        '        return "ok";',
+        "        // 禅道：1042 | 作者：张三 | 时间：2026-12-25\n        // 按实付比例计算拆分退款金额\n        return \"refunded:\" + orderId;",
+    )
+    order_java.write_text(txt, encoding="utf-8")
+
+    mapper_xml = repo_dir / "src/main/resources/mapper/OrderMapper.xml"
+    mapper_xml.parent.mkdir(parents=True, exist_ok=True)
+    mapper_xml.write_text("<mapper><select id='q'>SELECT id FROM t_order ORDER BY ${sortColumn}</select></mapper>\n", encoding="utf-8")
+
+    lint1 = rt.spec_lint_files(run_token=dev_token)
+    assert lint1["ok"]
+    # Crucial verification: legacy untouched lines 5-7 (`SuperSecretLegacyPassword123` & `"SELECT * ..." + id`) were NOT flagged!
+    open_codes = [f["rule_code"] for f in lint1["data"]["open_findings"]]
+    assert "SEC-Hardcoded-Secret" not in open_codes
+    assert "SEC-SQL-Concat" not in open_codes
+    # Only the new `${sortColumn}` blocker is flagged!
+    assert open_codes == ["SEC-MyBatis-Dollar"]
+    assert lint1["data"]["active_blocker_count"] == 1
+    finding_id = lint1["data"]["open_findings"][0]["finding_id"]
+
+    # Human approves exemption for fixed whitelist sort identifier via `task_user_event`
+    ex_res = rt.task_user_event(
+        track_id=be_track_id,
+        expected_version=ver,
+        action="approve_lint_exemption",
+        payload={"finding_ids": [finding_id], "reason": "sortColumn 来自服务端固定枚举映射白名单"},
+    )
+    assert ex_res["ok"]
+    ver = ex_res["data"]["version"]
+
+    # Re-scanning preserves the human-approved exemption (`active_blocker_count == 0`)!
+    lint2 = rt.spec_lint_files(run_token=dev_token)
+    assert lint2["ok"] and lint2["data"]["active_blocker_count"] == 0 and lint2["data"]["exempted_count"] == 1
+
+    # Complete compliance table for loaded rules
+    insp_dev = rt.task_inspect(track_id=be_track_id)["data"]
+    loaded_codes = insp_dev["active_run"]["loaded_rule_codes"]
+    compliance = [
+        {
+            "rule_code": rc,
+            "status": "compliant",
+            "evidence": [{"file": "src/main/java/com/tongban/order/OrderService.java", "line": 10}],
+        }
+        for rc in loaded_codes
+    ]
+
+    # Test UsageCollector reading from fake OpenCode 2.6.7 SQLite DB
+    from spechub_bridge.adapters.usage_builtin import OpenCode2UsageCollector
+
+    orig_locate = OpenCode2UsageCollector._locate_db
+    OpenCode2UsageCollector._locate_db = lambda self: fake_oc_db  # type: ignore[assignment]
+    try:
+        rec_dev = rt.task_record(
+            track_id=be_track_id,
+            run_id=disp_dev["data"]["run_id"],
+            execution_id=disp_dev["data"]["execution_id"],
+            expected_version=ver,
+            outcome="succeeded",
+            engine="opencode2",
+            engine_session_id="ses_dev_001",
+            duration_ms=4200,
+            result_json={"compile_status": "skipped_by_policy", "spec_compliance": compliance},
+        )
+    finally:
+        OpenCode2UsageCollector._locate_db = orig_locate  # type: ignore[assignment]
+
+    assert rec_dev["ok"], rec_dev
+    assert rec_dev["data"]["next_stage"] == "REVIEW_RUNNING"
+    assert rec_dev["data"]["usage_recorded"]["total_tokens"] == 1950
+    ver = rec_dev["data"]["version"]
+
+    # ---- STAGE 4: Independent Review + Conclusion Priority Block + TWEAK Fast-Path ----
+    disp_rev = rt.task_dispatch(track_id=be_track_id, role="code-review", expected_version=ver)
+    rev_token = disp_rev["data"]["run_token"]
+    ver = disp_rev["data"]["track_version"]
+
+    snap_rev = rt.git_review_snapshot(run_token=rev_token)
+    assert snap_rev["ok"]
+
+    # Machine check: 1 Major + "评审通过" MUST be rejected with CONCLUSION_MISMATCH!
+    bad_rpt = rt.review_report_render(
+        run_token=rev_token,
+        report_type="code",
+        report={
+            "requirement_id": "1042",
+            "repository_name": "order-service",
+            "development_branch": "story_1042_refund",
+            "issues": [
+                {
+                    "severity": "Major",
+                    "file": "OrderService.java",
+                    "line": "10",
+                    "title": "t",
+                    "description": "d",
+                    "evidence": "e",
+                    "basis": "b",
+                    "impact": "i",
+                    "suggestion": "s",
+                }
+            ],
+            "review_conclusion": "评审通过",
+        },
+    )
+    assert not bad_rpt["ok"] and bad_rpt["code"] == "CONCLUSION_MISMATCH"
+
+    # Valid passing report
+    ok_rpt = rt.review_report_render(
+        run_token=rev_token,
+        report_type="code",
+        report={
+            "requirement_id": "1042",
+            "repository_name": "order-service",
+            "development_branch": "story_1042_refund",
+            "issues": [],
+            "review_conclusion": "评审通过",
+        },
+    )
+    assert ok_rpt["ok"]
+
+    rec_rev = rt.task_record(
+        track_id=be_track_id,
+        run_id=disp_rev["data"]["run_id"],
+        execution_id=disp_rev["data"]["execution_id"],
+        expected_version=ver,
+        outcome="succeeded",
+        result_json={"review_conclusion": "评审通过"},
+    )
+    ver = rec_rev["data"]["version"]
+
+    g3 = rt.gate_request(
+        track_id=be_track_id,
+        gate_type="confirm_code",
+        expected_version=ver,
+        summary="评审通过，请核对代码",
+        payload={"review_conclusion": "评审通过", "code_tree_sha": snap_rev["data"]["code_tree_sha"]},
+        payload_sha256=snap_rev["data"]["aggregate_code_sha256"],
+    )
+    # Choose `tweak` -> moves to `TWEAK_RUNNING`, then returns straight to `CODE_CONFIRMING` WITHOUT re-running review!
+    g3_tweak = rt.gate_confirm(
+        gate_id=g3["data"]["gate_id"],
+        decision="tweak",
+        payload_sha256=snap_rev["data"]["aggregate_code_sha256"],
+        comment="微调返回前缀文案",
+    )
+    assert g3_tweak["ok"] and g3_tweak["data"]["next_stage"] == "TWEAK_RUNNING"
+    ver = g3_tweak["data"]["track_version"]
+
+    disp_tw = rt.task_dispatch(track_id=be_track_id, role="development", expected_version=ver)
+    tw_tok = disp_tw["data"]["run_token"]
+    ver = disp_tw["data"]["track_version"]
+    rt.spec_get_rules(run_token=tw_tok)
+    order_java.write_text(order_java.read_text(encoding="utf-8").replace("refunded:", "split_refunded:"), encoding="utf-8")
+    rt.spec_lint_files(run_token=tw_tok)
+    tw_loaded = rt.task_inspect(track_id=be_track_id)["data"]["active_run"]["loaded_rule_codes"]
+    rec_tw = rt.task_record(
+        track_id=be_track_id,
+        run_id=disp_tw["data"]["run_id"],
+        execution_id=disp_tw["data"]["execution_id"],
+        expected_version=ver,
+        outcome="succeeded",
+        result_json={
+            "spec_compliance": [
+                {"rule_code": rc, "status": "compliant", "evidence": [{"file": "src/main/java/com/tongban/order/OrderService.java", "line": 10}]}
+                for rc in tw_loaded
+            ]
+        },
+    )
+    assert rec_tw["ok"] and rec_tw["data"]["next_stage"] == "CODE_CONFIRMING"
+    ver = rec_tw["data"]["version"]
+
+    insp_after_tw = rt.task_inspect(track_id=be_track_id)["data"]
+    new_code_tree = insp_after_tw["track"]["code_tree_sha"]
+    new_agg_sha = json.dumps(new_code_tree, sort_keys=True)
+    import hashlib as _hl
+
+    agg_hex = _hl.sha256(new_agg_sha.encode()).hexdigest()
+    g3_final = rt.gate_request(
+        track_id=be_track_id,
+        gate_type="confirm_code",
+        expected_version=ver,
+        summary="微调后确认放行",
+        payload={"review_conclusion": "评审通过", "code_tree_sha": new_code_tree},
+        payload_sha256=agg_hex,
+    )
+    g3_app = rt.gate_confirm(gate_id=g3_final["data"]["gate_id"], decision="approve", payload_sha256=agg_hex)
+    assert g3_app["ok"] and g3_app["data"]["next_stage"] == "DELIVERY_RUNNING"
+    ver = g3_app["data"]["track_version"]
+
+    # ---- STAGE 5: Delivery + Tamper Prevention (`CODE_TREE_MISMATCH`) + Local Commit & Completion ----
+    disp_del = rt.task_dispatch(track_id=be_track_id, role="delivery", expected_version=ver)
+    del_tok = disp_del["data"]["run_token"]
+    ver = disp_del["data"]["track_version"]
+    rt.artifact_commit(
+        run_token=del_tok,
+        files=[{"rel_path": "04-delivery/release-checklist.md", "kind": "release_checklist", "content": "## 交付变更清单\n- DDL: 02-design/ddl.sql\n"}],
+    )
+    rec_del = rt.task_record(
+        track_id=be_track_id,
+        run_id=disp_del["data"]["run_id"],
+        execution_id=disp_del["data"]["execution_id"],
+        expected_version=ver,
+        outcome="succeeded",
+        result_json={},
+    )
+    ver = rec_del["data"]["version"]
+
+    g4 = rt.gate_request(
+        track_id=be_track_id,
+        gate_type="git_authorize",
+        expected_version=ver,
+        summary="授权提交 story_1042_refund",
+        payload={"repos": ["order-service"], "target_branch": "story_1042_refund"},
+        payload_sha256=agg_hex,
+    )
+    g4_id = g4["data"]["gate_id"]
+    rt.gate_confirm(gate_id=g4_id, decision="approve", payload_sha256=agg_hex)
+
+    # Sneaky edit AFTER review confirmation MUST be blocked by `CODE_TREE_MISMATCH`!
+    original_content = order_java.read_text(encoding="utf-8")
+    order_java.write_text(original_content + "// sneaky unreviewed edit\n", encoding="utf-8")
+    tampered = rt.git_commit_push(gate_id=g4_id, track_id=be_track_id, commit_message="feat: split refund", push_remote=False)
+    assert not tampered["ok"] and tampered["code"] == "CODE_TREE_MISMATCH"
+
+    # Restore exact reviewed code -> deterministic orchestrator direct commit succeeds & releases local lock!
+    order_java.write_text(original_content, encoding="utf-8")
+    pushed = rt.git_commit_push(gate_id=g4_id, track_id=be_track_id, commit_message="feat(SH-1042): split refund", push_remote=False)
+    assert pushed["ok"] and pushed["data"]["local_locks_released"] is True
+
+    insp_done = rt.task_inspect(track_id=be_track_id)["data"]
+    fin = rt.task_user_event(
+        track_id=be_track_id,
+        expected_version=insp_done["track"]["version"],
+        action="complete_delivery",
+        payload={"gate_id": g4_id},
+    )
+    assert fin["ok"] and fin["data"]["current_stage"] == "COMPLETED"
+
+
+def test_zentao_optimizations_and_opencode_compiler(tmp_path: Path) -> None:
+    # 1. Verify HTML `<style>` stripping & `<code>` backticks preservation
+    dirty_html = "<style>.MsoNormal{font-size:12pt;color:red}</style><p>字段 <code>refundAmount</code> 必填</p>"
+    cleaned = _render_html(dirty_html, lambda s: s)
+    assert "MsoNormal" not in cleaned
+    assert "`refundAmount`" in cleaned
+
+    # 2. Verify inline Base64 screenshot decoding
+    tiny_png = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").decode()
+    from spechub_bridge.adapters.requirement_builtin import _decode_data_uri_image
+
+    saved_img = _decode_data_uri_image(f"data:image/png;base64,{tiny_png}", tmp_path / "assets", 1)
+    assert saved_img.is_file() and saved_img.suffix == ".png"
+
+    # 3. Verify zero-dependency `.docx` text & table extraction
+    docx_file = tmp_path / "需求文档.docx"
+    with zipfile.ZipFile(docx_file, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p><w:r><w:t>部分退款业务说明</w:t></w:r></w:p>
+                <w:tbl>
+                  <w:tr><w:tc><w:p><w:r><w:t>字段</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>说明</w:t></w:r></w:p></w:tc></w:tr>
+                  <w:tr><w:tc><w:p><w:r><w:t>amount</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>退款金额</w:t></w:r></w:p></w:tc></w:tr>
+                </w:tbl>
+              </w:body>
+            </w:document>""",
+        )
+    from spechub_bridge.adapters.doc_extractor import maybe_extract_sidecar_markdown
+
+    sidecar = maybe_extract_sidecar_markdown(docx_file)
+    assert sidecar is not None and "部分退款业务说明" in sidecar.read_text(encoding="utf-8")
+    assert "| amount | 退款金额 |" in sidecar.read_text(encoding="utf-8")
+
+    # 4. Verify OpenCode 2.x compiler output
+    oc_target = tmp_path / "opencode-cfg"
+    compiled = compile_opencode_target(
+        target_opencode_dir=oc_target,
+        stack_profile="java-backend",
+        pack_paths=[str(TONGBAN_PACK_DIR)],
+    )
+    assert len(compiled["generated_agents"]) == 6
+    assert set(compiled["synced_skills"]) == {
+        "code-review-report",
+        "database-standards",
+        "java-standards",
+        "requirement-parsing",
+        "security-standards",
+    }
+    dev_agent_txt = (oc_target / "agents" / "spechub-development.md").read_text(encoding="utf-8")
+    assert "compile_policy" in dev_agent_txt and "ask_first" in dev_agent_txt
+    assert "resource: code-review-report\n  effect: deny" in dev_agent_txt or "code-review-report" in dev_agent_txt

@@ -1,0 +1,17 @@
+[project]
+name = "spechub-content"
+version = "0.1.0"
+description = "SpecHub Universal Agent Role Templates & Client Profile Compiler"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0.1",
+    "jinja2>=3.1.4",
+    "pydantic>=2.10.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spechub_content"]
