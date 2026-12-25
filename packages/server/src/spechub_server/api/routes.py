@@ -1728,7 +1728,7 @@ async def board_stories(
     _: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    stories = (await db.execute(select(Story).order_by(desc(Story.updated_at)).limit(100))).scalars().all()
+    stories = (await db.execute(select(Story).order_by(desc(Story.updated_at)).limit(300))).scalars().all()
     all_users = {u.id: u for u in (await db.execute(select(User))).scalars().all()}
     pending_gates_rows = (
         await db.execute(select(Gate).where(Gate.status == "pending"))
@@ -1786,6 +1786,8 @@ async def board_stories(
                     "total_tokens": tot_tok,
                     "ai_duration_ms": ai_dur_by_track.get(t.id, 0),
                     "last_model": last_model,
+                    "updated_at": t.updated_at.isoformat() if t.updated_at else None,
+                    "completed_at": t.completed_at.isoformat() if t.completed_at else None,
                     "mr_links": t.mr_links or [],
                     "contract_drift_pending": (
                         t.track_type == "frontend"

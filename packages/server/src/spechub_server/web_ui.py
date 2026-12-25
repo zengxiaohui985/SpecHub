@@ -270,12 +270,29 @@ textarea{width:100%;resize:vertical;line-height:1.6}
 .pill.active{background:var(--pri-soft);color:var(--pri);font-weight:600}
 
 /* Team Kanban & Grouped Story List */
-.kanban{display:flex;gap:12px;overflow-x:auto;padding-bottom:6px}
-.kcol{background:var(--content);border:1px solid var(--bd);border-radius:12px;padding:12px;flex:1;min-width:215px;display:flex;flex-direction:column;gap:10px}
-.kcol-hdr{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600;padding:0 2px}
-.kcard{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px;cursor:pointer;transition:border-color .14s}
-.kcard:hover{border-color:var(--pri-bd)}
-.kcard-foot{display:flex;justify-content:space-between;align-items:center;padding-top:8px;border-top:1px solid var(--bd-soft);font-size:12px;color:var(--sub)}
+.sel-wrap{position:relative;display:inline-flex;align-items:center}
+.sel-wrap select{appearance:none;-webkit-appearance:none;padding:7px 28px 7px 11px;cursor:pointer}
+.sel-wrap::after{content:"▾";position:absolute;right:10px;pointer-events:none;font-size:12px;color:var(--sub)}
+.toolbar-sep{width:100%;height:1px;background:var(--bd-soft);margin:2px 0}
+.kanban{display:flex;gap:14px;overflow-x:auto;padding-bottom:8px;align-items:stretch}
+.kcol{background:var(--content);border:1px solid var(--bd);border-radius:16px;flex:1;min-width:232px;display:flex;flex-direction:column;overflow:hidden}
+.kcol-hdr{background:var(--card);border-bottom:1px solid var(--bd);padding:12px 14px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-shrink:0}
+.kcol-hdr-left{display:flex;align-items:center;gap:10px;min-width:0}
+.kcol-idx{width:24px;height:24px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:700;flex-shrink:0}
+.kcol-title{font-size:12px;font-weight:700;color:var(--fg);line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kcol-sub{font-size:12px;color:var(--sub);line-height:1.25;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kcol-cnt{min-width:24px;height:24px;padding:0 8px;border-radius:99px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+.kcol-body{padding:12px;display:flex;flex-direction:column;gap:10px;flex:1;min-height:300px;max-height:calc(100vh - 340px);overflow-y:auto}
+.kcol-empty{flex:1;min-height:140px;border:1px dashed var(--bd);border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--sub);opacity:.62}
+.kcard{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:13px 14px;display:flex;flex-direction:column;gap:9px;cursor:pointer;box-shadow:0 2px 6px rgba(15,23,42,.05),0 1px 2px rgba(15,23,42,.03);transition:transform .14s,box-shadow .14s,border-color .14s}
+.kcard:hover{border-color:var(--pri-bd);transform:translateY(-1px);box-shadow:0 8px 18px rgba(15,23,42,.09)}
+.kcard.muted{opacity:.6}
+.kcard-title{font-size:12px;font-weight:600;line-height:1.45;color:var(--fg)}
+.kcard-meta{font-size:12px;color:var(--sub)}
+.kcard-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:9px;border-top:1px solid var(--bd-soft);font-size:12px;color:var(--sub)}
+.kavatar{width:20px;height:20px;border-radius:99px;background:var(--pri-soft);color:var(--pri);display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;flex-shrink:0}
+.kmore-btn{width:100%;padding:8px;border-radius:9px;border:1px dashed var(--bd);background:var(--card);color:var(--sub);font-size:12px;cursor:pointer}
+.kmore-btn:hover{border-color:var(--pri-bd);color:var(--pri)}
 .sgroup{background:var(--card);border:1px solid var(--bd);border-radius:16px;overflow:hidden;box-shadow:var(--shadow)}
 .sgroup-hdr{padding:12px 20px;background:var(--content);border-bottom:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 .sgroup-row{padding:14px 20px;display:flex;align-items:center;justify-content:space-between;gap:16px;cursor:pointer;border-bottom:1px solid var(--bd-soft);transition:background .12s}
@@ -736,6 +753,10 @@ const state = {
   metrics: null,
   projects: [],
   teamLayout: "kanban",   // kanban | list
+  teamRange: "7d",        // 7d | 30d | all | custom
+  teamDateFrom: "",
+  teamDateTo: "",
+  teamShowAllDone: false,
   teamSearch: "",
   teamSide: "all",
   teamOwner: "all",
@@ -1062,82 +1083,209 @@ function renderMyView(){
 }
 
 /* ===== VIEW 2: 团队看板 ===== */
+function fmtDateInput(d){
+  const p = n => String(n).padStart(2,"0");
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
+}
+function setTeamRange(r){
+  state.teamRange = r;
+  state.teamShowAllDone = false;
+  if(r === "custom" && (!state.teamDateFrom || !state.teamDateTo)){
+    const now = new Date(), start = new Date();
+    start.setDate(now.getDate() - 6);
+    state.teamDateFrom = fmtDateInput(start);
+    state.teamDateTo = fmtDateInput(now);
+  }
+  renderTeamView();
+}
+function teamRangeBounds(){
+  const now = new Date();
+  if(state.teamRange === "all") return { fromMs: null, toMs: null, hint: "全部历史需求（最多近 300 条）" };
+  if(state.teamRange === "custom"){
+    const fromMs = state.teamDateFrom ? new Date(state.teamDateFrom + "T00:00:00").getTime() : null;
+    const toMs = state.teamDateTo ? new Date(state.teamDateTo + "T23:59:59.999").getTime() : null;
+    const lbl = `${state.teamDateFrom||"最早"} ~ ${state.teamDateTo||"至今"}`;
+    return { fromMs, toMs, hint: `自定义区间：${lbl}` };
+  }
+  const days = state.teamRange === "30d" ? 30 : 7;
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1));
+  return { fromMs: start.getTime(), toMs: null, hint: `默认近 ${days} 天 · 进行中与待确认单始终保留` };
+}
+function trackMatchesTeamRange(s, t, bounds){
+  if(state.teamRange === "all") return true;
+  const refIso = t.completed_at || t.updated_at || s.updated_at;
+  const ts = refIso ? new Date(refIso).getTime() : 0;
+  if(state.teamRange === "7d" || state.teamRange === "30d"){
+    if(t.status === "active" || t.status === "blocked") return true;
+    return !bounds.fromMs || (ts > 0 && ts >= bounds.fromMs);
+  }
+  if(bounds.fromMs && ts < bounds.fromMs) return false;
+  if(bounds.toMs && ts > bounds.toMs) return false;
+  return true;
+}
 function renderTeamView(){
   const owners = new Map();
   state.stories.forEach(s => (s.tracks||[]).forEach(t => { if(t.owner_username) owners.set(t.owner_username, t.owner_display_name||t.owner_username); }));
   const q = state.teamSearch.trim().toLowerCase();
-  const filtered = state.stories.filter(s => {
-    if(!state.showCancelledTeam && s.status === "cancelled") return false;
-    const tracks = s.tracks || [];
-    if(!tracks.some(t => (state.teamSide==="all" || sideKey(t)===state.teamSide) && (state.teamOwner==="all" || t.owner_username===state.teamOwner))) return false;
+  const bounds = teamRangeBounds();
+
+  const visiblePairs = [];
+  const filteredStories = [];
+  state.stories.forEach(s => {
+    if(!state.showCancelledTeam && s.status === "cancelled") return;
     if(q){
-      const hay = (s.story_key+" "+s.title+" "+tracks.map(t => (t.change_repos||[]).join(" ")+" "+(t.owner_display_name||"")).join(" ")).toLowerCase();
-      if(!hay.includes(q)) return false;
+      const hay = (s.story_key+" "+s.title+" "+(s.tracks||[]).map(t => (t.change_repos||[]).join(" ")+" "+(t.owner_display_name||"")).join(" ")).toLowerCase();
+      if(!hay.includes(q)) return;
     }
-    return true;
+    const matchedTracks = (s.tracks||[]).filter(t => {
+      if(!state.showCancelledTeam && t.status === "cancelled") return false;
+      if(state.teamSide !== "all" && sideKey(t) !== state.teamSide) return false;
+      if(state.teamOwner !== "all" && t.owner_username !== state.teamOwner) return false;
+      if(!trackMatchesTeamRange(s, t, bounds)) return false;
+      return true;
+    });
+    if(!matchedTracks.length) return;
+    filteredStories.push({ story: s, tracks: matchedTracks });
+    matchedTracks.forEach(t => visiblePairs.push({ s, t }));
   });
+
+  // Team summary KPIs (derived from current filters & time range!)
+  const liveTracks = visiblePairs.filter(x => x.t.status !== "cancelled");
+  const activeCnt = liveTracks.filter(x => x.t.status === "active" || x.t.status === "blocked").length;
+  const blockedCnt = liveTracks.filter(x => x.t.status === "blocked").length;
+  const waitCnt = liveTracks.filter(x => !!x.t.pending_gate && x.t.status === "active").length;
+  const doneCnt = liveTracks.filter(x => x.t.status === "completed").length;
+  const sumTok = liveTracks.reduce((a, x) => a + (x.t.total_tokens||0), 0);
+  const sumDur = liveTracks.reduce((a, x) => a + (x.t.ai_duration_ms||0), 0);
+
+  const kpiHtml = `<div class="kpi-4">
+    <div class="kpi">
+      <div class="kpi-lbl">全队活跃流</div>
+      <div class="kpi-val tnum" style="color:var(--pri)">${activeCnt}</div>
+      <div class="kpi-sub">${blockedCnt ? `含 ${blockedCnt} 条已暂停` : "运行平稳"}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">等待人工拍板</div>
+      <div class="kpi-val tnum" style="color:${waitCnt ? 'var(--warn)' : 'var(--ok)'}">${waitCnt}</div>
+      <div class="kpi-sub">${waitCnt ? "优先处理琥珀色卡片" : "暂无卡点"}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">已完成交付</div>
+      <div class="kpi-val tnum" style="color:${doneCnt ? 'var(--ok)' : 'var(--fg)'}">${doneCnt}</div>
+      <div class="kpi-sub">${state.teamRange==="7d"?"近 7 天":(state.teamRange==="30d"?"近 30 天":(state.teamRange==="custom"?"所选区间":"全部时间"))}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">累计消耗 Token</div>
+      <div class="kpi-val tnum">${fmtTok(sumTok)}</div>
+      <div class="kpi-sub tnum">${sumDur > 0 ? `AI 执行共 ${fmtDur(sumDur)} · ` : ""}共 ${liveTracks.length} 条流</div>
+    </div>
+  </div>`;
 
   const toolbar = `<div class="toolbar">
     <div class="tb-left">
-      <input id="team-search" class="input" style="min-width:190px;max-width:280px;flex:1" value="${esc(state.teamSearch)}" placeholder="搜索需求标题、单号、仓库…" oninput="state.teamSearch=this.value;renderTeamViewKeepFocus()">
-      <select onchange="state.teamSide=this.value;renderTeamView()">
+      <input id="team-search" class="input" style="min-width:190px;max-width:260px;flex:1" value="${esc(state.teamSearch)}" placeholder="搜索需求标题、单号、仓库…" oninput="state.teamSearch=this.value;renderTeamViewKeepFocus()">
+      <span class="sel-wrap"><select onchange="state.teamSide=this.value;renderTeamView()">
         <option value="all" ${state.teamSide==="all"?"selected":""}>全部端</option>
         <option value="backend" ${state.teamSide==="backend"?"selected":""}>仅后端</option>
         <option value="frontend" ${state.teamSide==="frontend"?"selected":""}>仅前端</option>
-      </select>
-      <select onchange="state.teamOwner=this.value;renderTeamView()">
+      </select></span>
+      <span class="sel-wrap"><select onchange="state.teamOwner=this.value;renderTeamView()">
         <option value="all" ${state.teamOwner==="all"?"selected":""}>全部成员</option>
         ${[...owners.entries()].map(([u,d]) => `<option value="${esc(u)}" ${state.teamOwner===u?"selected":""}>${esc(d)}</option>`).join("")}
-      </select>
+      </select></span>
       <label class="chk" style="margin-left:4px"><input type="checkbox" ${state.showCancelledTeam?"checked":""} onchange="state.showCancelledTeam=this.checked;renderTeamView()"> 显示已作废</label>
     </div>
     <div class="seg">
       <button class="pill ${state.teamLayout==="kanban"?"active":""}" onclick="state.teamLayout='kanban';renderTeamView()">按阶段泳道</button>
       <button class="pill ${state.teamLayout==="list"?"active":""}" onclick="state.teamLayout='list';renderTeamView()">按需求分组</button>
     </div>
+    <div class="toolbar-sep"></div>
+    <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <div class="seg">
+          <button class="pill ${state.teamRange==="7d"?"active":""}" onclick="setTeamRange('7d')">近 7 天</button>
+          <button class="pill ${state.teamRange==="30d"?"active":""}" onclick="setTeamRange('30d')">近 30 天</button>
+          <button class="pill ${state.teamRange==="all"?"active":""}" onclick="setTeamRange('all')">全部时间</button>
+          <button class="pill ${state.teamRange==="custom"?"active":""}" onclick="setTeamRange('custom')">自定义</button>
+        </div>
+        ${state.teamRange==="custom" ? `
+          <div style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--sub)">
+            <input type="date" class="input" value="${esc(state.teamDateFrom)}" onchange="state.teamDateFrom=this.value;renderTeamView()">
+            <span>至</span>
+            <input type="date" class="input" value="${esc(state.teamDateTo)}" onchange="state.teamDateTo=this.value;renderTeamView()">
+          </div>` : ""}
+      </div>
+      <span style="font-size:12px;color:var(--sub)">${esc(bounds.hint)}</span>
+    </div>
   </div>`;
 
   if(state.teamLayout === "kanban"){
     const cols = [
-      { lbl: "需求提取",   fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 0 },
-      { lbl: "范围确认",   fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 1 },
-      { lbl: "方案设计",   fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 2 },
-      { lbl: "编码自检",   fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 3 },
-      { lbl: "评审与交付", fn: t => (STAGE_TO_STEP[t.current_stage]??0) >= 4 }
+      { idx: "01", lbl: "需求提取",   sub: "AI 自动抓取整理", color: "var(--sub)",  soft: "var(--mut-soft)", fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 0 },
+      { idx: "02", lbl: "范围确认",   sub: "等你拍板范围",     color: "var(--warn)", soft: "var(--warn-soft)", fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 1 },
+      { idx: "03", lbl: "方案设计",   sub: "AI 出方案 / 待确认", color: "var(--pri)",  soft: "var(--pri-soft)", fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 2 },
+      { idx: "04", lbl: "编码自检",   sub: "AI 编码与扫描",    color: "var(--c2)",   soft: "rgba(139,92,246,.13)", fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 3 },
+      { idx: "05", lbl: "评审与交付", sub: "评审 · PR · 完成", color: "var(--ok)",   soft: "var(--ok-soft)", fn: t => (STAGE_TO_STEP[t.current_stage]??0) >= 4 }
     ];
     const html = cols.map(c => {
-      const cards = [];
-      filtered.forEach(s => (s.tracks||[]).forEach(t => {
-        if(!state.showCancelledTeam && t.status==="cancelled") return;
-        if((state.teamSide==="all" || sideKey(t)===state.teamSide) && (state.teamOwner==="all" || t.owner_username===state.teamOwner) && c.fn(t)) cards.push({ s, t });
-      }));
+      let cards = visiblePairs.filter(x => c.fn(x.t));
+      const totalCnt = cards.length;
+      let hiddenDoneCnt = 0;
+      if(c.idx === "05" && !state.teamShowAllDone){
+        const nonDone = cards.filter(x => x.t.status !== "completed");
+        const doneList = cards.filter(x => x.t.status === "completed");
+        if(doneList.length > 6){
+          hiddenDoneCnt = doneList.length - 6;
+          cards = [...nonDone, ...doneList.slice(0, 6)];
+        }
+      }
+      const cntBg = totalCnt ? c.soft : "var(--content)";
+      const cntFg = totalCnt ? c.color : "var(--sub)";
       return `<div class="kcol">
-        <div class="kcol-hdr"><span>${c.lbl}</span><span class="badge tnum">${cards.length}</span></div>
-        ${cards.length ? cards.map(({ s, t }) => {
-          const sm = statusMeta(t);
-          return `<div class="kcard" onclick="openDetail('${esc(t.track_id)}','overview')">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-              <span class="mono" style="color:var(--sub)">${esc(s.story_key)}</span>
-              <span class="badge badge-sq">${sideLabel(t)}</span>
+        <div class="kcol-hdr" style="border-top:3px solid ${c.color}">
+          <div class="kcol-hdr-left">
+            <span class="kcol-idx" style="background:${c.soft};color:${c.color}">${c.idx}</span>
+            <div style="min-width:0">
+              <div class="kcol-title">${c.lbl}</div>
+              <div class="kcol-sub">${c.sub}</div>
             </div>
-            <div style="font-size:12px;font-weight:600;line-height:1.4">${esc(s.title)}</div>
-            <div style="display:flex;gap:5px;flex-wrap:wrap">
-              <span class="badge ${sm.cls}">${esc(sm.label)}</span>
-              ${t.contract_drift_pending ? `<span class="badge b-warn">接口待对齐</span>` : ""}
-            </div>
-            <div class="kcard-foot"><span>${esc(t.owner_display_name||t.owner_username)}</span><span class="tnum">${fmtTok(t.total_tokens)}</span></div>
-          </div>`;
-        }).join("") : `<div style="text-align:center;color:var(--sub);font-size:12px;padding:28px 0;opacity:.6">暂无</div>`}
+          </div>
+          <span class="kcol-cnt tnum" style="background:${cntBg};color:${cntFg};font-weight:${totalCnt?700:500}">${totalCnt}</span>
+        </div>
+        <div class="kcol-body">
+          ${cards.length ? cards.map(({ s, t }) => {
+            const sm = statusMeta(t);
+            const ownerName = t.owner_display_name || t.owner_username || "未分配";
+            return `<div class="kcard ${t.status==='cancelled'?'muted':''}" style="border-left:3px solid ${sm.dot}" onclick="openDetail('${esc(t.track_id)}','overview')">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                <span class="mono" style="color:var(--sub);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.story_key)}</span>
+                <span class="badge badge-sq ${sideKey(t)==='frontend'?'b-pri':''}">${sideLabel(t)}</span>
+              </div>
+              <div class="kcard-title">${esc(s.title)}</div>
+              <div style="display:flex;gap:5px;flex-wrap:wrap">
+                <span class="badge ${sm.cls}"><span class="dot" style="background:${sm.dot}"></span>${esc(sm.label)}</span>
+                ${t.contract_drift_pending ? `<span class="badge b-warn">接口待对齐</span>` : ""}
+              </div>
+              <div class="kcard-meta tnum">${esc(srcText(s))}${t.ai_duration_ms>0 ? ` · AI ${fmtDur(t.ai_duration_ms)}` : ""}</div>
+              <div class="kcard-foot">
+                <span style="display:inline-flex;align-items:center;gap:6px;min-width:0"><span class="kavatar">${esc(ownerName.slice(0,1))}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ownerName)}</span></span>
+                <span class="tnum" style="color:var(--fg);font-weight:600;flex-shrink:0">${fmtTok(t.total_tokens)} tok</span>
+              </div>
+            </div>`;
+          }).join("") : `<div class="kcol-empty">暂无需求</div>`}
+          ${hiddenDoneCnt > 0 ? `<button class="kmore-btn" onclick="state.teamShowAllDone=true;renderTeamView()">展开其余 ${hiddenDoneCnt} 条已完成</button>` : ""}
+          ${(c.idx==="05" && state.teamShowAllDone && visiblePairs.filter(x=>c.fn(x.t) && x.t.status==="completed").length>6) ? `<button class="kmore-btn" onclick="state.teamShowAllDone=false;renderTeamView()">收起历史已完成</button>` : ""}
+        </div>
       </div>`;
     }).join("");
-    $("view-team").innerHTML = `${toolbar}<div class="kanban">${html}</div>`;
+    $("view-team").innerHTML = `${kpiHtml}${toolbar}<div class="kanban">${html}</div>`;
     return;
   }
 
-  $("view-team").innerHTML = `${toolbar}` + (filtered.length ? filtered.map(s => {
-    const sTok = (s.tracks||[]).reduce((a, t) => a + (t.total_tokens||0), 0);
-    const sDur = (s.tracks||[]).reduce((a, t) => a + (t.ai_duration_ms||0), 0);
-    const multi = (s.tracks||[]).length > 1;
+  $("view-team").innerHTML = `${kpiHtml}${toolbar}` + (filteredStories.length ? filteredStories.map(({ story: s, tracks }) => {
+    const sTok = tracks.reduce((a, t) => a + (t.total_tokens||0), 0);
+    const sDur = tracks.reduce((a, t) => a + (t.ai_duration_ms||0), 0);
+    const multi = tracks.length > 1;
     return `
     <div class="sgroup">
       <div class="sgroup-hdr">
@@ -1148,11 +1296,11 @@ function renderTeamView(){
         </div>
         <span style="font-size:12px;color:var(--sub)" class="tnum">${multi ? `合计 ${fmtTok(sTok)} tok${sDur>0 ? " · AI "+fmtDur(sDur) : ""} · ` : ""}${esc(srcText(s))} · ${esc(fmtShortTs(s.updated_at))}</span>
       </div>
-      ${(s.tracks||[]).filter(t => (state.showCancelledTeam || t.status!=="cancelled") && (state.teamSide==="all" || sideKey(t)===state.teamSide) && (state.teamOwner==="all" || t.owner_username===state.teamOwner)).map(t => {
+      ${tracks.map(t => {
         const sm = statusMeta(t);
         return `<div class="sgroup-row" onclick="openDetail('${esc(t.track_id)}','overview')">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:0">
-            <span class="badge badge-sq">${sideLabel(t)}</span>
+            <span class="badge badge-sq ${sideKey(t)==='frontend'?'b-pri':''}">${sideLabel(t)}</span>
             <span style="font-weight:500">${esc(t.owner_display_name||t.owner_username)}</span>
             <span class="badge ${sm.cls}">${esc(sm.label)}</span>
             ${t.contract_drift_pending ? `<span class="badge b-warn">接口变更待对齐</span>` : ""}
@@ -1165,7 +1313,7 @@ function renderTeamView(){
         </div>`;
       }).join("")}
     </div>`;
-  }).join("") : `<div class="empty">无匹配需求</div>`);
+  }).join("") : `<div class="empty">所选时间与筛选条件下暂无需求</div>`);
 }
 function renderTeamViewKeepFocus(){
   const pos = document.activeElement?.selectionStart ?? state.teamSearch.length;
