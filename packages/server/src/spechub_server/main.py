@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 
 from spechub_server.api.routes import router as v1_router
 from spechub_server.config import settings
-from spechub_server.db import init_db
+from spechub_server.db import dispose_engine, init_db
 from spechub_server.services.state_machine import DomainError
 from spechub_server.web_ui import web_router
 
@@ -20,7 +20,10 @@ from spechub_server.web_ui import web_router
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await init_db()
-    yield
+    try:
+        yield
+    finally:
+        await dispose_engine()
 
 
 def create_app() -> FastAPI:

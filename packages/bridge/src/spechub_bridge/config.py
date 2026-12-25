@@ -32,6 +32,7 @@ class LocalBridgeConfig(BaseModel):
     default_stack_profile: str = "java-backend"
 
     # Pluggable SPI adapter selections (credentials live safely in 0600 config, NOT global env!)
+    opencode_server_url: str = ""
     requirement_sources: dict[str, dict[str, Any]] = Field(default_factory=dict)
     api_platform: AdapterConfig = Field(default_factory=lambda: AdapterConfig(adapter="apifox", options={}))
     git_host: AdapterConfig = Field(default_factory=lambda: AdapterConfig(adapter="github", options={}))

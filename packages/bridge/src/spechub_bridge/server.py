@@ -61,6 +61,11 @@ from spechub_bridge.executors.git_exec import (
 from spechub_bridge.executors.knowledge_exec import read_knowledge_file
 from spechub_bridge.executors.review_report_exec import render_review_html_report
 from spechub_bridge.local_store import BridgeError, LocalBridgeStore
+from spechub_bridge.opencode_wake import (
+    GateWakeWatcher,
+    discover_opencode_url,
+    resolve_opencode_session,
+)
 from spechub_bridge.remote_client import ServerApiClient
 
 # 23 Tools x 6 Roles Whitelist Matrix (docs/15 Section 1.3)
@@ -92,6 +97,7 @@ class SpecHubBridgeRuntime:
         self.store = LocalBridgeStore(self.cfg.local_db_path)
         self.api = ServerApiClient(self.cfg, self.store)
         self.pack_mgr = PackManager(self.cfg.pack_paths)
+        self.wake_watcher = GateWakeWatcher(self.store, self.api)
         self._audit_ctx: dict[str, str | None] = {}
         self._orch_sessions: dict[str, str] = {}
         # Scan user global & project external adapter directories (`~/.spechub/adapters/*.py`)
@@ -509,6 +515,7 @@ class SpecHubBridgeRuntime:
         summary: str,
         payload: dict[str, Any],
         payload_sha256: str | None = None,
+        orchestrator_session_id: str | None = None,
         run_token: str | None = None,
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
@@ -532,7 +539,48 @@ class SpecHubBridgeRuntime:
             )
             data["payload_sha256"] = sha
             data["web_gate_url"] = f"{self.cfg.server_url.rstrip('/')}/board"
-            self._sync_orchestrator_usage_best_effort(track_id)
+            resolved_sess_id: str | None = (orchestrator_session_id or "").strip() or None
+            if self._cfg_from_disk:
+                auto_wake_info: dict[str, Any] = {"enabled": False, "reason": "未检测到本地 OpenCode 后台服务"}
+                oc_url = discover_opencode_url(self.cfg.opencode_server_url)
+                if oc_url:
+                    story_key = ""
+                    try:
+                        tr_info = self.api.request("GET", f"/api/v1/tracks/{track_id}", timeout=3.0)
+                        story_key = str((tr_info.get("story") or {}).get("story_key") or "")
+                    except Exception:  # noqa: BLE001
+                        story_key = ""
+                    other_bound = {sid for tid, sid in self._orch_sessions.items() if tid != track_id}
+                    resolved = resolve_opencode_session(
+                        oc_url,
+                        story_key=story_key,
+                        preferred_session_id=resolved_sess_id or self._orch_sessions.get(track_id),
+                        exclude_session_ids=other_bound,
+                    )
+                    if resolved:
+                        sid, stitle = resolved
+                        resolved_sess_id = sid
+                        self._orch_sessions[track_id] = sid
+                        self.wake_watcher.start_watching(
+                            gate_id=str(data["gate_id"]),
+                            track_id=track_id,
+                            story_key=story_key or track_id,
+                            gate_type=gate_type,
+                            engine="opencode2",
+                            session_id=sid,
+                            session_title=stitle,
+                            opencode_url=oc_url,
+                        )
+                        auto_wake_info = {
+                            "enabled": True,
+                            "opencode_url": oc_url,
+                            "session_id": sid,
+                            "session_title": stitle,
+                        }
+                    else:
+                        auto_wake_info = {"enabled": False, "reason": "未匹配到当前 OpenCode 会话"}
+                data["auto_wake"] = auto_wake_info
+            self._sync_orchestrator_usage_best_effort(track_id, orchestrator_session_id=resolved_sess_id)
             return "orchestrator", track_id, None, data
 
         return self._execute_audited("gate_request", _run)
@@ -561,6 +609,7 @@ class SpecHubBridgeRuntime:
                 },
                 is_write=True,
             )
+            self.wake_watcher.stop_gate_watch(gate_id, status="done")
             return "orchestrator", None, None, data
 
         return self._execute_audited("gate_confirm", _run)
@@ -1129,6 +1178,8 @@ class SpecHubBridgeRuntime:
 def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     """Register all 23 tools onto an official MCPServer instance."""
     rt = runtime or SpecHubBridgeRuntime()
+    if rt._cfg_from_disk:
+        rt.wake_watcher.resume_persisted_watches()
     mcp = MCPServer("spechub")
 
     def _wrap(res: dict[str, Any]) -> str:
@@ -1253,6 +1304,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         summary: str,
         payload: dict[str, Any],
         payload_sha256: str | None = None,
+        orchestrator_session_id: str | None = None,
     ) -> str:
         """Freeze current artifact/code snapshot SHA256 and open one of the 4 human confirmation gates.
 
@@ -1267,6 +1319,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
                 summary=summary,
                 payload=payload,
                 payload_sha256=payload_sha256,
+                orchestrator_session_id=orchestrator_session_id,
             )
         )
 

@@ -1246,8 +1246,10 @@ async def handle_user_event(
                     if started.tzinfo is None:
                         started = started.replace(tzinfo=timezone.utc)
                     r.duration_ms = max(0, int((now_ts - started).total_seconds() * 1000))
+            expired_gids: list[str] = []
             for g in (await db.execute(select(Gate).where(Gate.track_id == t.id, Gate.status == "pending"))).scalars():
                 g.status = "expired"
+                expired_gids.append(str(g.id))
         await append_event(
             db,
             story_id=story.id,
@@ -1257,6 +1259,8 @@ async def handle_user_event(
             payload={"reason": reason},
         )
         await db.commit()
+        for egid in expired_gids:
+            gate_waiter.notify(egid)
         return {"ok": True, "data": {"status": track.status, "version": track.version}}
 
     if req.action == "approve_lint_exemption":
@@ -1374,8 +1378,10 @@ async def request_gate(
     check_can_request_gate(track.current_stage, req.gate_type)
 
     # Expire any prior pending gate on this track
+    expired_gids: list[str] = []
     for old_g in (await db.execute(select(Gate).where(Gate.track_id == track.id, Gate.status == "pending"))).scalars():
         old_g.status = "expired"
+        expired_gids.append(str(old_g.id))
     await db.flush()
 
     gate = Gate(
@@ -1400,6 +1406,8 @@ async def request_gate(
         payload={"gate_id": str(gate.id), "gate_type": req.gate_type, "payload_sha256": req.payload_sha256},
     )
     await db.commit()
+    for egid in expired_gids:
+        gate_waiter.notify(egid)
     warnings: list[str] = []
     if req.gate_type == "confirm_design_scope":
         cr = (req.payload or {}).get("change_repos")
@@ -1470,6 +1478,8 @@ async def update_gate_scope(
         payload={"gate_id": str(new_gate.id), "gate_type": new_gate.gate_type, "payload_sha256": new_sha, "scope_updated": True},
     )
     await db.commit()
+    gate_waiter.transfer_watcher(str(gate.id), str(new_gate.id))
+    gate_waiter.notify(str(gate.id))
     return {
         "ok": True,
         "data": {
@@ -1661,6 +1671,9 @@ async def confirm_gate(
     )
     # Commit DB FIRST, then wake long-polling clients!
     await db.commit()
+    watcher = gate_waiter.get_watcher_for_gate(str(gate.id))
+    if req.channel == "web" and watcher:
+        gate_waiter.mark_wake_triggered(str(track.id), str(watcher.get("session_title") or ""), str(gate.id))
     gate_waiter.notify(str(gate.id))
 
     res_payload = {
@@ -1668,9 +1681,12 @@ async def confirm_gate(
         "status": gate.status,
         "decision": gate.decision,
         "comment": gate.comment,
+        "channel": gate.channel,
         "next_stage": track.current_stage,
         "track_version": track.version,
         "payload": gate.payload,
+        "auto_wake_active": bool(watcher),
+        "auto_wake_session_title": str(watcher.get("session_title") or "") if watcher else "",
     }
     if warnings:
         res_payload["warnings"] = warnings
@@ -1681,6 +1697,8 @@ async def confirm_gate(
 async def get_or_wait_gate(
     gate_id: str,
     wait: int = Query(default=0, ge=0, le=120),
+    watcher_session: str = Query(default=""),
+    watcher_title: str = Query(default=""),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1691,25 +1709,49 @@ async def get_or_wait_gate(
     track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
     _ensure_track_owner_or_admin(user, track)
 
+    if gate.status == "pending" and watcher_session.strip():
+        gate_waiter.record_watcher(str(gate.id), str(track.id), watcher_session, watcher_title)
+
     if gate.status == "pending" and wait > 0:
-        await gate_waiter.wait_for_decision(str(gate.id), float(wait))
-        db.expire_all()
+        gid_str = str(gate.id)
+        # Release the DB connection & read transaction back to the pool while long-polling!
+        await db.rollback()
+        await gate_waiter.wait_for_decision(gid_str, float(wait))
         gate = (await db.execute(select(Gate).where(Gate.id == g_uuid))).scalar_one()
         track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
-    return {
-        "ok": True,
-        "data": {
-            "gate_id": str(gate.id),
-            "gate_type": gate.gate_type,
-            "status": gate.status,
-            "decision": gate.decision,
-            "comment": gate.comment,
-            "payload": gate.payload,
-            "payload_sha256": gate.payload_sha256,
-            "next_stage": track.current_stage,
-            "track_version": track.version,
-        },
+
+    data: dict[str, Any] = {
+        "gate_id": str(gate.id),
+        "gate_type": gate.gate_type,
+        "status": gate.status,
+        "decision": gate.decision,
+        "comment": gate.comment,
+        "channel": gate.channel,
+        "payload": gate.payload,
+        "payload_sha256": gate.payload_sha256,
+        "next_stage": track.current_stage,
+        "track_version": track.version,
     }
+    if gate.status == "expired":
+        latest_g = (
+            await db.execute(
+                select(Gate).where(Gate.track_id == track.id).order_by(Gate.created_at.desc()).limit(1)
+            )
+        ).scalar_one_or_none()
+        if latest_g and latest_g.id != gate.id:
+            data["latest_gate"] = {
+                "gate_id": str(latest_g.id),
+                "gate_type": latest_g.gate_type,
+                "status": latest_g.status,
+                "decision": latest_g.decision,
+                "comment": latest_g.comment,
+                "channel": latest_g.channel,
+                "payload": latest_g.payload,
+                "payload_sha256": latest_g.payload_sha256,
+                "next_stage": track.current_stage,
+                "track_version": track.version,
+            }
+    return {"ok": True, "data": data}
 
 
 # ==================== ARTIFACTS, CONTRACTS & AUDIT ====================
@@ -1796,34 +1838,155 @@ async def upload_artifacts(
 async def get_latest_artifacts(
     story_id: str,
     track_id: str | None = Query(default=None),
+    include_content: bool = Query(default=True),
     _: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    s_uuid = _uuid(story_id, "story_id")
-    stmt = select(Artifact).where(Artifact.story_id == s_uuid).order_by(Artifact.rel_path, desc(Artifact.version))
-    rows = (await db.execute(stmt)).scalars().all()
+    """Return latest version per `(track_id, rel_path)`.
 
-    seen: set[tuple[str | None, str]] = set()
-    latest = []
-    for r in rows:
-        t_str = str(r.track_id) if r.track_id else None
+    `include_content` defaults to `True` so Bridge disk sync continues to receive
+    full file contents unchanged. Web Console passes `include_content=false` and
+    fetches individual artifact bodies on demand via `GET /api/v1/artifacts/{id}`.
+    """
+    s_uuid = _uuid(story_id, "story_id")
+    if include_content:
+        stmt = select(Artifact).where(Artifact.story_id == s_uuid).order_by(Artifact.rel_path, desc(Artifact.version))
+        rows = (await db.execute(stmt)).scalars().all()
+        seen: set[tuple[str | None, str]] = set()
+        latest: list[dict[str, Any]] = []
+        for r in rows:
+            t_str = str(r.track_id) if r.track_id else None
+            if track_id and t_str is not None and t_str != track_id:
+                continue
+            key = (t_str, r.rel_path)
+            if key in seen:
+                continue
+            seen.add(key)
+            latest.append(
+                {
+                    "artifact_id": str(r.id),
+                    "rel_path": r.rel_path,
+                    "kind": r.kind,
+                    "version": r.version,
+                    "sha256": r.sha256,
+                    "track_id": t_str,
+                    "size_bytes": len((r.content_text or "").encode("utf-8")),
+                    "created_at": r.created_at.isoformat() if r.created_at else None,
+                    "content_text": r.content_text,
+                }
+            )
+        return {"ok": True, "data": latest}
+
+    # Avoid transferring large `content_text` payloads over DB wire when metadata only.
+    meta_stmt = (
+        select(
+            Artifact.id,
+            Artifact.track_id,
+            Artifact.kind,
+            Artifact.rel_path,
+            Artifact.version,
+            Artifact.sha256,
+            Artifact.created_at,
+            func.octet_length(Artifact.content_text).label("size_bytes"),
+        )
+        .where(Artifact.story_id == s_uuid)
+        .order_by(Artifact.rel_path, desc(Artifact.version))
+    )
+    meta_rows = (await db.execute(meta_stmt)).all()
+    seen_meta: set[tuple[str | None, str]] = set()
+    latest_meta: list[dict[str, Any]] = []
+    for row in meta_rows:
+        t_str = str(row.track_id) if row.track_id else None
         if track_id and t_str is not None and t_str != track_id:
             continue
-        key = (t_str, r.rel_path)
-        if key in seen:
+        key = (t_str, row.rel_path)
+        if key in seen_meta:
             continue
-        seen.add(key)
-        latest.append(
+        seen_meta.add(key)
+        latest_meta.append(
             {
-                "rel_path": r.rel_path,
-                "kind": r.kind,
-                "version": r.version,
-                "sha256": r.sha256,
+                "artifact_id": str(row.id),
+                "rel_path": row.rel_path,
+                "kind": row.kind,
+                "version": row.version,
+                "sha256": row.sha256,
                 "track_id": t_str,
-                "content_text": r.content_text,
+                "size_bytes": int(row.size_bytes or 0),
+                "created_at": row.created_at.isoformat() if row.created_at else None,
             }
         )
-    return {"ok": True, "data": latest}
+    return {"ok": True, "data": latest_meta}
+
+
+@router.get("/artifacts/versions")
+async def list_artifact_versions(
+    story_id: str,
+    rel_path: str,
+    track_id: str | None = Query(default=None),
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """List version metadata (newest first, up to 50) for an exact artifact path."""
+    s_uuid = _uuid(story_id, "story_id")
+    conds = [Artifact.story_id == s_uuid, Artifact.rel_path == rel_path]
+    if track_id:
+        conds.append(Artifact.track_id == _uuid(track_id, "track_id"))
+    else:
+        conds.append(Artifact.track_id.is_(None))
+    stmt = (
+        select(
+            Artifact.id,
+            Artifact.version,
+            Artifact.sha256,
+            Artifact.created_at,
+            func.octet_length(Artifact.content_text).label("size_bytes"),
+        )
+        .where(*conds)
+        .order_by(desc(Artifact.version))
+        .limit(50)
+    )
+    rows = (await db.execute(stmt)).all()
+    return {
+        "ok": True,
+        "data": [
+            {
+                "artifact_id": str(r.id),
+                "version": r.version,
+                "sha256": r.sha256,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "size_bytes": int(r.size_bytes or 0),
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.get("/artifacts/{artifact_id}")
+async def get_artifact_detail(
+    artifact_id: str,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Fetch a single artifact's metadata and full `content_text`."""
+    a_uuid = _uuid(artifact_id, "artifact_id")
+    row = (await db.execute(select(Artifact).where(Artifact.id == a_uuid))).scalar_one_or_none()
+    if row is None:
+        raise DomainError("ARTIFACT_NOT_FOUND", f"未找到产物 {artifact_id}。", status_code=404)
+    return {
+        "ok": True,
+        "data": {
+            "artifact_id": str(row.id),
+            "story_id": str(row.story_id),
+            "rel_path": row.rel_path,
+            "kind": row.kind,
+            "version": row.version,
+            "sha256": row.sha256,
+            "track_id": str(row.track_id) if row.track_id else None,
+            "size_bytes": len((row.content_text or "").encode("utf-8")),
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "content_text": row.content_text,
+        },
+    }
 
 
 @router.post("/stories/{story_id}/contracts/publish-callback")
@@ -1990,6 +2153,7 @@ async def board_stories(
                     "total_tokens": tot_tok,
                     "ai_duration_ms": ai_dur_by_track.get(t.id, 0),
                     "has_active_run": t.id in active_run_track_ids,
+                    "auto_wake": gate_waiter.get_wake_state(str(t.id), str(pg.id) if pg else None),
                     "last_model": last_model,
                     "updated_at": t.updated_at.isoformat() if t.updated_at else None,
                     "completed_at": t.completed_at.isoformat() if t.completed_at else None,

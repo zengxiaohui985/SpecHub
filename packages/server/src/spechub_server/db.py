@@ -43,3 +43,12 @@ async def init_db(engine: AsyncEngine | None = None) -> None:
     eng = engine or get_engine()
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+
+async def dispose_engine() -> None:
+    global _engine, _session_factory
+    if _engine is not None:
+        eng = _engine
+        _engine = None
+        _session_factory = None
+        await eng.dispose()

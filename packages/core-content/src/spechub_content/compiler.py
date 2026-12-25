@@ -47,10 +47,10 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
    - 连续失败满 3 次触发 `CIRCUIT_BREAKER_TRIPPED` 时，立即停下汇总报错请开发者介入。
 4. **四道确认门禁与确定性直执（省 Token）**：
    - 在 `SCOPE_CONFIRMING`(①)、`DESIGN_CONFIRMING`(②)、`CODE_CONFIRMING`(③)、`COMMIT_CONFIRMING`(④) 四个节点，调 `gate_request` 冻结快照哈希并输出「④ 确认门禁卡」（含看板链接 `http://127.0.0.1:8765/board`）。**严禁自己写 JS/Python 手算 SHA-256**——直接透传工具返回的 `directory_manifest_sha256` / `aggregate_code_sha256`，或直接省略 `payload_sha256` 由 Bridge 自动计算；确认时原样回传 `gate_request` 返回的 `payload_sha256` 即可。
-   - **默认优先等待网页确认（`gate_wait`）**：输出门禁卡后**优先调用 `gate_wait(gate_id, timeout_s=120)`**，**不要主动弹出内置 `question` 阻塞弹窗**（以免用户在网页拍板后按 `ESC` 误杀会话）。
-     - 若 `gate_wait` 返回 `status != "pending"`（`approved` / `rejected` / `tweak` / `expired`）：直接读取 `decision` + `comment` + `payload` 自动推进下一步或派发返工（把退回意见 `comment` 原样带给子角色），无需用户再输 `继续`！
-     - 若 120s 后仍为 `pending`：安静结束本轮并留 1 行提示：`仍在等待网页确认（http://127.0.0.1:8765/board）；拍板后回复「继续」，或直接在此输入选项编号确认。`**禁止死循环重复调用 `gate_wait` 空耗 Token。**
-     - 若用户在中断后回复「继续」：先调 `task_inspect`，读取最新 `current_stage` 与最近一条 gate 的 `decision`/`comment` 后直接接手执行。
+   - **默认优先网页拍板 + 自动唤醒续跑**：输出门禁卡后**不要主动弹出内置 `question` 阻塞弹窗**（以免用户在网页拍板后按 `ESC` 误杀会话）：
+     - 若 `gate_request` 返回 `auto_wake.enabled == true`（Local Bridge 已挂载后台监听并绑定当前会话）：**无需调用 `gate_wait` 阻塞等待**，直接安静结束本轮并留 1 行提示：`已推送至网页端（http://127.0.0.1:8765/board），拍板后将自动唤醒本会话续跑；也可直接在此回复选项编号。`
+     - 仅当 `gate_request` 返回 `auto_wake.enabled != true`（如未检测到本地 OpenCode 后台服务）时，才回退调用 `gate_wait(gate_id, timeout_s=120)`：若在等待窗口内返回 `status != "pending"` 则直接继续执行；若 120s 仍为 `pending`，安静结束本轮提示“仍在等待网页确认；拍板后回复「继续」，或直接在此输入选项编号”。**禁止死循环重复调用 `gate_wait` 空耗 Token。**
+     - 若收到 `[SpecHub 网页确认已拍板]` 自动唤醒消息，或用户回复「继续」：第一步先调 `task_inspect(track_id=...)` 读取最新 `current_stage` 与最近一条 gate 的 `decision`/`comment`/`confirmed_options`，直接接手执行下一步或派发返工（**严禁再重复询问该确认点**）。
    - **门禁内容与终端实时一致（防“大脑分裂”）**：当已存在 `pending` 门禁，而开发者追问核实后发现了**改变原门禁结论、风险或改动范围的新事实**（如发现某处改动改错了接口、需回滚文件）时，**严禁仅在终端发本地 `question` 让网页挂着过期摘要**。必须先基于最新事实重新调用 `gate_request`（服务端会自动把旧门禁置为 `expired`，带上最新 `summary` / `highlights` / `issues` / `changed_files` / `choices`），再输出门禁卡并 `gate_wait` 等待确认。
    - **动态选项同步（`payload.choices`）**：调用 `gate_request` 时**同步传入 `payload.choices` 数组**，与门禁卡表格里的选项一一对应，使网页端可直接点选而非只能看固定按钮。每项格式：`{"label": "选项标题", "description": "简短说明", "decision": "approve|tweak|reject|cancel", "comment": "选中后的默认意见（reject/tweak 建议必填）"}`。
    - **确认点①（`confirm_design_scope`）防篡改铁律**：

@@ -8,10 +8,13 @@ plus `效能度量` / `运行监控` / `成员管理` (admin) / `平台配置` (
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import APIRouter
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 web_router = APIRouter()
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 _THEME_VARS = r"""
 :root{
@@ -143,6 +146,8 @@ _APP_HTML = (
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SpecHub · 研发协作台</title>
+<script src="/static/marked.min.js"></script>
+<script src="/static/highlight.min.js"></script>
 <style>
 """
     + _THEME_VARS
@@ -361,11 +366,24 @@ details.dbg[open]>summary{color:var(--fg);margin-bottom:10px;padding-bottom:10px
 .dbg-row{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--sub);padding:3px 0;flex-wrap:wrap}
 
 /* Artifacts split reader */
-.art-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:14px}
-.art-item{width:100%;text-align:left;padding:11px 12px;border-radius:11px;border:1px solid var(--bd);background:var(--content);color:var(--fg);cursor:pointer;display:flex;flex-direction:column;gap:4px;transition:border-color .14s}
+.art-grid{display:grid;grid-template-columns:236px minmax(0,1fr);gap:14px;align-items:start}
+@media (max-width:960px){.art-grid{grid-template-columns:1fr}}
+.art-list{display:flex;flex-direction:column;gap:8px}
+.art-group-title{font-size:11.5px;font-weight:600;color:var(--sub);padding:2px 2px 0;display:flex;justify-content:space-between;align-items:center}
+.art-item{width:100%;text-align:left;padding:10px 11px;border-radius:10px;border:1px solid var(--bd);background:var(--content);color:var(--fg);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:border-color .14s}
 .art-item.active{background:var(--pri-soft);border-color:var(--pri-bd)}
-.art-view{border:1px solid var(--bd);border-radius:12px;background:var(--content);padding:14px 16px}
-pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif;font-size:12px;line-height:1.65;color:var(--fg);max-height:480px;overflow:auto}
+details.art-receipts{border:1px solid var(--bd);border-radius:10px;background:var(--content);padding:8px 10px}
+details.art-receipts>summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--sub);user-select:none;list-style-position:inside}
+details.art-receipts[open]>summary{color:var(--fg);margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--bd)}
+.art-receipts-list{display:flex;flex-direction:column;gap:6px;max-height:300px;overflow:auto}
+.art-view{border:1px solid var(--bd);border-radius:12px;background:var(--content);padding:14px 16px;min-width:0}
+.art-head{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid var(--bd);flex-wrap:wrap}
+.art-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.art-toolbar .spacer{flex:1 1 auto}
+.art-ver-banner{border:1px solid var(--warn-bd);background:var(--warn-soft);color:var(--fg);border-radius:8px;padding:7px 10px;font-size:12px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.art-frame{width:100%;height:72vh;min-height:460px;border:1px solid var(--bd);border-radius:8px;background:#fff;display:block}
+.art-chk{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--sub);cursor:pointer;user-select:none}
+pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;color:var(--fg);max-height:72vh;overflow:auto;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px}
 pre.code-doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6;color:var(--fg);background:var(--content);border:1px solid var(--bd);border-radius:10px;padding:12px}
 
 /* Token stacked bars & tables */
@@ -765,7 +783,17 @@ const state = {
   showCancelledTeam: false,
   selectedTrackId: null,
   detailTab: "overview",  // overview | confirm | artifacts | findings | metrics
-  selectedArtifactIdx: 0,
+  selectedArtifactId: null,
+  selectedVersionId: null,
+  artifactViewMode: null,
+  receiptsOpen: false,
+  showCodeFindings: true,
+  showFixedFindingsOnCode: false,
+  artifactBodyCache: {},
+  artifactVersionsCache: {},
+  _artLatestByKey: {},
+  _artFetchInflight: {},
+  _artVerInflight: {},
   traceData: null,
   artifactsData: null,
   toolSort: "errors",
@@ -877,14 +905,18 @@ function findTrack(trackId){
   return null;
 }
 function isRunningStage(stage){ return String(stage || "").endsWith("_RUNNING"); }
+function isAutoWaking(t){
+  return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run && !!(t.auto_wake && t.auto_wake.just_triggered);
+}
 function isWaitingResume(t){
-  return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run;
+  return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run && !isAutoWaking(t);
 }
 function statusMeta(t){
   if(t.status === "cancelled") return { label: "已作废", cls: "", dot: "var(--sub)" };
   if(t.status === "blocked")   return { label: "已暂停·待排查", cls: "b-err", dot: "var(--err)" };
   if(t.status === "completed") return { label: "已完成", cls: "b-ok", dot: "var(--ok)" };
   if(t.pending_gate)           return { label: STAGE_TEXT[t.current_stage] || "等你确认", cls: "b-warn", dot: "var(--warn)" };
+  if(isAutoWaking(t))          return { label: "正在唤醒续跑…", cls: "b-pri", dot: "var(--pri)" };
   if(isWaitingResume(t))       return { label: `待终端接手 · ${STEPS[STAGE_TO_STEP[t.current_stage]??0]?.label || ""}`, cls: "b-warn", dot: "var(--warn)" };
   return { label: STAGE_TEXT[t.current_stage] || "进行中", cls: "b-pri", dot: "var(--pri)" };
 }
@@ -960,6 +992,219 @@ function artifactMeta(a, story){
   if(name === "01-scope-decisions.md") return { name, label: `本端范围裁剪（v${a.version}）`, badge: "本端专属", cls: "b-pri" };
   if(name === "raw-source.md") return { name, label: "原始需求来源备份", badge: "只读备份", cls: "" };
   return { name, label: `${p} · v${a.version}`, badge: a.track_id ? "本端" : "共享", cls: a.track_id ? "b-pri" : "" };
+}
+function fmtBytes(n){
+  const b = Number(n || 0);
+  if(b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
+  if(b >= 1024) return (b / 1024).toFixed(1) + " KB";
+  return b + " B";
+}
+function isReceiptArtifact(a){
+  const p = String((a && a.rel_path) || "").replace(/\\/g, "/").toLowerCase();
+  const name = p.split("/").pop() || "";
+  return p.includes("/receipts/") || p.includes("/.receipts/") || p.startsWith("receipts/") || /^exec_.*\.json$/.test(name) || (a && a.kind === "receipt");
+}
+function artifactSortRank(a){
+  const p = String((a && a.rel_path) || "").replace(/\\/g, "/").toLowerCase();
+  if(p === "01-requirement/req.md") return 0;
+  if(p.startsWith("01-requirement/")) return 10;
+  if(p.endsWith("/01-scope-decisions.md") || p === "01-scope-decisions.md") return 15;
+  if(p === "02-design/design.md" || p.endsWith("/02-design/design.md")) return 20;
+  if(p.endsWith("/ddl.sql") || p === "02-design/ddl.sql") return 25;
+  if(p.includes("02-design/")) return 30;
+  if(p.includes("03-development/") || p.includes("review")) return 40;
+  if(p.includes("04-delivery/")) return 50;
+  return 60;
+}
+function splitAndSortArtifacts(arts){
+  const docs = [];
+  const receipts = [];
+  (arts || []).forEach(a => {
+    if(isReceiptArtifact(a)) receipts.push(a);
+    else docs.push(a);
+  });
+  const cmp = (x, y) => {
+    const d = artifactSortRank(x) - artifactSortRank(y);
+    return d !== 0 ? d : String(x.rel_path || "").localeCompare(String(y.rel_path || ""));
+  };
+  docs.sort(cmp);
+  receipts.sort((x, y) => String(y.rel_path || "").localeCompare(String(x.rel_path || "")));
+  return { docs, receipts };
+}
+function resolveActiveArtifact(arts){
+  const list = arts || [];
+  if(!list.length) return null;
+  if(state.selectedArtifactId){
+    const hit = list.find(a => a.artifact_id === state.selectedArtifactId);
+    if(hit) return hit;
+  }
+  const { docs, receipts } = splitAndSortArtifacts(list);
+  return docs[0] || receipts[0] || list[0];
+}
+function artVerCacheKey(storyId, trackId, relPath){
+  return `${storyId}::${trackId || ""}::${relPath || ""}`;
+}
+function artifactTypeSpec(relPath){
+  const p = String(relPath || "").toLowerCase();
+  if(p.endsWith(".md") || p.endsWith(".markdown")) return { kind: "md", defaultMode: "preview", labels: ["渲染预览", "查看源码"] };
+  if(p.endsWith(".html") || p.endsWith(".htm")) return { kind: "html", defaultMode: "preview", labels: ["渲染预览", "查看源码"] };
+  if(p.endsWith(".json")) return { kind: "json", defaultMode: "preview", labels: ["格式化", "查看源码"] };
+  if(p.endsWith(".sql")) return { kind: "code", lang: "sql", defaultMode: "preview", labels: ["高亮预览", "查看源码"], copyLabel: "复制 SQL" };
+  if(p.endsWith(".yaml") || p.endsWith(".yml")) return { kind: "code", lang: "yaml", defaultMode: "preview", labels: ["高亮预览", "查看源码"] };
+  if(p.endsWith(".xml") || p.endsWith(".xsd") || p.endsWith(".wsdl")) return { kind: "code", lang: "xml", defaultMode: "preview", labels: ["高亮预览", "查看源码"] };
+  if(p.endsWith(".toml") || p.endsWith(".ini") || p.endsWith(".properties") || p.endsWith(".conf")) return { kind: "code", lang: "ini", defaultMode: "preview", labels: ["高亮预览", "查看源码"] };
+  if(p.endsWith(".sh") || p.endsWith(".bash")) return { kind: "code", lang: "bash", defaultMode: "preview", labels: ["高亮预览", "查看源码"] };
+  if(p.endsWith(".diff") || p.endsWith(".patch")) return { kind: "diff", defaultMode: "preview", labels: ["着色预览", "查看源码"] };
+  return { kind: "text", defaultMode: "source", labels: null };
+}
+function copyText(text){
+  const val = String(text ?? "");
+  return new Promise(resolve => {
+    if(navigator.clipboard && window.isSecureContext){
+      navigator.clipboard.writeText(val).then(() => resolve(true)).catch(() => resolve(fallbackCopyText(val)));
+    } else {
+      resolve(fallbackCopyText(val));
+    }
+  });
+}
+function fallbackCopyText(text){
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return !!ok;
+  } catch(_) {
+    return false;
+  }
+}
+const _HLJS_GITHUB_CSS = `pre code.hljs{display:block;overflow-x:auto;padding:1em}code.hljs{padding:3px 5px}.hljs{color:#24292e;background:#fff}.hljs-doctag,.hljs-keyword,.hljs-meta .hljs-keyword,.hljs-template-tag,.hljs-template-variable,.hljs-type,.hljs-variable.language_{color:#d73a49}.hljs-title,.hljs-title.class_,.hljs-title.class_.inherited__,.hljs-title.function_{color:#6f42c1}.hljs-attr,.hljs-attribute,.hljs-literal,.hljs-meta,.hljs-number,.hljs-operator,.hljs-selector-attr,.hljs-selector-class,.hljs-selector-id,.hljs-variable{color:#005cc5}.hljs-meta .hljs-string,.hljs-regexp,.hljs-string{color:#032f62}.hljs-built_in,.hljs-symbol{color:#e36209}.hljs-code,.hljs-comment,.hljs-formula{color:#6a737d}.hljs-name,.hljs-quote,.hljs-selector-pseudo,.hljs-selector-tag{color:#22863a}.hljs-subst{color:#24292e}.hljs-section{color:#005cc5;font-weight:700}.hljs-bullet{color:#735c0f}.hljs-emphasis{color:#24292e;font-style:italic}.hljs-strong{color:#24292e;font-weight:700}.hljs-addition{color:#22863a;background-color:#f0fff4}.hljs-deletion{color:#b31d28;background-color:#ffeef0}`;
+const _PREVIEW_LIMIT_TRIGGER = 5000000;
+const _PREVIEW_LIMIT_SLICE = 2000000;
+function buildMdDocHtml(mdText){
+  const body = (window.marked && typeof window.marked.parse === "function")
+    ? window.marked.parse(mdText || "", { gfm: true, breaks: false })
+    : `<pre>${esc(mdText || "")}</pre>`;
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;max-width:960px;margin:0 auto;padding:20px 28px;color:#1f2328;line-height:1.65;font-size:14px;word-wrap:break-word;background:#fff}
+h1,h2,h3,h4{line-height:1.3;margin:1.3em 0 .6em;font-weight:600}
+h1{font-size:22px;border-bottom:1px solid #d0d7de;padding-bottom:8px}
+h2{font-size:18px;border-bottom:1px solid #eaecef;padding-bottom:6px}
+table{border-collapse:collapse;width:100%;margin:12px 0;display:block;overflow-x:auto}
+th,td{border:1px solid #d0d7de;padding:6px 12px;text-align:left}
+th{background:#f6f8fa}
+pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto;font-size:12.5px;line-height:1.5}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:rgba(175,184,193,.2);padding:2px 5px;border-radius:4px;font-size:12.5px}
+pre code{background:none;padding:0}
+blockquote{margin:12px 0;padding:0 14px;color:#57606a;border-left:4px solid #d0d7de}
+img{max-width:100%}
+a{color:#0969da;text-decoration:none}
+hr{border:0;border-top:1px solid #d0d7de;margin:20px 0}
+input[type="checkbox"]{margin-right:6px}
+</style></head><body>${body}</body></html>`;
+}
+function splitHighlightedLines(html){
+  const lines = String(html || "").split(/\r?\n/);
+  const out = [];
+  const openTags = [];
+  for(const rawLine of lines){
+    const prefix = openTags.join("");
+    const re = /<\/?span(?:\s[^>]*)?>/gi;
+    let m;
+    while((m = re.exec(rawLine)) !== null){
+      if(m[0].startsWith("</")) openTags.pop();
+      else openTags.push(m[0]);
+    }
+    out.push(prefix + rawLine + "</span>".repeat(openTags.length));
+  }
+  return out;
+}
+function findingsForArtifact(relPath, findings){
+  const normRel = String(relPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+  if(!normRel || !Array.isArray(findings)) return [];
+  return findings.filter(f => {
+    const fp = String(f.file_path || "").replace(/\\/g, "/");
+    return !!fp && (fp === normRel || fp.endsWith("/" + normRel));
+  });
+}
+function buildCodeDocHtml(text, lang, fileFindings, showFindings, showFixed){
+  let highlighted;
+  try {
+    if(window.hljs && typeof window.hljs.highlight === "function"){
+      highlighted = window.hljs.highlight(text || "", { language: lang, ignoreIllegals: true }).value;
+    } else {
+      highlighted = esc(text || "");
+    }
+  } catch(_) {
+    highlighted = esc(text || "");
+  }
+  const byLine = new Map();
+  if(showFindings && Array.isArray(fileFindings)){
+    fileFindings.forEach(f => {
+      if(f.status === "fixed" && !showFixed) return;
+      const ln = Number(f.line_no || 0);
+      if(ln > 0){
+        if(!byLine.has(ln)) byLine.set(ln, []);
+        byLine.get(ln).push(f);
+      }
+    });
+  }
+  const lines = splitHighlightedLines(highlighted);
+  const bodyHtml = lines.map((lineHtml, idx) => {
+    const ln = idx + 1;
+    const hit = byLine.get(ln) || [];
+    const hasOpenErr = hit.some(f => f.status === "open" && !/warn|info|minor/i.test(String(f.severity || "")));
+    const hasWarn = hit.some(f => f.status === "exempted" || (f.status === "open" && /warn|info|minor/i.test(String(f.severity || ""))));
+    const cls = hasOpenErr ? "ln f-err" : (hasWarn ? "ln f-warn" : (hit.length ? "ln f-ok" : "ln"));
+    const notes = hit.map(f => {
+      const nCls = f.status === "exempted" ? "f-warn" : (f.status === "fixed" ? "f-ok" : "f-err");
+      const tag = f.status === "exempted" ? `已豁免：${f.exemption_reason || f.message || ""}` : (f.status === "fixed" ? `已修复：${f.message || ""}` : (f.message || ""));
+      return `<div class="finding-note ${nCls}"><span class="fn-rule">[${esc(f.rule_code || "RULE")}]</span> ${esc(tag)}</div>`;
+    }).join("");
+    return `<div class="${cls}">${lineHtml || " "}</div>${notes}`;
+  }).join("");
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+${_HLJS_GITHUB_CSS}
+html,body{margin:0;padding:0;background:#fff;color:#24292e}
+.codebox{counter-reset:ln;margin:0;padding:12px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;overflow-x:auto;min-width:100%;box-sizing:border-box}
+.ln{counter-increment:ln;white-space:pre;min-height:1.55em;padding-right:16px;min-width:max-content}
+.ln::before{content:counter(ln);display:inline-block;width:3.4em;padding-right:1em;text-align:right;color:#8c959f;user-select:none;-webkit-user-select:none}
+.ln.f-err{background:#ffebe9}
+.ln.f-err::before{color:#cf222e;font-weight:700}
+.ln.f-warn{background:#fff8c5}
+.ln.f-warn::before{color:#9a6700;font-weight:700}
+.ln.f-ok{background:#dafbe1}
+.finding-note{margin:2px 16px 4px 4.4em;padding:5px 10px;border-radius:6px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word;border:1px solid #d0d7de}
+.finding-note.f-err{background:#fff5f5;border-color:#ff8182;color:#a40e26}
+.finding-note.f-warn{background:#fffbeb;border-color:#d4a72c;color:#7d4e00}
+.finding-note.f-ok{background:#f0fff4;border-color:#4ac26b;color:#116329}
+.fn-rule{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600}
+</style></head><body><div class="codebox hljs">${bodyHtml}</div></body></html>`;
+}
+function buildDiffDocHtml(text){
+  const lines = String(text || "").split(/\r?\n/);
+  const bodyHtml = lines.map(raw => {
+    let cls = "ln";
+    if(raw.startsWith("+++") || raw.startsWith("---") || raw.startsWith("diff ") || raw.startsWith("index ")) cls = "ln d-meta";
+    else if(raw.startsWith("@@")) cls = "ln d-hunk";
+    else if(raw.startsWith("+")) cls = "ln d-add";
+    else if(raw.startsWith("-")) cls = "ln d-del";
+    return `<div class="${cls}">${esc(raw) || " "}</div>`;
+  }).join("");
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+html,body{margin:0;padding:0;background:#fff;color:#24292e}
+.codebox{counter-reset:ln;margin:0;padding:12px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;overflow-x:auto}
+.ln{counter-increment:ln;white-space:pre;min-height:1.55em;padding-right:16px;min-width:max-content}
+.ln::before{content:counter(ln);display:inline-block;width:3.4em;padding-right:1em;text-align:right;color:#8c959f;user-select:none;-webkit-user-select:none}
+.ln.d-meta{background:#f6f8fa;font-weight:600;color:#24292e}
+.ln.d-hunk{background:#ddf4ff;color:#0969da}
+.ln.d-add{background:#e6ffec;color:#116329}
+.ln.d-del{background:#ffebe9;color:#a40e26}
+</style></head><body><div class="codebox">${bodyHtml}</div></body></html>`;
 }
 
 /* ===== NAVIGATION & HEADER ===== */
@@ -1358,7 +1603,17 @@ async function openDetail(trackId, tab="overview"){
   const found = findTrack(trackId); if(!found) return;
   state.selectedTrackId = trackId;
   state.detailTab = tab;
-  state.selectedArtifactIdx = 0;
+  state.selectedArtifactId = null;
+  state.selectedVersionId = null;
+  state.artifactViewMode = null;
+  state.receiptsOpen = false;
+  state.showCodeFindings = true;
+  state.showFixedFindingsOnCode = false;
+  state.artifactBodyCache = {};
+  state.artifactVersionsCache = {};
+  state._artLatestByKey = {};
+  state._artFetchInflight = {};
+  state._artVerInflight = {};
   state.traceData = null;
   state.artifactsData = null;
   switchView("detail");
@@ -1370,11 +1625,275 @@ async function reloadDetail(){
   const { story, track } = found;
   const [trRes, artRes] = await Promise.all([
     api(`/api/v1/tracks/${track.track_id}/trace`),
-    api(`/api/v1/stories/${story.story_id}/artifacts/latest?track_id=${track.track_id}`)
+    api(`/api/v1/stories/${story.story_id}/artifacts/latest?track_id=${track.track_id}&include_content=false`)
   ]);
   if(trRes.ok) state.traceData = trRes.data;
-  if(artRes.ok) state.artifactsData = artRes.data || [];
+  if(artRes.ok){
+    const rows = artRes.data || [];
+    const prevSelected = state.selectedArtifactId;
+    const prevItem = prevSelected && state.artifactsData ? state.artifactsData.find(x => x.artifact_id === prevSelected) : null;
+    rows.forEach(a => {
+      const vk = artVerCacheKey(story.story_id, a.track_id, a.rel_path);
+      if(state._artLatestByKey[vk] && state._artLatestByKey[vk] !== a.artifact_id){
+        delete state.artifactVersionsCache[vk];
+      }
+      state._artLatestByKey[vk] = a.artifact_id;
+    });
+    state.artifactsData = rows;
+    if(prevItem && !rows.some(x => x.artifact_id === prevSelected)){
+      const sameLogical = rows.find(x => x.rel_path === prevItem.rel_path && (x.track_id || "") === (prevItem.track_id || ""));
+      if(sameLogical) state.selectedArtifactId = sameLogical.artifact_id;
+    }
+  }
   if(state.view === "detail") renderDetailView();
+}
+async function ensureArtifactBody(artifactId){
+  if(!artifactId || state.artifactBodyCache[artifactId] || state._artFetchInflight[artifactId]) return;
+  state._artFetchInflight[artifactId] = true;
+  try {
+    const res = await api(`/api/v1/artifacts/${encodeURIComponent(artifactId)}`);
+    if(res.ok && res.data){
+      state.artifactBodyCache[artifactId] = res.data;
+    } else {
+      state.artifactBodyCache[artifactId] = { _error: res.message || "加载产物内容失败" };
+    }
+  } catch(_) {
+    state.artifactBodyCache[artifactId] = { _error: "网络错误，加载产物内容失败" };
+  } finally {
+    delete state._artFetchInflight[artifactId];
+  }
+  if(state.view === "detail" && state.detailTab === "artifacts"){
+    const found = findTrack(state.selectedTrackId);
+    const active = resolveActiveArtifact(state.artifactsData || []);
+    const targetId = state.selectedVersionId || (active && active.artifact_id);
+    if(found && active && targetId === artifactId){
+      mountArtifactPreview(found.story, found.track, state.traceData, active);
+    }
+  }
+}
+async function ensureArtifactVersions(storyId, trackId, relPath){
+  const vk = artVerCacheKey(storyId, trackId, relPath);
+  if(state.artifactVersionsCache[vk] || state._artVerInflight[vk]) return;
+  state._artVerInflight[vk] = true;
+  try {
+    const params = new URLSearchParams({ story_id: storyId, rel_path: relPath });
+    if(trackId) params.set("track_id", trackId);
+    const res = await api(`/api/v1/artifacts/versions?${params.toString()}`);
+    if(res.ok && Array.isArray(res.data)){
+      state.artifactVersionsCache[vk] = res.data;
+    }
+  } finally {
+    delete state._artVerInflight[vk];
+  }
+  if(state.view === "detail" && state.detailTab === "artifacts"){
+    const found = findTrack(state.selectedTrackId);
+    const active = resolveActiveArtifact(state.artifactsData || []);
+    if(found && active && artVerCacheKey(found.story.story_id, active.track_id, active.rel_path) === vk){
+      mountArtifactPreview(found.story, found.track, state.traceData, active);
+    }
+  }
+}
+function mountArtifactPreview(story, track, tr, latestArt){
+  const slot = $("art-preview-slot");
+  const headBadge = $("art-head-badge");
+  if(!slot || !latestArt) return;
+  slot.innerHTML = "";
+
+  const vk = artVerCacheKey(story.story_id, latestArt.track_id, latestArt.rel_path);
+  const versions = state.artifactVersionsCache[vk] || null;
+  const targetId = state.selectedVersionId || latestArt.artifact_id;
+  const verMeta = (versions && versions.find(v => v.artifact_id === targetId)) || latestArt;
+  const isHistorical = targetId !== latestArt.artifact_id;
+  if(headBadge){
+    headBadge.textContent = `${artifactMeta(latestArt, story).badge} · v${verMeta.version}${verMeta.size_bytes != null ? " · " + fmtBytes(verMeta.size_bytes) : ""}`;
+  }
+
+  ensureArtifactVersions(story.story_id, latestArt.track_id, latestArt.rel_path);
+  const cached = state.artifactBodyCache[targetId];
+
+  const spec = artifactTypeSpec(latestArt.rel_path);
+  const mode = spec.labels
+    ? ((state.artifactViewMode === "preview" || state.artifactViewMode === "source") ? state.artifactViewMode : spec.defaultMode)
+    : "source";
+
+  const fileFindings = spec.kind === "code" ? findingsForArtifact(latestArt.rel_path, (tr && tr.findings) || []) : [];
+  const openCnt = fileFindings.filter(f => f.status === "open").length;
+  const exCnt = fileFindings.filter(f => f.status === "exempted").length;
+  const fixedCnt = fileFindings.filter(f => f.status === "fixed").length;
+
+  // Toolbar (DOM event listeners only, zero inline handlers)
+  const bar = document.createElement("div");
+  bar.className = "art-toolbar";
+  if(spec.labels){
+    const mkBtn = (label, m) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn btn-sm" + (mode === m ? " btn-pri" : "");
+      b.textContent = label;
+      b.addEventListener("click", () => {
+        state.artifactViewMode = m;
+        mountArtifactPreview(story, track, tr, latestArt);
+      });
+      return b;
+    };
+    bar.appendChild(mkBtn(spec.labels[0], "preview"));
+    bar.appendChild(mkBtn(spec.labels[1], "source"));
+  }
+
+  if(spec.kind === "code" && fileFindings.length){
+    const badge = document.createElement("button");
+    badge.type = "button";
+    badge.className = "badge " + (openCnt ? "b-err" : (exCnt ? "b-warn" : "b-ok"));
+    badge.style.cursor = "pointer";
+    badge.title = "点击前往「规范检查」标签页";
+    badge.textContent = `规范扫描：${openCnt} 待修复 · ${exCnt} 已豁免${fixedCnt ? ` · ${fixedCnt} 已修复` : ""}`;
+    badge.addEventListener("click", () => setDetailTab("findings"));
+    bar.appendChild(badge);
+
+    const lblShow = document.createElement("label");
+    lblShow.className = "art-chk";
+    const chkShow = document.createElement("input");
+    chkShow.type = "checkbox";
+    chkShow.checked = !!state.showCodeFindings;
+    chkShow.addEventListener("change", () => {
+      state.showCodeFindings = chkShow.checked;
+      mountArtifactPreview(story, track, tr, latestArt);
+    });
+    lblShow.appendChild(chkShow);
+    lblShow.appendChild(document.createTextNode("标注规范问题"));
+    bar.appendChild(lblShow);
+
+    if(fixedCnt > 0 && state.showCodeFindings){
+      const lblFix = document.createElement("label");
+      lblFix.className = "art-chk";
+      const chkFix = document.createElement("input");
+      chkFix.type = "checkbox";
+      chkFix.checked = !!state.showFixedFindingsOnCode;
+      chkFix.addEventListener("change", () => {
+        state.showFixedFindingsOnCode = chkFix.checked;
+        mountArtifactPreview(story, track, tr, latestArt);
+      });
+      lblFix.appendChild(chkFix);
+      lblFix.appendChild(document.createTextNode("含已修复"));
+      bar.appendChild(lblFix);
+    }
+  }
+
+  const sp = document.createElement("span");
+  sp.className = "spacer";
+  bar.appendChild(sp);
+
+  // Version dropdown
+  const selWrap = document.createElement("span");
+  selWrap.className = "sel-wrap";
+  const verSel = document.createElement("select");
+  verSel.id = "art-version-select";
+  verSel.className = "sel";
+  verSel.style.cssText = "height:28px;font-size:12px;padding:0 26px 0 8px";
+  const verList = versions && versions.length ? versions : [latestArt];
+  verList.forEach(v => {
+    const opt = document.createElement("option");
+    opt.value = v.artifact_id;
+    const isLat = v.artifact_id === latestArt.artifact_id;
+    opt.textContent = `v${v.version}${isLat ? "（最新）" : ""}`;
+    if(v.artifact_id === targetId) opt.selected = true;
+    verSel.appendChild(opt);
+  });
+  verSel.addEventListener("change", () => {
+    const chosen = verSel.value;
+    state.selectedVersionId = (chosen === latestArt.artifact_id) ? null : chosen;
+    mountArtifactPreview(story, track, tr, latestArt);
+  });
+  selWrap.appendChild(verSel);
+  bar.appendChild(selWrap);
+
+  // HTTP-safe copy button (lives in parent DOM, works even when iframe has sandbox="")
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "btn btn-sm";
+  copyBtn.textContent = spec.copyLabel || "复制内容";
+  copyBtn.disabled = !(cached && typeof cached.content_text === "string");
+  copyBtn.addEventListener("click", async () => {
+    if(!(cached && typeof cached.content_text === "string")) return;
+    const ok = await copyText(cached.content_text);
+    toast(ok ? "已复制原文到剪贴板" : "复制失败，请切换源码手动复制", ok ? "ok" : "err");
+  });
+  bar.appendChild(copyBtn);
+  slot.appendChild(bar);
+
+  if(isHistorical){
+    const banner = document.createElement("div");
+    banner.className = "art-ver-banner";
+    const msg = document.createElement("span");
+    msg.textContent = `正在查看历史版本 v${verMeta.version}，最新为 v${latestArt.version}`;
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "btn btn-sm";
+    backBtn.textContent = "回到最新版";
+    backBtn.addEventListener("click", () => {
+      state.selectedVersionId = null;
+      mountArtifactPreview(story, track, tr, latestArt);
+    });
+    banner.appendChild(msg);
+    banner.appendChild(backBtn);
+    slot.appendChild(banner);
+  }
+
+  if(!cached){
+    const loading = document.createElement("div");
+    loading.className = "empty";
+    loading.textContent = "正在加载产物内容...";
+    slot.appendChild(loading);
+    ensureArtifactBody(targetId);
+    return;
+  }
+  if(cached._error){
+    const errBox = document.createElement("div");
+    errBox.className = "empty";
+    errBox.textContent = cached._error;
+    slot.appendChild(errBox);
+    return;
+  }
+
+  const fullText = String(cached.content_text || "");
+  const isTruncated = fullText.length > _PREVIEW_LIMIT_TRIGGER;
+  const previewText = isTruncated ? fullText.slice(0, _PREVIEW_LIMIT_SLICE) : fullText;
+
+  if(isTruncated && mode === "preview"){
+    const warn = document.createElement("div");
+    warn.className = "art-ver-banner";
+    warn.textContent = `文件过大（${fmtBytes(fullText.length)} 字符），预览仅展示前 200 万字符，可切换「查看源码」查看更多。`;
+    slot.appendChild(warn);
+  }
+
+  if(mode === "preview" && (spec.kind === "md" || spec.kind === "html" || spec.kind === "code" || spec.kind === "diff")){
+    const frame = document.createElement("iframe");
+    frame.className = "art-frame";
+    // Security red line: empty sandbox — never add allow-same-origin or allow-scripts.
+    frame.setAttribute("sandbox", "");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.setAttribute("title", latestArt.rel_path || "产物预览");
+    // Assign via DOM property `srcdoc`, never interpolate into HTML string templates.
+    if(spec.kind === "html"){
+      frame.srcdoc = previewText;
+    } else if(spec.kind === "md"){
+      frame.srcdoc = buildMdDocHtml(previewText);
+    } else if(spec.kind === "diff"){
+      frame.srcdoc = buildDiffDocHtml(previewText);
+    } else {
+      frame.srcdoc = buildCodeDocHtml(previewText, spec.lang, fileFindings, state.showCodeFindings, state.showFixedFindingsOnCode);
+    }
+    slot.appendChild(frame);
+  } else {
+    let out = fullText;
+    if(spec.kind === "json" && mode === "preview"){
+      try { out = JSON.stringify(JSON.parse(fullText), null, 2); } catch(_) {}
+    }
+    const pre = document.createElement("pre");
+    pre.className = "doc";
+    pre.textContent = out.slice(0, _PREVIEW_LIMIT_TRIGGER);
+    slot.appendChild(pre);
+  }
 }
 function setDetailTab(tab){
   state.detailTab = tab;
@@ -1621,6 +2140,16 @@ function renderDetailView(){
     </div>`;
   } else if(t.status === "cancelled"){
     callout = `<div class="callout" style="background:var(--content)"><div class="callout-desc" style="margin:0">该需求已作废取消，以下仅保留历史记录供回溯。</div></div>`;
+  } else if(isAutoWaking(t)){
+    const resumeCmd = `继续 ${s.story_key}`;
+    const wt = (t.auto_wake && t.auto_wake.session_title) ? `「${esc(t.auto_wake.session_title)}」` : "";
+    callout = `<div class="callout ok" style="background:var(--pri-soft);border-color:color-mix(in srgb,var(--pri) 28%,transparent)">
+      <div style="min-width:0;flex:1">
+        <div class="callout-title" style="color:var(--pri)">已自动唤醒 OpenCode 会话${wt}</div>
+        <div class="callout-desc">已将你的拍板意见推送回本地终端，通常 2～5 秒内自动接手继续执行，无需切回终端操作。</div>
+      </div>
+      <button class="btn btn-sm" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">备用指令</button>
+    </div>`;
   } else if(isWaitingResume(t)){
     const resumeCmd = `继续 ${s.story_key}`;
     callout = `<div class="callout warn">
@@ -1635,6 +2164,9 @@ function renderDetailView(){
   // Left Tabs Body
   const tr = state.traceData;
   const arts = state.artifactsData || [];
+  const { docs: _docArts, receipts: _receiptArts } = splitAndSortArtifacts(arts);
+  const docArtsCount = _docArts.length;
+  let activeArt = null;
   let leftHtml = "";
 
   if(state.detailTab === "overview"){
@@ -1777,8 +2309,8 @@ function renderDetailView(){
         const tryDocLink = (rawPath, label) => {
           if(!rawPath) return;
           const rp = String(rawPath);
-          const idx = arts.findIndex(a => a.rel_path === rp || a.rel_path.endsWith("/" + rp) || a.rel_path.endsWith(rp));
-          if(idx >= 0) docLinks.push(`<button class="btn btn-sm" data-act="pick-art-open" data-idx="${idx}">${esc(label)} →</button>`);
+          const hit = arts.find(a => a.rel_path === rp || a.rel_path.endsWith("/" + rp) || a.rel_path.endsWith(rp));
+          if(hit && hit.artifact_id) docLinks.push(`<button class="btn btn-sm" data-act="pick-art-open" data-aid="${esc(hit.artifact_id)}">${esc(label)} →</button>`);
         };
         if(isScope) tryDocLink("01-requirement/req.md", "查看需求原文 req.md");
         tryDocLink(payload.design_doc || "02-design/design.md", "查看设计方案 design.md");
@@ -1832,11 +2364,16 @@ function renderDetailView(){
             </div>
           </div>` : "";
 
+        const wakeInfo = t.auto_wake || {};
+        const wakeChipHtml = wakeInfo.active
+          ? `<div style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--ok)"><span class="badge b-ok">自动唤醒已连接</span><span>${wakeInfo.session_title ? `会话「${esc(wakeInfo.session_title)}」· ` : ""}拍板后将自动在终端续跑，无需切回输入</span></div>`
+          : `<div style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--sub)"><span class="badge">未连自动唤醒</span><span>未检测到本地 Bridge 监听；拍板后如终端未动，可复制「继续」指令恢复</span></div>`;
         leftHtml = `<div style="display:flex;flex-direction:column;gap:16px">
           <div class="callout warn" style="padding:14px 16px;flex-direction:column;align-items:flex-start;gap:4px">
             <div class="callout-title">${esc(GATE_LABELS[pg.gate_type] || "待确认")}</div>
             ${pg.summary ? `<div style="font-size:13px;color:var(--fg);font-weight:500;line-height:1.5">${esc(pg.summary)}</div>` : ""}
             <div class="callout-desc" style="margin:0">${gateHint}</div>
+            ${wakeChipHtml}
           </div>
 
           ${ctxBlocks.length ? `<div style="display:flex;flex-direction:column;gap:14px;padding:14px 16px;border:1px solid var(--bd);border-radius:12px;background:var(--card)">${ctxBlocks.join("")}</div>` : ""}
@@ -1882,28 +2419,38 @@ function renderDetailView(){
     if(!arts.length){
       leftHtml = `<div class="empty">暂无已同步的文档产物。</div>`;
     } else {
-      const idx = Math.min(state.selectedArtifactIdx, arts.length - 1);
-      const curArt = arts[idx];
-      const curMeta = artifactMeta(curArt, s);
-      leftHtml = `<div class="art-grid">
-        <div class="span-4" style="display:flex;flex-direction:column;gap:8px">
-          ${arts.map((a, i) => {
-            const am = artifactMeta(a, s);
-            return `<button class="art-item ${i===idx?'active':''}" data-act="pick-art" data-idx="${i}">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-                <span class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(am.name)}</span>
-                <span class="badge badge-sq ${am.cls}">${esc(am.badge)}</span>
-              </div>
-              <div style="font-size:12px;color:var(--sub)">${esc(am.label)}</div>
-            </button>`;
-          }).join("")}
-        </div>
-        <div class="span-8 art-view">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid var(--bd)">
-            <span class="mono" style="font-weight:600">${esc(curArt.rel_path)}</span>
-            <span class="badge ${curMeta.cls}">${esc(curMeta.badge)} · v${curArt.version}</span>
+      activeArt = resolveActiveArtifact(arts);
+      const curMeta = artifactMeta(activeArt, s);
+      const renderItemBtn = a => {
+        const am = artifactMeta(a, s);
+        const isAct = activeArt && a.artifact_id === activeArt.artifact_id;
+        return `<button type="button" class="art-item ${isAct?'active':''}" data-act="pick-art" data-aid="${esc(a.artifact_id)}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+            <span class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.rel_path)}">${esc(am.name)}</span>
+            <span class="badge badge-sq ${am.cls}">${esc(am.badge)}</span>
           </div>
-          <pre class="doc">${esc(curArt.content_text)}</pre>
+          <div style="font-size:11.5px;color:var(--sub);display:flex;justify-content:space-between;gap:6px">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(am.label)}</span>
+            <span style="flex-shrink:0">${a.size_bytes != null ? fmtBytes(a.size_bytes) : ""}</span>
+          </div>
+        </button>`;
+      };
+      const isActiveReceipt = activeArt && isReceiptArtifact(activeArt);
+      leftHtml = `<div class="art-grid">
+        <div class="art-list">
+          <div class="art-group-title"><span>文档与报告</span><span>${_docArts.length}</span></div>
+          ${_docArts.length ? _docArts.map(renderItemBtn).join("") : `<div class="empty" style="padding:12px">暂无文档类产物</div>`}
+          ${_receiptArts.length ? `<details class="art-receipts" id="art-receipts-group" ${(state.receiptsOpen || isActiveReceipt) ? "open" : ""}>
+            <summary>运行回执（${_receiptArts.length}）</summary>
+            <div class="art-receipts-list">${_receiptArts.map(renderItemBtn).join("")}</div>
+          </details>` : ""}
+        </div>
+        <div class="art-view">
+          <div class="art-head">
+            <span class="mono" style="font-weight:600;word-break:break-all">${esc(activeArt.rel_path)}</span>
+            <span id="art-head-badge" class="badge ${curMeta.cls}">${esc(curMeta.badge)} · v${activeArt.version}${activeArt.size_bytes != null ? " · " + fmtBytes(activeArt.size_bytes) : ""}</span>
+          </div>
+          <div id="art-preview-slot"></div>
         </div>
       </div>`;
     }
@@ -1934,7 +2481,7 @@ function renderDetailView(){
   const tabs = [
     { k: "overview",  lbl: "进展总览" },
     { k: "confirm",   lbl: t.pending_gate ? (GATE_SHORT[t.pending_gate.gate_type] || "待确认") : (t.status==="blocked"?"暂停处理":"确认记录"), dot: !!t.pending_gate || t.status==="blocked" },
-    { k: "artifacts", lbl: `文档与产物${arts.length ? ` (${arts.length})` : ""}` },
+    { k: "artifacts", lbl: `文档与产物${docArtsCount ? ` (${docArtsCount})` : (arts.length ? ` (${arts.length})` : "")}` },
     { k: "findings",  lbl: "规范检查" },
     { k: "metrics",   lbl: "耗时与消耗" }
   ];
@@ -2013,6 +2560,13 @@ function renderDetailView(){
       </div>
     </div>
   `;
+  if(state.detailTab === "artifacts" && activeArt){
+    const recGrp = $("art-receipts-group");
+    if(recGrp){
+      recGrp.addEventListener("toggle", () => { state.receiptsOpen = recGrp.open; });
+    }
+    mountArtifactPreview(s, t, tr, activeArt);
+  }
 }
 
 /* ===== CONFIRMATION ACTIONS ===== */
@@ -2074,7 +2628,13 @@ async function submitGateDecision(decision){
     }
     toast("操作失败：" + r.message, "err"); return;
   }
-  toast(`已推进至 ${STAGE_TEXT[r.data.next_stage] || r.data.next_stage}`, "ok");
+  if(r.data.auto_wake_active){
+    const wt = r.data.auto_wake_session_title ? `「${r.data.auto_wake_session_title}」` : "";
+    toast(`已确认，正在自动唤醒 OpenCode 会话${wt}续跑…`, "ok");
+    setTimeout(() => { if(state.view === "detail"){ refreshAll(false); reloadDetail(); } }, 3500);
+  } else {
+    toast(`已推进至 ${STAGE_TEXT[r.data.next_stage] || r.data.next_stage}`, "ok");
+  }
   state.detailTab = "overview";
   await refreshAll(false);
   await reloadDetail();
@@ -2363,12 +2923,30 @@ document.addEventListener("click", ev => {
   else if(act === "toggle-admin") patchUser(el.dataset.uid, { is_admin: el.dataset.next === "true" });
   else if(act === "toggle-status") patchUser(el.dataset.uid, { status: el.dataset.next });
   else if(act === "edit-project") editProject(el.dataset.key);
-  else if(act === "pick-art"){ state.selectedArtifactIdx = Number(el.dataset.idx || 0); renderDetailView(); }
-  else if(act === "pick-art-open"){ state.selectedArtifactIdx = Number(el.dataset.idx || 0); state.detailTab = "artifacts"; renderDetailView(); }
+  else if(act === "pick-art"){
+    const aid = el.dataset.aid || null;
+    if(aid && aid !== state.selectedArtifactId){
+      state.selectedArtifactId = aid;
+      state.selectedVersionId = null;
+      state.artifactViewMode = null;
+      const hit = (state.artifactsData || []).find(a => a.artifact_id === aid);
+      if(hit && isReceiptArtifact(hit)) state.receiptsOpen = true;
+    }
+    renderDetailView();
+  }
+  else if(act === "pick-art-open"){
+    state.selectedArtifactId = el.dataset.aid || null;
+    state.selectedVersionId = null;
+    state.artifactViewMode = null;
+    state.detailTab = "artifacts";
+    const hit = (state.artifactsData || []).find(a => a.artifact_id === state.selectedArtifactId);
+    if(hit && isReceiptArtifact(hit)) state.receiptsOpen = true;
+    renderDetailView();
+  }
   else if(act === "apply-choice"){ applyGateChoice(Number(el.dataset.idx || 0)); }
   else if(act === "copy-resume"){
     const cmd = el.dataset.cmd || "";
-    navigator.clipboard?.writeText(cmd).then(() => toast(`已复制：${cmd}`, "ok")).catch(() => toast(`请手动复制：${cmd}`));
+    copyText(cmd).then(ok => toast(ok ? `已复制：${cmd}` : `请手动复制：${cmd}`, ok ? "ok" : ""));
   }
 });
 document.addEventListener("change", ev => {
@@ -2397,6 +2975,24 @@ async def root_redirect() -> RedirectResponse:
 @web_router.get("/login", response_class=HTMLResponse, include_in_schema=False)
 async def login_page() -> str:
     return _LOGIN_HTML
+
+
+@web_router.get("/static/marked.min.js", include_in_schema=False)
+async def static_marked_js() -> Response:
+    return Response(
+        content=(_STATIC_DIR / "marked.min.js").read_bytes(),
+        media_type="application/javascript; charset=utf-8",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@web_router.get("/static/highlight.min.js", include_in_schema=False)
+async def static_highlight_js() -> Response:
+    return Response(
+        content=(_STATIC_DIR / "highlight.min.js").read_bytes(),
+        media_type="application/javascript; charset=utf-8",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @web_router.get("/board", response_class=HTMLResponse, include_in_schema=False)

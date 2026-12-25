@@ -79,6 +79,20 @@ class LocalBridgeStore:
                     payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS gate_watches (
+                    gate_id TEXT PRIMARY KEY,
+                    track_id TEXT NOT NULL,
+                    story_key TEXT NOT NULL,
+                    gate_type TEXT NOT NULL,
+                    engine TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    session_title TEXT NOT NULL DEFAULT '',
+                    opencode_url TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'watching',
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -186,3 +200,73 @@ class LocalBridgeStore:
     def delete_outbox_item(self, item_id: int) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM artifact_outbox WHERE id = ?", (item_id,))
+
+    # ---------- Persistent pending-gate watchers for OpenCode auto-wakeup ----------
+
+    def upsert_gate_watch(
+        self,
+        *,
+        gate_id: str,
+        track_id: str,
+        story_key: str,
+        gate_type: str,
+        engine: str,
+        session_id: str,
+        session_title: str,
+        opencode_url: str,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO gate_watches("
+                "gate_id, track_id, story_key, gate_type, engine, session_id, session_title, opencode_url, status, last_error, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'watching', NULL, ?, ?) "
+                "ON CONFLICT(gate_id) DO UPDATE SET "
+                "session_id=excluded.session_id, session_title=excluded.session_title, "
+                "opencode_url=excluded.opencode_url, status='watching', last_error=NULL, updated_at=excluded.updated_at",
+                (gate_id, track_id, story_key, gate_type, engine, session_id, session_title, opencode_url, now, now),
+            )
+
+    def supersede_track_watches(self, track_id: str, keep_gate_id: str) -> list[str]:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT gate_id FROM gate_watches WHERE track_id = ? AND gate_id != ? AND status = 'watching'",
+                (track_id, keep_gate_id),
+            ).fetchall()
+            old_ids = [str(r["gate_id"]) for r in rows]
+            if old_ids:
+                conn.execute(
+                    "UPDATE gate_watches SET status = 'superseded', updated_at = ? "
+                    "WHERE track_id = ? AND gate_id != ? AND status = 'watching'",
+                    (now, track_id, keep_gate_id),
+                )
+            return old_ids
+
+    def update_gate_watch_status(self, gate_id: str, status: str, last_error: str | None = None) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE gate_watches SET status = ?, last_error = ?, updated_at = ? WHERE gate_id = ?",
+                (status, (last_error or None), now, gate_id),
+            )
+
+    def list_active_gate_watches(self, max_age_hours: int = 24) -> list[dict[str, Any]]:
+        now = datetime.now(timezone.utc)
+        out: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM gate_watches WHERE status = 'watching' ORDER BY updated_at DESC"
+            ).fetchall()
+            for r in rows:
+                d = dict(r)
+                try:
+                    ts = datetime.fromisoformat(d["updated_at"])
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    if (now - ts).total_seconds() > max_age_hours * 3600:
+                        continue
+                except ValueError:
+                    pass
+                out.append(d)
+        return out

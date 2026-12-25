@@ -80,6 +80,7 @@ def live_pg_server() -> str:
 
     yield f"http://127.0.0.1:{port}"
     server.should_exit = True
+    t.join(timeout=3.0)
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -1115,3 +1116,157 @@ def test_audit_f1_to_f10_regressions(live_pg_server: str) -> None:
     m = _httpx.get(f"{live_pg_server}/api/v1/metrics/overview?since_hours=1").json()["data"]
     orch_roles = [r for r in m["roles"] if r["role"] == "orchestrator"]
     assert orch_roles and orch_roles[0]["avg_duration_ms"] == 0
+
+
+def test_artifact_preview_lazy_versions_and_sandbox(live_pg_server: str, tmp_path: Path) -> None:
+    import hashlib
+    import re
+    import httpx as _httpx
+    from spechub_bridge.config import LocalBridgeConfig
+    from spechub_bridge.local_store import LocalBridgeStore
+    from spechub_bridge.remote_client import ServerApiClient
+    from spechub_bridge.server import SpecHubBridgeRuntime
+
+    # 1. Static assets served locally with zero external CDN references
+    for path in ("/static/marked.min.js", "/static/highlight.min.js"):
+        r = _httpx.get(f"{live_pg_server}{path}")
+        assert r.status_code == 200, (path, r.status_code)
+        assert "javascript" in r.headers.get("content-type", ""), r.headers
+        assert len(r.content) > 10_000
+
+    board = _httpx.get(f"{live_pg_server}/board")
+    assert board.status_code == 200
+    html = board.text
+    assert "/static/marked.min.js" in html
+    assert "/static/highlight.min.js" in html
+    assert not re.search(r'<(?:script|link)[^>]+(?:src|href)=["\']https?://', html, re.I)
+    assert 'frame.setAttribute("sandbox", "")' in html
+    assert 'frame.setAttribute("referrerpolicy", "no-referrer")' in html
+    assert "allow-same-origin" not in html.split("sandbox")[1][:120]
+    assert "allow-scripts" not in html.split("sandbox")[1][:120]
+    assert "frame.srcdoc =" in html
+
+    # 2. Seed story with two tracks
+    _httpx.post(
+        f"{live_pg_server}/api/v1/admin/projects",
+        json={"project_key": "proj_art", "name": "Artifact Preview Test", "repos_registry": ["repo-sql"]},
+    )
+    ta = _httpx.post(
+        f"{live_pg_server}/api/v1/tasks/init",
+        json={
+            "project_key": "proj_art",
+            "track_type": "backend",
+            "external_source": "inline",
+            "title": "Artifact preview lazy load and versions",
+        },
+    ).json()["data"]
+    sid = ta["story_id"]
+    skey = ta["story_key"]
+    tid_a = ta["track_id"]
+    tb = _httpx.post(
+        f"{live_pg_server}/api/v1/tasks/init",
+        json={"story_key": skey, "project_key": "proj_art", "track_type": "frontend"},
+    ).json()["data"]
+    tid_b = tb["track_id"]
+
+    # Upload v1, v2, v3 for Track A's ddl.sql, v1 for Track B's ddl.sql, and a shared req.md
+    v_texts = [
+        "-- v1\nCREATE TABLE demo_a (id BIGINT PRIMARY KEY);\n",
+        "-- v2\nCREATE TABLE demo_a (id BIGINT PRIMARY KEY, name VARCHAR(64));\n",
+        "-- v3\nCREATE TABLE demo_a (id BIGINT PRIMARY KEY, name VARCHAR(128) NOT NULL);\n",
+    ]
+    be_ddl = "tracks/backend/02-design/ddl.sql"
+    fe_ddl = "tracks/frontend/02-design/ddl.sql"
+    for txt in v_texts:
+        sha = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+        resp = _httpx.post(
+            f"{live_pg_server}/api/v1/stories/{sid}/artifacts",
+            json={"track_id": tid_a, "files": [{"rel_path": be_ddl, "kind": "design_doc", "sha256": sha, "content_text": txt}]},
+        )
+        assert resp.status_code == 200, resp.text
+
+    tb_txt = "-- track B ddl\nCREATE TABLE demo_b (id INT);\n"
+    resp_b = _httpx.post(
+        f"{live_pg_server}/api/v1/stories/{sid}/artifacts",
+        json={"track_id": tid_b, "files": [{"rel_path": fe_ddl, "kind": "design_doc", "sha256": hashlib.sha256(tb_txt.encode()).hexdigest(), "content_text": tb_txt}]},
+    )
+    assert resp_b.status_code == 200, resp_b.text
+
+    req_txt = "# 需求\n\n| 字段 | 说明 |\n| - | - |\n| id | 主键 |\n"
+    resp_req = _httpx.post(
+        f"{live_pg_server}/api/v1/stories/{sid}/artifacts",
+        json={"track_id": None, "files": [{"rel_path": "01-requirement/req.md", "kind": "requirement_doc", "sha256": hashlib.sha256(req_txt.encode()).hexdigest(), "content_text": req_txt}]},
+    )
+    assert resp_req.status_code == 200, resp_req.text
+
+    # 3. AC6 Bridge compatibility: default include_content=True keeps full content_text
+    latest_full = _httpx.get(f"{live_pg_server}/api/v1/stories/{sid}/artifacts/latest", params={"track_id": tid_a}).json()["data"]
+    ddl_full = next(x for x in latest_full if x["rel_path"] == be_ddl)
+    assert ddl_full["version"] == 3
+    assert ddl_full["content_text"] == v_texts[2]
+    assert ddl_full["artifact_id"]
+    assert ddl_full["size_bytes"] == len(v_texts[2].encode("utf-8"))
+    assert ddl_full["created_at"]
+
+    # Verify Bridge disk sync writes non-empty exact file
+    bridge = SpecHubBridgeRuntime.__new__(SpecHubBridgeRuntime)
+    b_cfg = LocalBridgeConfig(server_url=live_pg_server)
+    b_store = LocalBridgeStore(tmp_path / "bridge.db")
+    bridge.api = ServerApiClient(b_cfg, b_store)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    written = bridge._sync_artifacts_to_disk(sid, tid_a, ws)
+    assert be_ddl in written
+    assert (ws / be_ddl).read_text(encoding="utf-8") == v_texts[2]
+
+    # 4. Lazy load metadata mode omits content_text
+    latest_meta = _httpx.get(
+        f"{live_pg_server}/api/v1/stories/{sid}/artifacts/latest",
+        params={"track_id": tid_a, "include_content": "false"},
+    ).json()["data"]
+    ddl_meta = next(x for x in latest_meta if x["rel_path"] == be_ddl)
+    assert "content_text" not in ddl_meta
+    assert ddl_meta["artifact_id"] == ddl_full["artifact_id"]
+    assert ddl_meta["size_bytes"] == len(v_texts[2].encode("utf-8"))
+
+    # 5. AC8 & AC10 version listing, track isolation, detail fetch & error boundaries
+    vers_a = _httpx.get(
+        f"{live_pg_server}/api/v1/artifacts/versions",
+        params={"story_id": sid, "rel_path": be_ddl, "track_id": tid_a},
+    )
+    assert vers_a.status_code == 200, vers_a.text
+    v_items = vers_a.json()["data"]
+    assert [v["version"] for v in v_items] == [3, 2, 1]
+    assert all("content_text" not in v for v in v_items)
+
+    # Without track_id -> only shared (track_id IS NULL) artifacts, must NOT leak Track A/B ddl.sql
+    vers_shared_ddl = _httpx.get(
+        f"{live_pg_server}/api/v1/artifacts/versions",
+        params={"story_id": sid, "rel_path": be_ddl},
+    ).json()["data"]
+    assert vers_shared_ddl == []
+
+    # Cross-track isolation: querying tid_b for be_ddl returns empty
+    vers_cross = _httpx.get(
+        f"{live_pg_server}/api/v1/artifacts/versions",
+        params={"story_id": sid, "rel_path": be_ddl, "track_id": tid_b},
+    ).json()["data"]
+    assert vers_cross == []
+
+    vers_shared_req = _httpx.get(
+        f"{live_pg_server}/api/v1/artifacts/versions",
+        params={"story_id": sid, "rel_path": "01-requirement/req.md"},
+    ).json()["data"]
+    assert len(vers_shared_req) == 1 and vers_shared_req[0]["version"] == 1
+
+    # Fetch historical v1 and confirm exact body
+    v1_detail = _httpx.get(f"{live_pg_server}/api/v1/artifacts/{v_items[2]['artifact_id']}")
+    assert v1_detail.status_code == 200
+    assert v1_detail.json()["data"]["content_text"] == v_texts[0]
+
+    # Non-existent UUID -> 404; invalid UUID -> 400
+    nf = _httpx.get(f"{live_pg_server}/api/v1/artifacts/00000000-0000-0000-0000-000000000000")
+    assert nf.status_code == 404 and nf.json()["code"] == "ARTIFACT_NOT_FOUND"
+    bad = _httpx.get(f"{live_pg_server}/api/v1/artifacts/not-a-uuid")
+    assert bad.status_code == 400 and bad.json()["code"] == "INVALID_UUID"
+
