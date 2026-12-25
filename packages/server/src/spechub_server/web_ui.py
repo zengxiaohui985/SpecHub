@@ -1606,12 +1606,13 @@ function renderDetailView(){
     const pg = t.pending_gate;
     const qs = Array.isArray((pg.payload||{}).open_questions) ? pg.payload.open_questions : [];
     const openCnt = qs.filter(x => !String(x).includes("已关闭")).length;
+    const sumLine = pg.summary ? esc(pg.summary) : `AI 已完成当前阶段工作并停在此处等你拍板${openCnt ? `（含 ${openCnt} 条待核对问题）` : ""}。`;
     callout = `<div class="callout warn">
       <div style="min-width:0;flex:1">
         <div class="callout-title">现在轮到你：${esc(GATE_LABELS[pg.gate_type] || "确认当前结果")}</div>
-        <div class="callout-desc">AI 已完成当前阶段工作并停在此处等你拍板——确认前不会擅自修改或进入下一步${openCnt ? `（含 ${openCnt} 条待核对问题）` : ""}。</div>
+        <div class="callout-desc">${sumLine}</div>
       </div>
-      ${allowed ? `<button class="btn btn-pri" onclick="setDetailTab('confirm')">开始确认 →</button>` : `<span class="badge">仅负责人或管理员可确认</span>`}
+      ${allowed ? `<button class="btn btn-pri" data-act="detail-tab" data-tab="confirm">去查看并确认 →</button>` : `<span class="badge">仅负责人或管理员可确认</span>`}
     </div>`;
   } else if(t.status === "completed"){
     callout = `<div class="callout ok">
@@ -1691,7 +1692,8 @@ function renderDetailView(){
         const isScope = pg.gate_type === "confirm_design_scope";
         const isCode = pg.gate_type === "confirm_code";
         const payload = pg.payload || {};
-        const reviewPassed = String(payload.review_conclusion || "") === "评审通过";
+        const rawVerdict = String(payload.review_conclusion || payload.review_verdict || "").trim();
+        const reviewPassed = ["评审通过", "approved", "passed"].includes(rawVerdict.toLowerCase());
         const defaultReposList = Array.isArray(payload.change_repos) && payload.change_repos.length ? payload.change_repos : (t.change_repos || []);
         const defaultRepos = defaultReposList.join(", ");
         const regRepos = Array.isArray(s.project_repos) ? s.project_repos : [];
@@ -1703,21 +1705,127 @@ function renderDetailView(){
             ${regRepos.map(rn => `<label><input type="checkbox" data-repo-chk="${esc(rn)}" ${defaultReposList.includes(rn)?"checked":""}> <code>${esc(rn)}</code></label>`).join("")}
           </div>` : `
           <input id="cf-repos" class="input mono" style="width:100%" value="${esc(defaultRepos)}" placeholder="例如：project_back_sh_born">`;
-        leftHtml = `<div style="display:flex;flex-direction:column;gap:18px">
-          <div class="callout warn" style="padding:13px 16px">
-            <div><div class="callout-title">${esc(GATE_LABELS[pg.gate_type] || "待确认")}</div>
-            <div class="callout-desc">确认通过后，流程将自动推进至下一阶段。修改仓库会先重算确认快照再提交。</div></div>
+
+        // Build rich context block from pg.summary & pg.payload so user never has to go back to terminal!
+        const ctxBlocks = [];
+        const statusChips = [];
+        if(rawVerdict){
+          statusChips.push(`<span class="badge ${reviewPassed?'b-ok':'b-err'}">评审结论：${esc(rawVerdict==="approved"?"通过":(rawVerdict==="rejected"?"不通过":rawVerdict))}</span>`);
+        }
+        if(payload.lint){
+          const lOk = String(payload.lint).includes("通过") || String(payload.lint).includes("0");
+          statusChips.push(`<span class="badge ${lOk?'b-ok':'b-warn'}">规范扫描：${esc(payload.lint)}</span>`);
+        }
+        if(payload.compile){
+          statusChips.push(`<span class="badge">编译：${esc(payload.compile)}</span>`);
+        }
+        if(payload.commit_push){
+          statusChips.push(`<span class="badge">提交：${esc(payload.commit_push)}</span>`);
+        }
+        if(payload.target_branch || t.target_branch){
+          statusChips.push(`<span class="badge mono">分支：${esc(payload.target_branch || t.target_branch)}</span>`);
+        }
+        if(statusChips.length){
+          ctxBlocks.push(`<div style="display:flex;flex-wrap:wrap;gap:6px">${statusChips.join("")}</div>`);
+        }
+
+        const hl = Array.isArray(payload.highlights) ? payload.highlights : [];
+        if(hl.length){
+          ctxBlocks.push(`<div style="display:flex;flex-direction:column;gap:6px">
+            <div style="font-size:12px;font-weight:600">核心改动与核实要点</div>
+            <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px;font-size:12px;line-height:1.6">${hl.map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+          </div>`);
+        }
+
+        if(isScope && payload.requirement_summary){
+          const rPts = parseSummaryPoints(payload.requirement_summary);
+          if(rPts.length){
+            ctxBlocks.push(`<div style="display:flex;flex-direction:column;gap:6px">
+              <div style="font-size:12px;font-weight:600">需求原文摘要</div>
+              <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px;font-size:12px;line-height:1.6">${rPts.map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+            </div>`);
+          }
+        }
+        if(payload.revision_note){
+          ctxBlocks.push(`<div style="font-size:12px;color:var(--sub);padding:9px 12px;border-radius:9px;background:var(--content);border:1px solid var(--bd-soft)"><b>修订说明：</b>${esc(payload.revision_note)}</div>`);
+        }
+
+        const issues = Array.isArray(payload.issues) ? payload.issues : [];
+        if(issues.length){
+          ctxBlocks.push(`<div style="display:flex;flex-direction:column;gap:6px">
+            <div style="font-size:12px;font-weight:600">发现的问题（${issues.length} 条）</div>
+            <div class="q-list">${issues.map(it => {
+              const obj = typeof it === "object" && it ? it : { title: String(it) };
+              const sev = String(obj.severity || "提示");
+              const sevCls = /block|major|critical/i.test(sev) ? "b-err" : "b-warn";
+              return `<div class="q-item"><span class="badge badge-sq ${sevCls}">${esc(sev)}</span><span><b>${esc(obj.title||obj.id||"")}</b>${obj.file ? ` <code style="margin-left:4px">${esc(obj.file)}${obj.line?":"+obj.line:""}</code>` : ""}${obj.description ? `<div style="color:var(--sub);margin-top:2px">${esc(obj.description)}</div>` : ""}</span></div>`;
+            }).join("")}</div>
+          </div>`);
+        }
+
+        const chFiles = Array.isArray(payload.changed_files) ? payload.changed_files : [];
+        if(chFiles.length){
+          ctxBlocks.push(`<div style="display:flex;flex-direction:column;gap:6px">
+            <div style="font-size:12px;font-weight:600">变更文件清单（${chFiles.length} 个）</div>
+            <div style="border:1px solid var(--bd);border-radius:10px;background:var(--content);padding:9px 12px;display:flex;flex-direction:column;gap:4px">
+              ${chFiles.map(fp => `<div class="mono" style="word-break:break-all;font-size:12px">${esc(fp)}</div>`).join("")}
+            </div>
+          </div>`);
+        }
+
+        const docLinks = [];
+        const tryDocLink = (rawPath, label) => {
+          if(!rawPath) return;
+          const rp = String(rawPath);
+          const idx = arts.findIndex(a => a.rel_path === rp || a.rel_path.endsWith("/" + rp) || a.rel_path.endsWith(rp));
+          if(idx >= 0) docLinks.push(`<button class="btn btn-sm" data-act="pick-art-open" data-idx="${idx}">${esc(label)} →</button>`);
+        };
+        if(isScope) tryDocLink("01-requirement/req.md", "查看需求原文 req.md");
+        tryDocLink(payload.design_doc || "02-design/design.md", "查看设计方案 design.md");
+        if(payload.review_report) tryDocLink(payload.review_report, "查看评审报告");
+        if(docLinks.length){
+          ctxBlocks.push(`<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"><span style="font-size:12px;color:var(--sub)">关联文档：</span>${docLinks.join("")}</div>`);
+        }
+
+        // Generic fallback for any extra meaningful keys (commit msg, env vars, api diff, notes, options, etc.)
+        const handledKeys = new Set([
+          "phase","story_key","external_source","external_ref","directory_manifest_sha256","payload_sha256",
+          "code_tree_sha","artifacts","change_repos","reference_repos","scope_notes","requirement_summary",
+          "revision_note","open_questions","review_conclusion","review_verdict","lint","compile","commit_push",
+          "highlights","issues","changed_files","design_doc","review_report","target_branch","confirmed_options","figma_url"
+        ]);
+        const extraRows = Object.entries(payload).filter(([k,v]) => !handledKeys.has(k) && v !== null && v !== undefined && v !== "");
+        if(extraRows.length){
+          ctxBlocks.push(`<div style="border:1px solid var(--bd-soft);border-radius:10px;padding:10px 12px;background:var(--content);display:flex;flex-direction:column;gap:6px;font-size:12px">
+            <div style="font-weight:600;color:var(--sub)">更多待核对信息</div>
+            ${extraRows.map(([k,v]) => `<div class="kv-row"><span class="kv-k mono">${esc(k)}</span><span class="kv-v" style="max-width:75%">${esc(typeof v === "string" ? v : JSON.stringify(v))}</span></div>`).join("")}
+          </div>`);
+        }
+
+        const gateHint = isScope
+          ? "确认通过后将锁定原始 req.md 并进入「方案设计」。修改仓库会先重算确认快照再提交。"
+          : (isCode ? "确认通过后将进入「交付与提交」；若评审已通过，可选择「轻量微调」免重跑评审。"
+          : (pg.gate_type === "git_authorize" ? "确认通过后将执行最终提交、推送及创建 PR/MR。" : "确认通过后将自动推进至下一阶段。"));
+
+        leftHtml = `<div style="display:flex;flex-direction:column;gap:16px">
+          <div class="callout warn" style="padding:14px 16px;flex-direction:column;align-items:flex-start;gap:4px">
+            <div class="callout-title">${esc(GATE_LABELS[pg.gate_type] || "待确认")}</div>
+            ${pg.summary ? `<div style="font-size:13px;color:var(--fg);font-weight:500;line-height:1.5">${esc(pg.summary)}</div>` : ""}
+            <div class="callout-desc" style="margin:0">${gateHint}</div>
           </div>
+
+          ${ctxBlocks.length ? `<div style="display:flex;flex-direction:column;gap:14px;padding:14px 16px;border:1px solid var(--bd);border-radius:12px;background:var(--card)">${ctxBlocks.join("")}</div>` : ""}
+
           ${isScope ? `
-            <div><label class="field-lbl" for="cf-repos">1. 这次准备修改哪个仓库？（必填${regRepos.length?"，从项目登记清单勾选":"，英文逗号分隔"}）</label>
+            <div><label class="field-lbl" for="cf-repos">拟修改仓库（必填${regRepos.length?"，从项目登记清单勾选":"，英文逗号分隔"}）</label>
               ${repoPickerHtml}</div>
-            <div><label class="field-lbl" for="cf-notes">2. 本端范围裁剪与补充口径（不会改动原始 req.md）</label>
-              <textarea id="cf-notes" rows="4" placeholder="例如：公告不改、只做提交拦截、人社失败返回 null…">${esc(defaultNotes)}</textarea></div>
+            <div><label class="field-lbl" for="cf-notes">本端范围裁剪与补充口径（不会改动原始 req.md）</label>
+              <textarea id="cf-notes" rows="3" placeholder="例如：公告不改、只做提交拦截、人社失败返回 null…">${esc(defaultNotes)}</textarea></div>
             ${reqLocked ? `<label class="chk" style="color:var(--warn)"><input type="checkbox" id="cf-unlock-req"> 退回时同时解锁共享需求原文 <code>req.md</code> 重提（会影响同需求其他端）</label>` : ""}
-          ` : `<div><label class="field-lbl" for="cf-notes">确认说明 / 退回或微调意见</label>
-            <textarea id="cf-notes" rows="4" placeholder="退回或微调时必须填写具体意见…"></textarea></div>`}
+          ` : `<div><label class="field-lbl" for="cf-notes">你的确认意见（退回或微调时必填）</label>
+            <textarea id="cf-notes" rows="3" placeholder="例如：同意进入提交 / 某处逻辑请按某某调整…"></textarea></div>`}
           ${qs.length ? `<div style="display:flex;flex-direction:column;gap:8px">
-            <div style="font-size:12px;font-weight:600">3. AI 标记的待确认问题（${qs.filter(q => !String(q).includes("已关闭")).length} 条未闭环）</div>
+            <div style="font-size:12px;font-weight:600">AI 标记的待确认问题（${qs.filter(q => !String(q).includes("已关闭")).length} 条未闭环）</div>
             <div class="q-list">${qs.map(q => {
               const sQ = String(q);
               const m = sQ.match(/^(Q-\d+)\s*(.*)$/i);
@@ -1729,7 +1837,7 @@ function renderDetailView(){
           </div>` : ""}
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:14px;border-top:1px solid var(--bd-soft)">
             <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button class="btn btn-pri" onclick="submitGateDecision('approve')">✓ ${isScope ? "确认通过，进入方案设计" : "确认通过"}</button>
+              <button class="btn btn-pri" onclick="submitGateDecision('approve')">✓ ${isScope ? "确认通过，进入方案设计" : (isCode ? "确认通过，进入提交与交付" : "确认通过")}</button>
               ${isCode && reviewPassed ? `<button class="btn" onclick="submitGateDecision('tweak')">轻量微调（免重评）</button>` : ""}
               <button class="btn" onclick="submitGateDecision('reject')">${isScope ? "退回重新提取" : "退回修改"}</button>
             </div>
@@ -1798,7 +1906,7 @@ function renderDetailView(){
 
   const tabs = [
     { k: "overview",  lbl: "进展总览" },
-    { k: "confirm",   lbl: t.pending_gate ? "确认范围" : (t.status==="blocked"?"暂停处理":"确认记录"), dot: !!t.pending_gate || t.status==="blocked" },
+    { k: "confirm",   lbl: t.pending_gate ? (GATE_SHORT[t.pending_gate.gate_type] || "待确认") : (t.status==="blocked"?"暂停处理":"确认记录"), dot: !!t.pending_gate || t.status==="blocked" },
     { k: "artifacts", lbl: `文档与产物${arts.length ? ` (${arts.length})` : ""}` },
     { k: "findings",  lbl: "规范检查" },
     { k: "metrics",   lbl: "耗时与消耗" }
@@ -2214,6 +2322,7 @@ document.addEventListener("click", ev => {
   else if(act === "toggle-status") patchUser(el.dataset.uid, { status: el.dataset.next });
   else if(act === "edit-project") editProject(el.dataset.key);
   else if(act === "pick-art"){ state.selectedArtifactIdx = Number(el.dataset.idx || 0); renderDetailView(); }
+  else if(act === "pick-art-open"){ state.selectedArtifactIdx = Number(el.dataset.idx || 0); state.detailTab = "artifacts"; renderDetailView(); }
   else if(act === "copy-resume"){
     const cmd = el.dataset.cmd || "";
     navigator.clipboard?.writeText(cmd).then(() => toast(`已复制：${cmd}`, "ok")).catch(() => toast(`请手动复制：${cmd}`));

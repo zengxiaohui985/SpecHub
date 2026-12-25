@@ -1538,7 +1538,8 @@ async def confirm_gate(
 
     opts = req.options or {}
     unlock_shared_req = bool(opts.get("unlock_shared_req"))
-    review_passed = str(gate.payload.get("review_conclusion") or "") in ("评审通过", "approved", "passed")
+    raw_verdict = str(gate.payload.get("review_conclusion") or gate.payload.get("review_verdict") or "").strip().lower()
+    review_passed = raw_verdict in ("评审通过", "approved", "passed")
     transition = resolve_gate_decision(
         gate.gate_type,
         track.current_stage,
