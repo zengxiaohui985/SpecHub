@@ -10,3 +10,4 @@ build/
 *.db
 *.sqlite3
 packs/tongban-*
+.workbuddy-ai/
