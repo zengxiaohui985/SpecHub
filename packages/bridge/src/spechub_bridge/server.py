@@ -346,6 +346,32 @@ class SpecHubBridgeRuntime:
 
         return self._execute_audited("task_dispatch", _run)
 
+    def _sync_orchestrator_usage_best_effort(self, track_id: str | None, engine: str = "opencode2") -> None:
+        """Best-effort sync of orchestrator (`spechub`) host session token usage so cost monitoring has zero blindspots."""
+        if not self._cfg_from_disk or not track_id or engine != "opencode2" or engine not in UsageCollectorAdapter.registered_names():
+            return
+        try:
+            collector: UsageCollectorAdapter = UsageCollectorAdapter.create(engine)
+            orch = collector.collect(None, role="orchestrator")  # type: ignore[call-arg]
+            sess_id = orch.pop("_resolved_session_id", None)
+            dur_ms = orch.pop("_resolved_duration_ms", None)
+            if not sess_id or (orch.get("total_tokens", 0) <= 0 and not orch.get("model_name")):
+                return
+            self.api.request(
+                "POST",
+                f"/api/v1/tracks/{track_id}/orchestrator-usage",
+                json_body={
+                    "engine": engine,
+                    "engine_session_id": sess_id,
+                    "duration_ms": dur_ms,
+                    **orch,
+                },
+                is_write=True,
+                timeout=3.0,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     def task_record(
         self,
         *,
@@ -385,7 +411,7 @@ class SpecHubBridgeRuntime:
                 else:
                     usage = collector.collect(engine_session_id)
                 resolved_session_id = resolved_session_id or usage.pop("_resolved_session_id", None)
-                resolved_duration_ms = resolved_duration_ms if resolved_duration_ms is not None else usage.pop("_resolved_duration_ms", None)
+                # Keep session_duration_ms inside usage_detail; server computes exact single-run duration_ms!
                 usage.pop("_resolved_session_id", None)
                 usage.pop("_resolved_duration_ms", None)
 
@@ -422,6 +448,7 @@ class SpecHubBridgeRuntime:
                 },
                 is_write=True,
             )
+            self._sync_orchestrator_usage_best_effort(track_id, engine)
             return "orchestrator", track_id, run_id, data
 
         return self._execute_audited("task_record", _run)
@@ -483,6 +510,7 @@ class SpecHubBridgeRuntime:
             )
             data["payload_sha256"] = sha
             data["web_gate_url"] = f"{self.cfg.server_url.rstrip('/')}/board"
+            self._sync_orchestrator_usage_best_effort(track_id)
             return "orchestrator", track_id, None, data
 
         return self._execute_audited("gate_request", _run)

@@ -677,3 +677,109 @@ def test_zentao_optimizations_and_opencode_compiler(tmp_path: Path) -> None:
     dev_agent_txt = (oc_target / "agents" / "spechub-development.md").read_text(encoding="utf-8")
     assert "compile_policy" in dev_agent_txt and "ask_first" in dev_agent_txt
     assert "resource: code-review-report\n  effect: deny" in dev_agent_txt or "code-review-report" in dev_agent_txt
+
+
+def test_monitoring_delta_tokens_orch_usage_and_filters(
+    live_pg_server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for docs/optimization/04 (M-01 through M-05)."""
+    import httpx as _httpx
+
+    monkeypatch.setenv("SPECHUB_HOME", str(tmp_path / ".spechub-mon"))
+    cfg = LocalBridgeConfig(
+        server_url=live_pg_server,
+        workspace_root=str(tmp_path / "ws-mon"),
+        pack_paths=[str(TONGBAN_PACK_DIR)],
+    )
+    rt = SpecHubBridgeRuntime(cfg)
+
+    init_r = rt.task_init(track_type="backend", external_source="inline", title="监控回归验证单")
+    assert init_r["ok"]
+    tid = init_r["data"]["track_id"]
+    ver = init_r["data"]["version"]
+
+    # Round 1 on shared session `ses_shared_01`: need_human WITHOUT `questions` -> fallback summary captured!
+    d1 = rt.task_dispatch(track_id=tid, role="requirement", expected_version=ver)
+    ver = d1["data"]["track_version"]
+    r1 = _httpx.post(
+        f"{live_pg_server}/api/v1/tracks/{tid}/record",
+        json={
+            "run_id": d1["data"]["run_id"],
+            "execution_id": d1["data"]["execution_id"],
+            "expected_version": ver,
+            "outcome": "need_human",
+            "engine_session_id": "ses_shared_01",
+            "model_name": "cortex/GLM-5.3-Flash",
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "cached_tokens": 300,
+            "total_tokens": 1500,
+            "usage_source": "oc2_session_v2",
+            "result_json": {"summary": "需确认接口超时策略"},
+        },
+    ).json()
+    assert r1["ok"]
+    ver = r1["data"]["version"]
+
+    # Round 2 reusing SAME session `ses_shared_01`: cumulative 1600/350/500 => delta MUST be 600/150/200 = 950!
+    d2 = rt.task_dispatch(track_id=tid, role="requirement", expected_version=ver)
+    ver = d2["data"]["track_version"]
+    r2 = _httpx.post(
+        f"{live_pg_server}/api/v1/tracks/{tid}/record",
+        json={
+            "run_id": d2["data"]["run_id"],
+            "execution_id": d2["data"]["execution_id"],
+            "expected_version": ver,
+            "outcome": "succeeded",
+            "engine_session_id": "ses_shared_01",
+            "model_name": "cortex/GLM-5.3-Flash",
+            "input_tokens": 1600,
+            "output_tokens": 350,
+            "cached_tokens": 500,
+            "total_tokens": 2450,
+            "usage_source": "oc2_session_v2",
+            "result_json": {},
+        },
+    ).json()
+    assert r2["ok"] and r2["data"]["usage_recorded"]["total_tokens"] == 950
+    ver = r2["data"]["version"]
+
+    # Verify fallback `questions` populated in trace timeline & single-run duration_ms set server-side
+    tr = _httpx.get(f"{live_pg_server}/api/v1/tracks/{tid}/trace").json()["data"]
+    nh_ev = [e for e in tr["timeline"] if e["title"] == "run_paused_need_human"][0]
+    assert nh_ev["detail"]["questions"] == ["需确认接口超时策略"]
+    run2 = [r for r in tr["runs"] if r["execution_id"] == d2["data"]["execution_id"]][0]
+    assert run2["total_tokens"] == 950 and run2["input_tokens"] == 600 and run2["duration_ms"] is not None
+
+    # Idempotent orchestrator usage upsert
+    for tot in (5000, 8200):
+        ou = _httpx.post(
+            f"{live_pg_server}/api/v1/tracks/{tid}/orchestrator-usage",
+            json={
+                "engine": "opencode2",
+                "engine_session_id": "ses_orch_demo",
+                "model_name": "cortex/DeepSeek-V4.1-Flash",
+                "input_tokens": tot - 200,
+                "output_tokens": 200,
+                "cached_tokens": 0,
+                "total_tokens": tot,
+                "usage_source": "oc2_session_v2",
+            },
+        ).json()
+        assert ou["ok"] and ou["data"]["total_tokens"] == tot
+
+    # Gate request warning when `change_repos` is empty
+    g_warn = rt.gate_request(
+        track_id=tid,
+        gate_type="confirm_design_scope",
+        expected_version=ver,
+        summary="空仓库提醒测试",
+        payload={},
+    )
+    assert g_warn["ok"] and g_warn["data"].get("warnings")
+
+    # Metrics filtering (`since_hours` + `exclude_cancelled`)
+    m_all = _httpx.get(f"{live_pg_server}/api/v1/metrics/overview?since_hours=1&exclude_cancelled=true").json()
+    assert m_all["ok"]
+    role_names = {r["role"] for r in m_all["data"]["roles"]}
+    assert "orchestrator" in role_names

@@ -43,7 +43,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
    - 在 OpenCode 2.x 中调用内置 `subagent` 工具（目标 agent 为 `spechub-<role>`；若 `resume_engine_session_id` 存在且属同角色返工/追问，传 `sessionID` 续接会话），在 prompt 首行显式传入 `run_token`、`execution_id` 与工作区路径。
    - **重要**：OpenCode 2.x 的 `subagent` 默认在后台异步运行，调用后立即结束本轮回复等待 `<background-result>` 唤醒，不要空转轮询。
 3. **结果记账、歧义问人与熔断处理**：
-   - 子角色返回 `outcome == "need_human"`（如设计阶段审出需求缺失边界，或疑似 `spec_lint` 误报）：调 `task_record(outcome="need_human")`（不计入失败熔断），用 `question` 工具向开发者提问；开发者确认误报豁免时，由你代真人在主会话调用 `task_user_event(action="approve_lint_exemption")`。
+   - 子角色返回 `outcome == "need_human"`（如设计阶段审出需求缺失边界，或疑似 `spec_lint` 误报）：调 `task_record(outcome="need_human", result_json={"questions": ["具体问题1", ...]})`（**必须把具体问题数组写入 `questions`**，不计入失败熔断），用 `question` 工具向开发者提问；开发者确认误报豁免时，由你代真人在主会话调用 `task_user_event(action="approve_lint_exemption")`。
    - 连续失败满 3 次触发 `CIRCUIT_BREAKER_TRIPPED` 时，立即停下汇总报错请开发者介入。
 4. **四道确认门禁与确定性直执（省 Token）**：
    - 在 `SCOPE_CONFIRMING`(①)、`DESIGN_CONFIRMING`(②)、`CODE_CONFIRMING`(③)、`COMMIT_CONFIRMING`(④) 四个节点，调 `gate_request` 冻结快照哈希并通过 `question` 请开发者确认（或 `gate_wait` 等待网页确认）。**严禁自己写 JS/Python 手算 SHA-256**——直接透传工具返回的 `directory_manifest_sha256` / `aggregate_code_sha256`，或直接省略 `payload_sha256` 由 Bridge 自动计算；确认时原样回传 `gate_request` 返回的 `payload_sha256` 即可。

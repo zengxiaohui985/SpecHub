@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
@@ -43,6 +43,7 @@ from spechub_server.schemas import (
     GateRequestReq,
     GitMetaPatchReq,
     LintSyncReq,
+    OrchestratorUsageReq,
     RecordRunReq,
     SpecAckReq,
     TaskInitReq,
@@ -72,6 +73,13 @@ def _uuid(val: str, field_name: str = "id") -> uuid.UUID:
         return uuid.UUID(val)
     except ValueError:
         raise DomainError("INVALID_UUID", f"字段 {field_name} 不是合法的 UUID: {val}") from None
+
+
+async def _touch_story(db: AsyncSession, story_id: uuid.UUID) -> None:
+    """Keep `stories.updated_at` fresh whenever any child Track / Run / Gate / Artifact mutates."""
+    story = (await db.execute(select(Story).where(Story.id == story_id))).scalar_one_or_none()
+    if story is not None:
+        story.updated_at = utcnow()
 
 
 def _check_cas(track: Track, expected_version: int) -> None:
@@ -528,6 +536,7 @@ async def dispatch_role(
     )
     track.version += 1
     db.add(run)
+    await _touch_story(db, track.story_id)
     await db.flush()
     await append_event(
         db,
@@ -796,19 +805,69 @@ async def record_run(
     if run.status != "in_flight":
         raise DomainError("EXECUTION_CONSUMED", f"execution_id={req.execution_id} 已消费，禁止重复提交。", status_code=409)
 
-    # Record usage metrics
+    # Record authoritative finish time first so single-run duration uses server wall-clock
+    now_ts = utcnow()
+    run.finished_at = now_ts
     if req.engine_session_id:
         run.engine_session_id = req.engine_session_id
+
+    raw_inp = int(req.input_tokens or 0)
+    raw_out = int(req.output_tokens or 0)
+    raw_cache = int(req.cached_tokens or 0)
+    raw_tot = int(req.total_tokens or (raw_inp + raw_out + raw_cache))
+    detail = dict(req.usage_detail) if isinstance(req.usage_detail, dict) else {}
+
+    # Deduplicate cumulative session totals when multiple Runs reuse the SAME `engine_session_id`
+    final_inp, final_out, final_cache, final_tot = raw_inp, raw_out, raw_cache, raw_tot
+    if run.engine_session_id and req.usage_source == "oc2_session_v2":
+        detail["cumulative_tokens"] = {
+            "input": raw_inp,
+            "output": raw_out,
+            "cached": raw_cache,
+            "total": raw_tot,
+        }
+        prev_same_sess = (
+            await db.execute(
+                select(Run)
+                .where(
+                    Run.engine_session_id == run.engine_session_id,
+                    Run.id != run.id,
+                    Run.role != "orchestrator",
+                    Run.status.in_(("succeeded", "failed", "cancelled")),
+                )
+                .order_by(desc(Run.finished_at), desc(Run.started_at))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if prev_same_sess is not None:
+            prev_detail = prev_same_sess.usage_detail or {}
+            prev_cum = prev_detail.get("cumulative_tokens") or {}
+            p_inp = int(prev_cum.get("input", prev_same_sess.input_tokens or 0))
+            p_out = int(prev_cum.get("output", prev_same_sess.output_tokens or 0))
+            p_cache = int(prev_cum.get("cached", prev_same_sess.cached_tokens or 0))
+            final_inp = max(0, raw_inp - p_inp)
+            final_out = max(0, raw_out - p_out)
+            final_cache = max(0, raw_cache - p_cache)
+            final_tot = final_inp + final_out + final_cache
+            detail["delta_from_run_id"] = str(prev_same_sess.id)
+
     run.model_name = req.model_name
-    run.input_tokens = req.input_tokens
-    run.output_tokens = req.output_tokens
-    run.cached_tokens = req.cached_tokens
-    run.total_tokens = req.total_tokens or (req.input_tokens + req.output_tokens)
+    run.input_tokens = final_inp
+    run.output_tokens = final_out
+    run.cached_tokens = final_cache
+    run.total_tokens = final_tot
     run.usage_source = req.usage_source
-    run.usage_detail = req.usage_detail
-    run.duration_ms = req.duration_ms
+    run.usage_detail = detail or None
+
+    # Use explicit caller duration_ms if provided; otherwise compute exact single-run server duration
+    if req.duration_ms is not None:
+        run.duration_ms = req.duration_ms
+    elif run.started_at is not None:
+        run.duration_ms = max(0, int((now_ts - run.started_at).total_seconds() * 1000))
+    else:
+        run.duration_ms = None
     run.output_json = req.result_json
-    run.finished_at = utcnow()
+    await _touch_story(db, track.story_id)
 
     prev_stage = track.current_stage
 
@@ -816,13 +875,25 @@ async def record_run(
     if req.outcome == "need_human":
         run.status = "succeeded"
         track.version += 1
+        raw_qs = req.result_json.get("questions")
+        if isinstance(raw_qs, list) and raw_qs:
+            clean_qs = [str(q).strip() for q in raw_qs if str(q).strip()]
+        else:
+            fallback_msg = (
+                req.result_json.get("summary")
+                or req.result_json.get("message")
+                or req.result_json.get("reason")
+                or req.result_json.get("error")
+                or ""
+            )
+            clean_qs = [str(fallback_msg).strip()] if str(fallback_msg).strip() else []
         await append_event(
             db,
             story_id=track.story_id,
             track_id=track.id,
             event_type="run_paused_need_human",
             actor=run.role,
-            payload={"run_id": str(run.id), "questions": req.result_json.get("questions", [])},
+            payload={"run_id": str(run.id), "questions": clean_qs},
         )
         await db.commit()
         return {
@@ -938,6 +1009,68 @@ async def record_run(
     }
 
 
+@router.post("/tracks/{track_id}/orchestrator-usage")
+async def upsert_orchestrator_usage(
+    track_id: str,
+    req: OrchestratorUsageReq,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Idempotently record orchestrator (`spechub`) host session cumulative usage onto one `runs` row per Track/session."""
+    t_uuid = _uuid(track_id, "track_id")
+    track = (await db.execute(select(Track).where(Track.id == t_uuid))).scalar_one_or_none()
+    if not track:
+        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+
+    exec_id = f"orch_{req.engine_session_id[:36]}"
+    row = (
+        await db.execute(
+            select(Run).where(
+                Run.track_id == t_uuid,
+                Run.role == "orchestrator",
+                Run.execution_id == exec_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    total_val = req.total_tokens or (req.input_tokens + req.output_tokens + req.cached_tokens)
+    if row is None:
+        row = Run(
+            story_id=track.story_id,
+            track_id=t_uuid,
+            role="orchestrator",
+            engine=req.engine,
+            engine_session_id=req.engine_session_id,
+            execution_id=exec_id,
+            run_token_hash=sha256_hex(f"orch:{t_uuid}:{req.engine_session_id}"),
+            status="succeeded",
+            model_name=req.model_name,
+            input_tokens=req.input_tokens,
+            output_tokens=req.output_tokens,
+            cached_tokens=req.cached_tokens,
+            total_tokens=total_val,
+            usage_source=req.usage_source,
+            usage_detail=req.usage_detail,
+            duration_ms=req.duration_ms,
+            finished_at=utcnow(),
+        )
+        db.add(row)
+    else:
+        row.model_name = req.model_name or row.model_name
+        row.input_tokens = max(row.input_tokens or 0, req.input_tokens)
+        row.output_tokens = max(row.output_tokens or 0, req.output_tokens)
+        row.cached_tokens = max(row.cached_tokens or 0, req.cached_tokens)
+        row.total_tokens = max(row.total_tokens or 0, total_val)
+        row.usage_source = req.usage_source
+        row.usage_detail = req.usage_detail
+        if req.duration_ms is not None:
+            row.duration_ms = max(row.duration_ms or 0, req.duration_ms)
+        row.finished_at = utcnow()
+
+    await db.commit()
+    return {"ok": True, "data": {"run_id": str(row.id), "total_tokens": row.total_tokens}}
+
+
 @router.patch("/tracks/{track_id}/git-meta")
 async def patch_git_meta(
     track_id: str,
@@ -973,6 +1106,7 @@ async def handle_user_event(
 
     if req.action in ("cancel_story", "cancel_track"):
         reason = str(req.payload.get("reason") or "用户取消")
+        story.updated_at = utcnow()
         targets = [track]
         if req.action == "cancel_story":
             story.status = "cancelled"
@@ -1071,6 +1205,7 @@ async def handle_user_event(
         ).scalar_one()
         if int(other_active) == 0:
             story.status = "completed"
+        story.updated_at = utcnow()
         await append_event(
             db,
             story_id=story.id,
@@ -1116,6 +1251,7 @@ async def request_gate(
     )
     track.version += 1
     db.add(gate)
+    await _touch_story(db, track.story_id)
     await db.flush()
     await append_event(
         db,
@@ -1126,15 +1262,20 @@ async def request_gate(
         payload={"gate_id": str(gate.id), "gate_type": req.gate_type, "payload_sha256": req.payload_sha256},
     )
     await db.commit()
-    return {
-        "ok": True,
-        "data": {
-            "gate_id": str(gate.id),
-            "gate_type": gate.gate_type,
-            "status": "pending",
-            "track_version": track.version,
-        },
+    warnings: list[str] = []
+    if req.gate_type == "confirm_design_scope":
+        cr = (req.payload or {}).get("change_repos")
+        if not isinstance(cr, list) or not cr:
+            warnings.append("payload.change_repos 为空：确认放行前请先通过 repo_root 或让开发者指定至少 1 个拟修改仓库。")
+    res_data: dict[str, Any] = {
+        "gate_id": str(gate.id),
+        "gate_type": gate.gate_type,
+        "status": "pending",
+        "track_version": track.version,
     }
+    if warnings:
+        res_data["warnings"] = warnings
+    return {"ok": True, "data": res_data}
 
 
 @router.post("/gates/{gate_id}/confirm")
@@ -1253,6 +1394,7 @@ async def confirm_gate(
 
     track.current_stage = transition.next_stage
     track.version += 1
+    story.updated_at = utcnow()
 
     await append_event(
         db,
@@ -1378,6 +1520,7 @@ async def upload_artifacts(
         db.add(art)
         committed.append({"rel_path": item.rel_path, "version": next_ver, "sha256": item.sha256})
 
+    story.updated_at = utcnow()
     await db.commit()
     return {"ok": True, "data": {"story_title": story.title, "committed": committed}}
 
@@ -1726,18 +1869,44 @@ async def track_trace(
 
 @router.get("/metrics/overview")
 async def metrics_overview(
+    since_hours: int | None = Query(default=None, ge=1, le=720),
+    exclude_cancelled: bool = Query(default=False),
     _: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    all_runs = (await db.execute(select(Run))).scalars().all()
+    cutoff = (utcnow() - timedelta(hours=since_hours)) if since_hours else None
+
+    all_stories = (await db.execute(select(Story))).scalars().all()
+    cancelled_story_ids = {s.id for s in all_stories if s.status == "cancelled"}
     all_tracks = (await db.execute(select(Track))).scalars().all()
-    all_stories_cnt = int((await db.execute(select(func.count(Story.id)))).scalar_one())
+    if exclude_cancelled:
+        all_tracks = [t for t in all_tracks if t.status != "cancelled" and t.story_id not in cancelled_story_ids]
+    valid_track_ids = {t.id for t in all_tracks}
+
+    all_runs = (await db.execute(select(Run))).scalars().all()
     all_calls = (await db.execute(select(ToolCall).order_by(desc(ToolCall.created_at)).limit(5000))).scalars().all()
     all_gates = (await db.execute(select(Gate))).scalars().all()
     all_findings = (await db.execute(select(SpecFinding))).scalars().all()
     need_human_events = (
         await db.execute(select(Event).where(Event.event_type == "run_paused_need_human"))
     ).scalars().all()
+
+    if exclude_cancelled:
+        all_stories = [s for s in all_stories if s.status != "cancelled"]
+        all_runs = [r for r in all_runs if r.track_id in valid_track_ids]
+        all_calls = [c for c in all_calls if c.track_id is None or c.track_id in valid_track_ids]
+        all_gates = [g for g in all_gates if g.track_id in valid_track_ids]
+        all_findings = [f for f in all_findings if f.track_id in valid_track_ids]
+        need_human_events = [e for e in need_human_events if e.track_id in valid_track_ids]
+
+    if cutoff is not None:
+        all_runs = [r for r in all_runs if r.started_at and r.started_at >= cutoff]
+        all_calls = [c for c in all_calls if c.created_at and c.created_at >= cutoff]
+        all_gates = [g for g in all_gates if g.created_at and g.created_at >= cutoff]
+        all_findings = [f for f in all_findings if f.created_at and f.created_at >= cutoff]
+        need_human_events = [e for e in need_human_events if e.created_at and e.created_at >= cutoff]
+
+    all_stories_cnt = len(all_stories)
 
     # 1. Track & Story summary
     total_tracks = len(all_tracks)

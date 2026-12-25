@@ -296,6 +296,19 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
 
       <!-- METRICS VIEW -->
       <section id="view-metrics" class="hidden" style="display:flex;flex-direction:column;gap:14px">
+        <div class="toolbar">
+          <div class="tb-left">
+            <div class="seg">
+              <button class="pill active" data-since="" onclick="setMetricsWindow('')">全部时间</button>
+              <button class="pill" data-since="24" onclick="setMetricsWindow('24')">近 24 小时</button>
+              <button class="pill" data-since="1" onclick="setMetricsWindow('1')">近 1 小时</button>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--sub);cursor:pointer;margin-left:6px">
+              <input type="checkbox" id="metrics-excl-cancel" onchange="loadMetricsOnly()"> 排除已作废需求
+            </label>
+          </div>
+          <span class="mono" style="font-size:12px;color:var(--sub)">注：含总指挥 (orchestrator) 主会话成本</span>
+        </div>
         <div id="metrics-kpis" class="kpi-grid"></div>
         <div class="two-col">
           <div class="card span-6">
@@ -476,6 +489,7 @@ const state = {
   layout: "cards",
   toolSort: "errors",
   errFilter: null,
+  metricsSince: "",
   drawer: null,      // { story, track }
   drawerTab: "trace",
   traceData: null,
@@ -605,6 +619,21 @@ function setToolSort(s){
 }
 function clearErrFilter(){ state.errFilter = null; renderMetrics(); }
 function toggleErrFilter(code){ state.errFilter = state.errFilter === code ? null : code; renderMetrics(); }
+function setMetricsWindow(hours){
+  state.metricsSince = hours;
+  document.querySelectorAll("[data-since]").forEach(p => p.classList.toggle("active", p.dataset.since === hours));
+  loadMetricsOnly();
+}
+function metricsQueryString(){
+  const qs = [];
+  if(state.metricsSince) qs.push("since_hours=" + encodeURIComponent(state.metricsSince));
+  if($("metrics-excl-cancel")?.checked) qs.push("exclude_cancelled=true");
+  return qs.length ? ("?" + qs.join("&")) : "";
+}
+async function loadMetricsOnly(){
+  const mtRes = await api("/api/v1/metrics/overview" + metricsQueryString());
+  if(mtRes.ok){ state.metrics = mtRes.data; updateNavBadges(); renderMetrics(); }
+}
 
 function updateNavBadges(){
   const myName = state.me ? state.me.username : "";
@@ -1062,7 +1091,7 @@ async function submitCancelStory(){
 
 async function refreshAll(manual=false){
   const [meRes, stRes, mtRes, sysRes] = await Promise.all([
-    api("/api/v1/me"), api("/api/v1/board/stories"), api("/api/v1/metrics/overview"), api("/api/v1/system/info")
+    api("/api/v1/me"), api("/api/v1/board/stories"), api("/api/v1/metrics/overview" + metricsQueryString()), api("/api/v1/system/info")
   ]);
   if(meRes.ok){
     state.me = meRes.data;

@@ -164,3 +164,16 @@ class ToolCallAuditItem(StrictModel):
 
 class ToolCallBatchReq(StrictModel):
     items: list[ToolCallAuditItem]
+
+
+class OrchestratorUsageReq(StrictModel):
+    engine: str = "opencode2"
+    engine_session_id: str
+    model_name: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    usage_source: str = "oc2_session_v2"
+    usage_detail: dict[str, Any] | None = None
+    duration_ms: int | None = None
