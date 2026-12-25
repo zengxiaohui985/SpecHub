@@ -22,8 +22,13 @@ class CreateUserReq(StrictModel):
 class UpdateUserReq(StrictModel):
     display_name: str | None = None
     allowed_gates: list[str] | None = None
+    is_admin: bool | None = None
     status: str | None = None
     reset_key: bool = False
+
+
+class LoginReq(StrictModel):
+    personal_key: str
 
 
 class CreateProjectReq(StrictModel):

@@ -783,3 +783,70 @@ def test_monitoring_delta_tokens_orch_usage_and_filters(
     assert m_all["ok"]
     role_names = {r["role"] for r in m_all["data"]["roles"]}
     assert "orchestrator" in role_names
+
+
+def test_auth_login_cookie_owner_rbac_and_projects_admin(live_pg_server: str) -> None:
+    """Regression suite for docs/optimization/05: /login cookie, owner RBAC, and admin projects."""
+    import httpx as _httpx
+
+    # 1. `/auth/mode` reachable & admin creates a non-admin member with `sh_` key
+    mode_res = _httpx.get(f"{live_pg_server}/api/v1/auth/mode").json()
+    assert mode_res["ok"] and mode_res["data"]["auth_mode"] == "off"
+
+    u_res = _httpx.post(
+        f"{live_pg_server}/api/v1/admin/users",
+        json={"username": "member_bob", "display_name": "Bob", "is_admin": False},
+    ).json()
+    assert u_res["ok"] and u_res["data"]["issued_key"].startswith("sh_")
+    bob_key = u_res["data"]["issued_key"]
+    bob_id = u_res["data"]["user_id"]
+
+    # 2. Admin creates another user (Alice) who owns a Track
+    a_res = _httpx.post(
+        f"{live_pg_server}/api/v1/admin/users",
+        json={"username": "member_alice", "display_name": "Alice", "is_admin": False},
+    ).json()
+    alice_key = a_res["data"]["issued_key"]
+
+    alice_client = _httpx.Client(base_url=live_pg_server)
+    login_a = alice_client.post("/api/v1/auth/login", json={"personal_key": alice_key})
+    assert login_a.status_code == 200 and "spechub_key" in login_a.cookies
+    init_a = alice_client.post(
+        "/api/v1/tasks/init",
+        json={"track_type": "backend", "external_source": "inline", "title": "Alice单"},
+    ).json()
+    assert init_a["ok"]
+    a_tid = init_a["data"]["track_id"]
+    a_ver = init_a["data"]["version"]
+
+    # 3. Bob logs in via `/auth/login` cookie, tries to cancel Alice's Track -> MUST be 403!
+    bob_client = _httpx.Client(base_url=live_pg_server)
+    login_b = bob_client.post("/api/v1/auth/login", json={"personal_key": bob_key})
+    assert login_b.status_code == 200
+    forbid_cancel = bob_client.post(
+        f"/api/v1/tracks/{a_tid}/user-events",
+        json={"expected_version": a_ver, "action": "cancel_story", "payload": {"reason": "越权测试"}},
+    )
+    assert forbid_cancel.status_code == 403
+
+    # 4. Non-admin Bob cannot register platform project -> 403; admin succeeds!
+    forbid_proj = bob_client.post(
+        "/api/v1/projects",
+        json={"project_key": "demo-p", "name": "Demo"},
+    )
+    assert forbid_proj.status_code == 403
+    ok_proj = _httpx.post(
+        f"{live_pg_server}/api/v1/projects",
+        json={"project_key": "sh-born", "name": "上海出生一件事", "repos_registry": [{"name": "project_back_sh_born"}]},
+    ).json()
+    assert ok_proj["ok"]
+
+    # 5. Admin promotes/updates Bob and logs out clears cookie
+    upd_b = _httpx.patch(
+        f"{live_pg_server}/api/v1/admin/users/{bob_id}",
+        json={"is_admin": True, "allowed_gates": ["confirm_design_scope"]},
+    ).json()
+    assert upd_b["ok"] and upd_b["data"]["is_admin"] is True
+    out = bob_client.post("/api/v1/auth/logout")
+    assert out.status_code == 200
+    assert bob_client.get("/login").status_code == 200

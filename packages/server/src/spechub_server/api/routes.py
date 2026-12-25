@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,6 +43,7 @@ from spechub_server.schemas import (
     GateRequestReq,
     GitMetaPatchReq,
     LintSyncReq,
+    LoginReq,
     OrchestratorUsageReq,
     RecordRunReq,
     SpecAckReq,
@@ -95,6 +96,61 @@ def _check_cas(track: Track, expected_version: int) -> None:
 @router.get("/health")
 async def health() -> dict[str, Any]:
     return {"ok": True, "data": {"service": "spechub-server", "auth_mode": settings.auth_mode}}
+
+
+@router.get("/auth/mode")
+async def auth_mode() -> dict[str, Any]:
+    return {"ok": True, "data": {"auth_mode": settings.auth_mode}}
+
+
+@router.post("/auth/login")
+async def auth_login(
+    req: LoginReq,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    raw_key = req.personal_key.strip()
+    if not raw_key:
+        raise DomainError("AUTH_KEY_INVALID", "请输入个人访问 Key（以 sh_ 开头）。", status_code=401)
+    k_hash = sha256_hex(raw_key)
+    user = (await db.execute(select(User).where(User.key_hash == k_hash))).scalar_one_or_none()
+    if user is None or user.status != "active":
+        raise DomainError("AUTH_KEY_INVALID", "个人 Key 无效或账号已停用。", status_code=401)
+    response.set_cookie(
+        key="spechub_key",
+        value=raw_key,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return {
+        "ok": True,
+        "data": {
+            "user_id": str(user.id),
+            "username": user.username,
+            "display_name": user.display_name,
+            "allowed_gates": user.allowed_gates,
+            "is_admin": user.is_admin,
+        },
+    }
+
+
+@router.post("/auth/logout")
+async def auth_logout(response: Response) -> dict[str, Any]:
+    response.delete_cookie(key="spechub_key", path="/")
+    return {"ok": True, "data": {"logged_out": True}}
+
+
+def _ensure_track_owner_or_admin(user: User, track: Track) -> None:
+    """Prevent cross-user mutations on someone else's Track unless caller is an admin."""
+    if user.is_admin:
+        return
+    if track.owner_id is not None and track.owner_id != user.id:
+        raise DomainError(
+            "ROLE_FORBIDDEN",
+            "仅该需求负责人或管理员可执行此操作。",
+            status_code=403,
+        )
 
 
 @router.get("/me")
@@ -190,7 +246,13 @@ async def update_user(
         target.display_name = req.display_name
     if req.allowed_gates is not None:
         target.allowed_gates = req.allowed_gates
+    if req.is_admin is not None:
+        if target.id == user.id and not req.is_admin:
+            raise DomainError("INVALID_OPERATION", "不可取消自己的管理员权限。", status_code=400)
+        target.is_admin = req.is_admin
     if req.status is not None:
+        if target.id == user.id and req.status != "active":
+            raise DomainError("INVALID_OPERATION", "不可停用当前登录账号。", status_code=400)
         target.status = req.status
     if req.reset_key:
         issued_key, target.key_hash, target.key_prefix = generate_user_key()
@@ -200,6 +262,8 @@ async def update_user(
         "data": {
             "user_id": str(target.id),
             "status": target.status,
+            "is_admin": target.is_admin,
+            "allowed_gates": target.allowed_gates,
             "key_prefix": target.key_prefix,
             "issued_key": issued_key,
         },
@@ -230,6 +294,8 @@ async def upsert_project(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not user.is_admin:
+        raise DomainError("ROLE_FORBIDDEN", "仅管理员可修改平台项目与仓库登记。", status_code=403)
     proj = (await db.execute(select(Project).where(Project.project_key == req.project_key))).scalar_one_or_none()
     if proj is None:
         proj = Project(
@@ -1102,6 +1168,7 @@ async def handle_user_event(
     if not track:
         raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
     _check_cas(track, req.expected_version)
+    _ensure_track_owner_or_admin(user, track)
     story = (await db.execute(select(Story).where(Story.id == track.story_id))).scalar_one()
 
     if req.action in ("cancel_story", "cancel_track"):
@@ -1308,6 +1375,7 @@ async def confirm_gate(
 
     if gate.gate_type not in (user.allowed_gates or []):
         raise DomainError("ROLE_FORBIDDEN", f"当前用户无权确认门禁 {gate.gate_type}。", status_code=403)
+    _ensure_track_owner_or_admin(user, track)
 
     if req.payload_sha256 != gate.payload_sha256:
         raise DomainError(
@@ -2098,6 +2166,29 @@ async def metrics_overview(
     total_cached = sum(int(r.cached_tokens or 0) for r in all_runs)
     total_tokens = sum(int(r.total_tokens or 0) for r in all_runs)
     total_calls_cnt = len(all_calls)
+    now_ref = utcnow()
+    stuck_runs = [
+        {
+            "execution_id": r.execution_id,
+            "role": r.role,
+            "track_id": str(r.track_id),
+            "elapsed_s": int((now_ref - r.started_at).total_seconds()) if r.started_at else 0,
+            "started_at": r.started_at.isoformat() if r.started_at else None,
+        }
+        for r in all_runs
+        if r.status == "in_flight" and r.started_at and (now_ref - r.started_at).total_seconds() >= 600
+    ]
+    blocked_items = [
+        {
+            "track_id": str(t.id),
+            "track_key": t.track_key,
+            "current_stage": t.current_stage,
+            "blocked_reason": t.blocked_reason or "",
+            "consecutive_fail_count": t.consecutive_fail_count,
+        }
+        for t in all_tracks
+        if t.status == "blocked"
+    ]
 
     return {
         "ok": True,
@@ -2114,6 +2205,8 @@ async def metrics_overview(
             "tool_error_count": tool_error_count,
             "tool_error_rate": round(tool_error_count / total_calls_cnt, 4) if total_calls_cnt else 0.0,
             "exempted_findings": sum(1 for f in all_findings if f.status == "exempted"),
+            "stuck_runs": stuck_runs,
+            "blocked_items": blocked_items,
             "models": models_list,
             "roles": roles_list,
             "tools": tools_list,
