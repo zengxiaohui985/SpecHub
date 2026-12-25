@@ -742,7 +742,7 @@ const state = {
   showCancelledMy: false,
   showCancelledTeam: false,
   selectedTrackId: null,
-  detailTab: "overview",  // overview | confirm | artifacts | findings
+  detailTab: "overview",  // overview | confirm | artifacts | findings | metrics
   selectedArtifactIdx: 0,
   traceData: null,
   artifactsData: null,
@@ -1134,7 +1134,11 @@ function renderTeamView(){
     return;
   }
 
-  $("view-team").innerHTML = `${toolbar}` + (filtered.length ? filtered.map(s => `
+  $("view-team").innerHTML = `${toolbar}` + (filtered.length ? filtered.map(s => {
+    const sTok = (s.tracks||[]).reduce((a, t) => a + (t.total_tokens||0), 0);
+    const sDur = (s.tracks||[]).reduce((a, t) => a + (t.ai_duration_ms||0), 0);
+    const multi = (s.tracks||[]).length > 1;
+    return `
     <div class="sgroup">
       <div class="sgroup-hdr">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -1142,7 +1146,7 @@ function renderTeamView(){
           <span style="font-size:14px;font-weight:600">${esc(s.title)}</span>
           ${s.status==="cancelled" ? `<span class="badge">已作废</span>` : ""}
         </div>
-        <span style="font-size:12px;color:var(--sub)">${esc(srcText(s))} · ${esc(fmtShortTs(s.updated_at))}</span>
+        <span style="font-size:12px;color:var(--sub)" class="tnum">${multi ? `合计 ${fmtTok(sTok)} tok${sDur>0 ? " · AI "+fmtDur(sDur) : ""} · ` : ""}${esc(srcText(s))} · ${esc(fmtShortTs(s.updated_at))}</span>
       </div>
       ${(s.tracks||[]).filter(t => (state.showCancelledTeam || t.status!=="cancelled") && (state.teamSide==="all" || sideKey(t)===state.teamSide) && (state.teamOwner==="all" || t.owner_username===state.teamOwner)).map(t => {
         const sm = statusMeta(t);
@@ -1160,7 +1164,8 @@ function renderTeamView(){
           </div>
         </div>`;
       }).join("")}
-    </div>`).join("") : `<div class="empty">无匹配需求</div>`);
+    </div>`;
+  }).join("") : `<div class="empty">无匹配需求</div>`);
 }
 function renderTeamViewKeepFocus(){
   const pos = document.activeElement?.selectionStart ?? state.teamSearch.length;
@@ -1203,6 +1208,185 @@ function renderMiniBar(inT, outT, cacheT){
     <div style="width:${((outT||0)/sum)*100}%;background:var(--c2)" title="输出 ${Number(outT||0).toLocaleString()}"></div>
     <div style="width:${((cacheT||0)/sum)*100}%;background:var(--c3)" title="缓存命中 ${Number(cacheT||0).toLocaleString()}"></div>
   </div>`;
+}
+function computeTrackTiming(track, tr){
+  const runs = (tr && tr.runs) || [];
+  const gates = (tr && tr.gates) || [];
+  const subRuns = runs.filter(r => r.role !== "orchestrator");
+  const orchRuns = runs.filter(r => r.role === "orchestrator");
+  const nowMs = Date.now();
+
+  let aiMs = 0, aiHasLive = false;
+  subRuns.forEach(r => {
+    if(r.duration_ms != null && r.duration_ms > 0) aiMs += r.duration_ms;
+    else if(r.status === "in_flight" && r.started_at){
+      const d = nowMs - new Date(r.started_at).getTime();
+      if(d > 0){ aiMs += d; aiHasLive = true; }
+    }
+  });
+
+  let waitMs = 0, waitHasLive = false;
+  gates.forEach(g => {
+    if(g.wait_ms != null && g.wait_ms > 0) waitMs += g.wait_ms;
+    else if(g.status === "pending" && g.created_at){
+      const d = nowMs - new Date(g.created_at).getTime();
+      if(d > 0){ waitMs += d; waitHasLive = true; }
+    }
+  });
+
+  const startIso = (tr && tr.created_at) || (subRuns[0] && subRuns[0].started_at) || null;
+  let endMs = nowMs;
+  if(tr && tr.completed_at) endMs = new Date(tr.completed_at).getTime();
+  else if(track.status === "cancelled"){
+    const lastTs = runs.map(r => r.finished_at || r.started_at).filter(Boolean).map(x => new Date(x).getTime());
+    if(lastTs.length) endMs = Math.max(...lastTs);
+  }
+  const spanMs = startIso ? Math.max(0, endMs - new Date(startIso).getTime()) : 0;
+
+  return { runs, subRuns, orchRuns, gates, aiMs, aiHasLive, waitMs, waitHasLive, spanMs };
+}
+function runStatusBadge(status){
+  if(status === "succeeded") return `<span class="badge b-ok">已完成</span>`;
+  if(status === "in_flight") return `<span class="badge b-pri">进行中</span>`;
+  if(status === "failed") return `<span class="badge b-err">失败</span>`;
+  if(status === "cancelled") return `<span class="badge">已取消</span>`;
+  return `<span class="badge">${esc(STATUS_LABELS[status]||status||"-")}</span>`;
+}
+function renderMetricsTab(track, tr){
+  if(!tr) return `<div class="empty">正在加载耗时与消耗明细…</div>`;
+  const tm = computeTrackTiming(track, tr);
+  const { subRuns, orchRuns, gates, runs } = tm;
+  const nowMs = Date.now();
+  const stageRows = [
+    { kind: "role", key: "requirement", label: "需求提取" },
+    { kind: "gate", key: "confirm_design_scope", label: "① 范围确认" },
+    { kind: "role", key: "design", label: "方案设计" },
+    { kind: "gate", key: "confirm_design", label: "② 方案确认" },
+    { kind: "role", key: "development", label: "编码自检" },
+    { kind: "role", key: "code-review", label: "独立评审" },
+    { kind: "gate", key: "confirm_code", label: "③ 代码确认" },
+    { kind: "role", key: "delivery", label: "交付收尾" },
+    { kind: "gate", key: "git_authorize", label: "④ 提交确认" }
+  ];
+
+  const rowsHtml = stageRows.map(sr => {
+    if(sr.kind === "role"){
+      const list = subRuns.filter(r => r.role === sr.key);
+      if(!list.length){
+        return `<tr style="opacity:.58"><td style="font-weight:500">${sr.label}</td><td class="num tnum">-</td><td class="num">-</td><td class="num">-</td><td class="num">-</td><td class="num"><span class="badge">未开始</span></td></tr>`;
+      }
+      let dur = 0, tok = 0, inT = 0, outT = 0, cacheT = 0;
+      list.forEach(r => {
+        if(r.duration_ms > 0) dur += r.duration_ms;
+        else if(r.status === "in_flight" && r.started_at) dur += Math.max(0, nowMs - new Date(r.started_at).getTime());
+        tok += r.total_tokens || 0; inT += r.input_tokens || 0; outT += r.output_tokens || 0; cacheT += r.cached_tokens || 0;
+      });
+      const last = list[list.length - 1];
+      const badge = list.some(r => r.status === "in_flight") ? runStatusBadge("in_flight") : runStatusBadge(last.status);
+      return `<tr>
+        <td style="font-weight:600">${sr.label}</td>
+        <td class="num tnum">${list.length}</td>
+        <td class="num tnum">${dur > 0 ? fmtDur(dur) : "-"}</td>
+        <td class="num tnum" style="font-weight:600">${fmtTok(tok)}</td>
+        <td class="num tnum" style="color:var(--sub)">${fmtTok(inT)} / ${fmtTok(outT)} / ${fmtTok(cacheT)}</td>
+        <td class="num">${badge}</td>
+      </tr>`;
+    } else {
+      const list = gates.filter(g => g.gate_type === sr.key);
+      if(!list.length){
+        return `<tr style="opacity:.58"><td style="font-weight:500">${sr.label}</td><td class="num tnum">-</td><td class="num">-</td><td class="num">-</td><td class="num">-</td><td class="num"><span class="badge">未开始</span></td></tr>`;
+      }
+      let wMs = 0, pending = false;
+      list.forEach(g => {
+        if(g.wait_ms > 0) wMs += g.wait_ms;
+        else if(g.status === "pending" && g.created_at){ pending = true; wMs += Math.max(0, nowMs - new Date(g.created_at).getTime()); }
+      });
+      const last = list[list.length - 1];
+      const badge = pending ? `<span class="badge b-warn">等你确认</span>`
+        : (last.decision === "approve" ? `<span class="badge b-ok">已通过</span>`
+        : (last.decision === "reject" ? `<span class="badge b-err">已退回</span>`
+        : `<span class="badge b-warn">${esc(DECISION_LABELS[last.decision]||last.status)}</span>`));
+      return `<tr>
+        <td style="font-weight:600">${sr.label}</td>
+        <td class="num tnum">${list.length}</td>
+        <td class="num tnum" style="color:var(--sub)">${wMs > 0 ? (pending?"已等 ":"等 ")+fmtDur(wMs) : "-"}</td>
+        <td class="num" style="color:var(--sub)">-</td>
+        <td class="num" style="color:var(--sub)">人工拍板节点</td>
+        <td class="num">${badge}</td>
+      </tr>`;
+    }
+  }).join("");
+
+  let orchRowHtml = "";
+  if(orchRuns.length){
+    const oTot = orchRuns.reduce((a,r)=>a+(r.total_tokens||0),0);
+    const oIn = orchRuns.reduce((a,r)=>a+(r.input_tokens||0),0);
+    const oCache = orchRuns.reduce((a,r)=>a+(r.cached_tokens||0),0);
+    const oHit = (oIn + oCache) > 0 ? Math.round((oCache / (oIn + oCache)) * 100) : 0;
+    orchRowHtml = `<tr style="background:var(--content)">
+      <td style="font-weight:600;color:var(--sub)">总指挥调度（全程）</td>
+      <td class="num" style="color:var(--sub)">-</td>
+      <td class="num" style="color:var(--sub)">不计入 AI 耗时</td>
+      <td class="num tnum" style="font-weight:600">${fmtTok(oTot)}</td>
+      <td class="num tnum" style="color:var(--sub)">缓存命中 ${oHit}%（跨阶段）</td>
+      <td class="num"><span class="badge">跨阶段</span></td>
+    </tr>`;
+  }
+
+  const runDetailRows = runs.map((r, i) => {
+    const isOrch = r.role === "orchestrator";
+    const durStr = isOrch ? "会话跨度"
+      : (r.duration_ms > 0 ? fmtDur(r.duration_ms)
+      : (r.status === "in_flight" && r.started_at ? `已跑 ${fmtDur(Math.max(0, nowMs - new Date(r.started_at).getTime()))}` : "-"));
+    const badge = isOrch ? `<span class="badge b-pri">主对话</span>` : runStatusBadge(r.status);
+    return `<tr>
+      <td class="tnum" style="color:var(--sub)">#${i+1}</td>
+      <td style="font-weight:500">${esc(ROLE_LABELS[r.role]||r.role)}</td>
+      <td class="mono" style="color:var(--sub)">${esc((r.model_name||"-").split("/").pop())}</td>
+      <td>${badge}</td>
+      <td class="num tnum">${durStr}</td>
+      <td class="num tnum" style="font-weight:600">${fmtTok(r.total_tokens)}</td>
+      <td class="num tnum" style="color:var(--sub)">${fmtTok(r.input_tokens)} / ${fmtTok(r.output_tokens)} / ${fmtTok(r.cached_tokens)}</td>
+      <td class="mono tnum" style="color:var(--sub);white-space:nowrap">${fmtShortTs(r.started_at)}</td>
+    </tr>`;
+  }).join("");
+
+  return `
+    <div class="kpi-3">
+      <div class="kpi" style="background:var(--content)">
+        <div class="kpi-lbl">AI 执行耗时</div>
+        <div class="kpi-val tnum">${tm.aiMs > 0 ? fmtDur(tm.aiMs) : "-"}</div>
+        <div class="kpi-sub">${tm.aiHasLive ? "含进行中子任务 · " : ""}不含主对话跨度</div>
+      </div>
+      <div class="kpi" style="background:var(--content)">
+        <div class="kpi-lbl">人工确认等待</div>
+        <div class="kpi-val tnum">${tm.waitMs > 0 ? fmtDur(tm.waitMs) : "-"}</div>
+        <div class="kpi-sub">${tm.waitHasLive ? "含当前待确认 · " : ""}共 ${gates.length} 次节点</div>
+      </div>
+      <div class="kpi" style="background:var(--content)">
+        <div class="kpi-lbl">端到端总跨度</div>
+        <div class="kpi-val tnum">${tm.spanMs > 0 ? fmtDur(tm.spanMs) : "-"}</div>
+        <div class="kpi-sub">${track.status==="completed"?"创建至完成":(track.status==="cancelled"?"创建至末次执行":"创建至当前")}</div>
+      </div>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <div style="font-size:12px;font-weight:600;color:var(--sub)">分阶段耗时与消耗汇总</div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>阶段</th><th class="num">轮次</th><th class="num">耗时</th><th class="num">Token</th><th class="num">输入 / 输出 / 缓存</th><th class="num">状态</th></tr></thead>
+        <tbody>${rowsHtml}${orchRowHtml}</tbody>
+      </table></div>
+      <div style="font-size:12px;color:var(--sub)">注：各子阶段耗时与 Token 精确统计；总指挥调度为整条交付流主对话累计，暂不按阶段拆分。</div>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:10px;padding-top:16px;border-top:1px solid var(--bd-soft)">
+      <div style="font-size:12px;font-weight:600;color:var(--sub)">每轮执行明细（共 ${runs.length} 条）</div>
+      ${runs.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>#</th><th>角色</th><th>模型</th><th>状态</th><th class="num">耗时</th><th class="num">Token</th><th class="num">输入 / 输出 / 缓存</th><th>开始时间</th></tr></thead>
+        <tbody>${runDetailRows}</tbody>
+      </table></div>` : `<div class="empty">暂无 AI 执行记录</div>`}
+    </div>
+  `;
 }
 function renderDetailView(){
   const root = $("view-detail");
@@ -1391,6 +1575,8 @@ function renderDetailView(){
         </div>
       </div>`;
     }
+  } else if(state.detailTab === "metrics"){
+    leftHtml = renderMetricsTab(t, tr);
   } else {
     const fs = (tr && tr.findings) || [];
     leftHtml = fs.length ? `<div class="table-wrap"><table><thead><tr><th>规则</th><th>状态</th><th>位置</th><th>说明 / 豁免理由</th></tr></thead><tbody>
@@ -1398,10 +1584,9 @@ function renderDetailView(){
     </tbody></table></div>` : `<div class="empty">进入「编码自检」阶段后，这里会自动展示代码规范扫描结果。</div>`;
   }
 
-  // Right Sticky Rail
-  const allRuns = (tr && tr.runs) || [];
-  const subRuns = allRuns.filter(r => r.role !== "orchestrator");
-  const orchRuns = allRuns.filter(r => r.role === "orchestrator");
+  // Right Sticky Rail (compact summary — full per-stage & per-run details live in `耗时与消耗` tab!)
+  const tm = computeTrackTiming(t, tr);
+  const { subRuns, orchRuns } = tm;
   const subTot = subRuns.reduce((a, r) => a + (r.total_tokens||0), 0);
   const subIn = subRuns.reduce((a, r) => a + (r.input_tokens||0), 0);
   const subOut = subRuns.reduce((a, r) => a + (r.output_tokens||0), 0);
@@ -1412,13 +1597,14 @@ function renderDetailView(){
   const orchCache = orchRuns.reduce((a, r) => a + (r.cached_tokens||0), 0);
   const grandTot = tr ? (subTot + orchTot) : (t.total_tokens || 0);
   const orchModel = orchRuns.length ? orchRuns[orchRuns.length - 1].model_name : "";
-  const orchHit = orchTot > 0 ? Math.round((orchCache / orchTot) * 100) : 0;
+  const orchHit = (orchIn + orchCache) > 0 ? Math.round((orchCache / (orchIn + orchCache)) * 100) : 0;
 
   const tabs = [
     { k: "overview",  lbl: "进展总览" },
     { k: "confirm",   lbl: t.pending_gate ? "确认范围" : (t.status==="blocked"?"暂停处理":"确认记录"), dot: !!t.pending_gate || t.status==="blocked" },
     { k: "artifacts", lbl: `文档与产物${arts.length ? ` (${arts.length})` : ""}` },
-    { k: "findings",  lbl: "规范检查" }
+    { k: "findings",  lbl: "规范检查" },
+    { k: "metrics",   lbl: "耗时与消耗" }
   ];
 
   root.innerHTML = `
@@ -1461,18 +1647,17 @@ function renderDetailView(){
             <span class="tnum" style="font-size:16px;font-weight:700">${fmtTok(grandTot)} tok</span>
           </div>
           ${!tr ? `<div style="font-size:12px;color:var(--sub)">加载中…</div>` : `
+            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding-bottom:12px;border-bottom:1px solid var(--bd-soft)">
+              <div><div style="font-size:12px;color:var(--sub)">AI 执行</div><div class="tnum" style="font-size:13px;font-weight:700;margin-top:2px">${tm.aiMs>0?fmtDur(tm.aiMs):"-"}</div></div>
+              <div><div style="font-size:12px;color:var(--sub)">等你确认</div><div class="tnum" style="font-size:13px;font-weight:700;margin-top:2px">${tm.waitMs>0?fmtDur(tm.waitMs):"-"}</div></div>
+              <div><div style="font-size:12px;color:var(--sub)">总跨度</div><div class="tnum" style="font-size:13px;font-weight:700;margin-top:2px">${tm.spanMs>0?fmtDur(tm.spanMs):"-"}</div></div>
+            </div>
             <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--bd-soft)">
               <div style="display:flex;justify-content:space-between;font-size:12px">
                 <span style="font-weight:500">具体干活（子任务 · ${subRuns.length} 次）</span>
                 <span class="tnum" style="font-weight:600">${fmtTok(subTot)}</span>
               </div>
               ${subRuns.length ? renderMiniBar(subIn, subOut, subCache) : ""}
-              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--sub)">
-                ${subRuns.map(r => `<div style="display:flex;justify-content:space-between;gap:8px">
-                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ROLE_LABELS[r.role]||r.role)}</span>
-                  <span class="tnum" style="flex-shrink:0">${fmtTok(r.total_tokens)} · ${fmtDur(r.duration_ms)}</span>
-                </div>`).join("") || `<span>暂无子任务执行</span>`}
-              </div>
             </div>
             ${orchRuns.length ? `
               <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--bd-soft)">
@@ -1481,12 +1666,15 @@ function renderDetailView(){
                   <span class="tnum" style="font-weight:600">${fmtTok(orchTot)}</span>
                 </div>
                 ${renderMiniBar(orchIn, orchOut, orchCache)}
-                <div style="font-size:12px;color:var(--sub);line-height:1.5">主对话全程累计（${esc(orchModel.split("/").pop() || orchModel)}），缓存命中约 ${orchHit}%。</div>
+                <div style="font-size:12px;color:var(--sub);line-height:1.5">${esc(orchModel.split("/").pop() || orchModel)} · 缓存命中约 ${orchHit}%</div>
               </div>` : ""}
-            <div class="legend">
-              <span><span class="lg-dot" style="background:var(--c1)"></span>输入</span>
-              <span><span class="lg-dot" style="background:var(--c2)"></span>输出</span>
-              <span><span class="lg-dot" style="background:var(--c3)"></span>缓存命中</span>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <div class="legend">
+                <span><span class="lg-dot" style="background:var(--c1)"></span>输入</span>
+                <span><span class="lg-dot" style="background:var(--c2)"></span>输出</span>
+                <span><span class="lg-dot" style="background:var(--c3)"></span>缓存</span>
+              </div>
+              ${state.detailTab !== "metrics" ? `<button class="btn-link" style="color:var(--pri);font-weight:500" onclick="setDetailTab('metrics')">查看分阶段明细 →</button>` : ""}
             </div>
           `}
         </div>

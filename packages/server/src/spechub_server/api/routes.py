@@ -1746,6 +1746,18 @@ async def board_stories(
     ).all()
     run_stats_by_track = {tid: (int(tok or 0), model or "") for tid, tok, model in run_rows}
 
+    ai_dur_rows = (
+        await db.execute(
+            select(
+                Run.track_id,
+                func.coalesce(func.sum(Run.duration_ms), 0),
+            )
+            .where(Run.role != "orchestrator")
+            .group_by(Run.track_id)
+        )
+    ).all()
+    ai_dur_by_track = {tid: int(dur or 0) for tid, dur in ai_dur_rows}
+
     cards = []
     for s in stories:
         tracks = (await db.execute(select(Track).where(Track.story_id == s.id).order_by(Track.created_at))).scalars().all()
@@ -1772,6 +1784,7 @@ async def board_stories(
                     "consecutive_fail_count": t.consecutive_fail_count,
                     "blocked_reason": t.blocked_reason,
                     "total_tokens": tot_tok,
+                    "ai_duration_ms": ai_dur_by_track.get(t.id, 0),
                     "last_model": last_model,
                     "mr_links": t.mr_links or [],
                     "contract_drift_pending": (
@@ -1879,6 +1892,8 @@ async def track_trace(
             "status": track.status,
             "rework_count": track.rework_count,
             "consecutive_fail_count": track.consecutive_fail_count,
+            "created_at": track.created_at.isoformat() if track.created_at else None,
+            "completed_at": track.completed_at.isoformat() if track.completed_at else None,
             "runs": [
                 {
                     "run_id": str(r.id),
