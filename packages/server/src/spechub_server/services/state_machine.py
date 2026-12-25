@@ -151,6 +151,7 @@ def resolve_gate_decision(
     decision: str,
     *,
     story_req_already_confirmed: bool = False,
+    unlock_shared_req: bool = False,
     review_passed: bool = False,
 ) -> GateTransitionResult:
     check_can_request_gate(current_stage, gate_type)
@@ -164,9 +165,15 @@ def resolve_gate_decision(
     if gate_type == "confirm_design_scope":
         if decision == "approve":
             return GateTransitionResult(next_stage="DESIGN_RUNNING", lock_story_req=True)
-        # reject: if story requirement was not locked yet, go back to REQUIREMENT_RUNNING; else stay in SCOPE_CONFIRMING
-        back = "SCOPE_CONFIRMING" if story_req_already_confirmed else "REQUIREMENT_RUNNING"
-        return GateTransitionResult(next_stage=back)
+        if story_req_already_confirmed and not unlock_shared_req:
+            raise DomainError(
+                "REQ_ALREADY_LOCKED",
+                "共享需求原文已由其他端确认锁定，无法直接退回原地卡死。"
+                "若只是本端范围裁剪，请选择 approve 并填写 scope_notes；"
+                "若确认共享原文有误需重提，请显式传入 options.unlock_shared_req=true。",
+                status_code=409,
+            )
+        return GateTransitionResult(next_stage="REQUIREMENT_RUNNING")
 
     if gate_type == "confirm_design":
         if decision == "approve":

@@ -59,17 +59,21 @@ async def get_current_user(
     db: AsyncSession = Depends(get_db),
 ) -> User:
     raw_key: str | None = None
+    from_cookie = False
     if authorization and authorization.lower().startswith("bearer "):
         raw_key = authorization[7:].strip()
     elif "spechub_key" in request.cookies:
         raw_key = request.cookies.get("spechub_key")
+        from_cookie = True
 
     if raw_key:
         k_hash = sha256_hex(raw_key)
         user = (await db.execute(select(User).where(User.key_hash == k_hash))).scalar_one_or_none()
-        if user is None or user.status != "active":
-            raise DomainError("AUTH_KEY_INVALID", "个人 Key 无效或已停用。", status_code=401)
-        return user
+        if user is not None and user.status == "active":
+            return user
+        if from_cookie and settings.auth_mode.lower() == "off":
+            return await ensure_local_dev_user(db)
+        raise DomainError("AUTH_KEY_INVALID", "个人 Key 无效或已停用。", status_code=401)
 
     if settings.auth_mode.lower() == "off":
         return await ensure_local_dev_user(db)

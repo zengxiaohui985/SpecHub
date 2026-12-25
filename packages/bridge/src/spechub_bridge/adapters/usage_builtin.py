@@ -57,7 +57,13 @@ class OpenCode2UsageCollector(UsageCollectorAdapter):
             pass
         return None
 
-    def collect(self, engine_session_id: str | None, *, role: str | None = None) -> dict[str, Any]:
+    def collect(
+        self,
+        engine_session_id: str | None,
+        *,
+        role: str | None = None,
+        exclude_session_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
         db_path = self._locate_db()
         if not db_path:
             return _unavailable()
@@ -83,12 +89,23 @@ class OpenCode2UsageCollector(UsageCollectorAdapter):
                         ).fetchone()
                     elif role:
                         agent_id = "spechub" if role == "orchestrator" else f"spechub-{role}"
-                        row = conn.execute(
-                            "SELECT id, agent, model, cost, tokens_input, tokens_output, tokens_reasoning, "
-                            "tokens_cache_read, tokens_cache_write, time_created, time_updated "
-                            "FROM session_v2 WHERE agent = ? ORDER BY time_updated DESC LIMIT 1",
-                            (agent_id,),
-                        ).fetchone()
+                        excl = sorted(s for s in (exclude_session_ids or set()) if s)
+                        if excl:
+                            placeholders = ",".join("?" for _ in excl)
+                            row = conn.execute(
+                                f"SELECT id, agent, model, cost, tokens_input, tokens_output, tokens_reasoning, "
+                                f"tokens_cache_read, tokens_cache_write, time_created, time_updated "
+                                f"FROM session_v2 WHERE agent = ? AND id NOT IN ({placeholders}) "
+                                f"ORDER BY time_updated DESC LIMIT 1",
+                                (agent_id, *excl),
+                            ).fetchone()
+                        else:
+                            row = conn.execute(
+                                "SELECT id, agent, model, cost, tokens_input, tokens_output, tokens_reasoning, "
+                                "tokens_cache_read, tokens_cache_write, time_created, time_updated "
+                                "FROM session_v2 WHERE agent = ? ORDER BY time_updated DESC LIMIT 1",
+                                (agent_id,),
+                            ).fetchone()
 
                     if row is not None:
                         model_name = _parse_oc2_model(row["model"])

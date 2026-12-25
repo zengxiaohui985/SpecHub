@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import posixpath
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -41,6 +42,7 @@ from spechub_server.schemas import (
     DispatchReq,
     GateConfirmReq,
     GateRequestReq,
+    GateScopeUpdateReq,
     GitMetaPatchReq,
     LintSyncReq,
     LoginReq,
@@ -142,15 +144,57 @@ async def auth_logout(response: Response) -> dict[str, Any]:
 
 
 def _ensure_track_owner_or_admin(user: User, track: Track) -> None:
-    """Prevent cross-user mutations on someone else's Track unless caller is an admin."""
+    """Prevent cross-user mutations on someone else's or unowned Track unless caller is an admin."""
     if user.is_admin:
         return
-    if track.owner_id is not None and track.owner_id != user.id:
+    if track.owner_id != user.id:
         raise DomainError(
             "ROLE_FORBIDDEN",
             "仅该需求负责人或管理员可执行此操作。",
             status_code=403,
         )
+
+
+def _normalize_repo_list(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        raise DomainError("INVALID_SCOPE", "change_repos 必须是字符串数组。")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise DomainError("INVALID_SCOPE", "change_repos 中每个仓库名必须是字符串。")
+        name = item.strip()
+        if not name or "/" in name or "\\" in name or ".." in name or any(ch.isspace() for ch in name):
+            raise DomainError("INVALID_SCOPE", f"非法的仓库名: {item!r}")
+        if name not in seen:
+            seen.add(name)
+            cleaned.append(name)
+    return cleaned
+
+
+async def _validate_repos_against_project(db: AsyncSession, project_id: uuid.UUID | None, repos: list[str]) -> None:
+    if not project_id or not repos:
+        return
+    proj = (await db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
+    if not proj or not proj.repos_registry:
+        return
+    allowed = {
+        str(entry.get("name") or "").strip()
+        for entry in proj.repos_registry
+        if isinstance(entry, dict) and str(entry.get("name") or "").strip()
+    }
+    if not allowed:
+        return
+    invalid = [r for r in repos if r not in allowed]
+    if invalid:
+        raise DomainError(
+            "INVALID_SCOPE",
+            f"仓库 {invalid} 未在项目 {proj.project_key} 的信任仓库清单 (repos_registry) 中登记。",
+            {"invalid_repos": invalid, "allowed_repos": sorted(allowed)},
+        )
+
+
+_CUMULATIVE_USAGE_SOURCES = frozenset({"oc2_session_v2", "codex_jsonl"})
 
 
 @router.get("/me")
@@ -885,7 +929,7 @@ async def record_run(
 
     # Deduplicate cumulative session totals when multiple Runs reuse the SAME `engine_session_id`
     final_inp, final_out, final_cache, final_tot = raw_inp, raw_out, raw_cache, raw_tot
-    if run.engine_session_id and req.usage_source == "oc2_session_v2":
+    if run.engine_session_id and req.usage_source in _CUMULATIVE_USAGE_SOURCES:
         detail["cumulative_tokens"] = {
             "input": raw_inp,
             "output": raw_out,
@@ -899,6 +943,8 @@ async def record_run(
                     Run.engine_session_id == run.engine_session_id,
                     Run.id != run.id,
                     Run.role != "orchestrator",
+                    Run.usage_source == req.usage_source,
+                    Run.total_tokens > 0,
                     Run.status.in_(("succeeded", "failed", "cancelled")),
                 )
                 .order_by(desc(Run.finished_at), desc(Run.started_at))
@@ -911,6 +957,8 @@ async def record_run(
             p_inp = int(prev_cum.get("input", prev_same_sess.input_tokens or 0))
             p_out = int(prev_cum.get("output", prev_same_sess.output_tokens or 0))
             p_cache = int(prev_cum.get("cached", prev_same_sess.cached_tokens or 0))
+            if raw_inp < p_inp or raw_out < p_out or raw_cache < p_cache:
+                detail["delta_anomaly"] = True
             final_inp = max(0, raw_inp - p_inp)
             final_out = max(0, raw_out - p_out)
             final_cache = max(0, raw_cache - p_cache)
@@ -923,13 +971,17 @@ async def record_run(
     run.cached_tokens = final_cache
     run.total_tokens = final_tot
     run.usage_source = req.usage_source
+
+    # Always derive authoritative single-run duration from server wall-clock; keep caller value only for reference
+    if req.duration_ms is not None:
+        detail["caller_duration_ms"] = int(req.duration_ms)
     run.usage_detail = detail or None
 
-    # Use explicit caller duration_ms if provided; otherwise compute exact single-run server duration
-    if req.duration_ms is not None:
-        run.duration_ms = req.duration_ms
-    elif run.started_at is not None:
-        run.duration_ms = max(0, int((now_ts - run.started_at).total_seconds() * 1000))
+    if run.started_at is not None:
+        started = run.started_at
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        run.duration_ms = max(0, int((now_ts - started).total_seconds() * 1000))
     else:
         run.duration_ms = None
     run.output_json = req.result_json
@@ -1088,18 +1140,25 @@ async def upsert_orchestrator_usage(
     if not track:
         raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
 
-    exec_id = f"orch_{req.engine_session_id[:36]}"
-    row = (
-        await db.execute(
-            select(Run).where(
-                Run.track_id == t_uuid,
-                Run.role == "orchestrator",
-                Run.execution_id == exec_id,
-            )
-        )
-    ).scalar_one_or_none()
-
+    # Include track_id prefix so two Tracks sharing one host session NEVER collide on unique `execution_id`
+    exec_id = f"orch_{str(t_uuid).replace('-', '')[:8]}_{sha256_hex(req.engine_session_id)[:16]}"
     total_val = req.total_tokens or (req.input_tokens + req.output_tokens + req.cached_tokens)
+
+    def _apply_orch_fields(target: Run) -> None:
+        target.model_name = req.model_name or target.model_name
+        target.input_tokens = max(target.input_tokens or 0, req.input_tokens)
+        target.output_tokens = max(target.output_tokens or 0, req.output_tokens)
+        target.cached_tokens = max(target.cached_tokens or 0, req.cached_tokens)
+        target.total_tokens = max(target.total_tokens or 0, total_val)
+        target.usage_source = req.usage_source
+        target.usage_detail = req.usage_detail
+        if req.duration_ms is not None:
+            target.duration_ms = max(target.duration_ms or 0, req.duration_ms)
+        target.finished_at = utcnow()
+
+    row = (
+        await db.execute(select(Run).where(Run.execution_id == exec_id))
+    ).scalar_one_or_none()
     if row is None:
         row = Run(
             story_id=track.story_id,
@@ -1121,19 +1180,16 @@ async def upsert_orchestrator_usage(
             finished_at=utcnow(),
         )
         db.add(row)
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            row = (await db.execute(select(Run).where(Run.execution_id == exec_id))).scalar_one()
+            _apply_orch_fields(row)
+            await db.commit()
     else:
-        row.model_name = req.model_name or row.model_name
-        row.input_tokens = max(row.input_tokens or 0, req.input_tokens)
-        row.output_tokens = max(row.output_tokens or 0, req.output_tokens)
-        row.cached_tokens = max(row.cached_tokens or 0, req.cached_tokens)
-        row.total_tokens = max(row.total_tokens or 0, total_val)
-        row.usage_source = req.usage_source
-        row.usage_detail = req.usage_detail
-        if req.duration_ms is not None:
-            row.duration_ms = max(row.duration_ms or 0, req.duration_ms)
-        row.finished_at = utcnow()
-
-    await db.commit()
+        _apply_orch_fields(row)
+        await db.commit()
     return {"ok": True, "data": {"run_id": str(row.id), "total_tokens": row.total_tokens}}
 
 
@@ -1204,6 +1260,8 @@ async def handle_user_event(
         return {"ok": True, "data": {"status": track.status, "version": track.version}}
 
     if req.action == "approve_lint_exemption":
+        if not user.is_admin and "confirm_code" not in (user.allowed_gates or []):
+            raise DomainError("ROLE_FORBIDDEN", "仅管理员或拥有代码确认权限 (confirm_code) 的成员可批准规范豁免。", status_code=403)
         reason = str(req.payload.get("reason") or "").strip()
         f_ids = req.payload.get("finding_ids") or []
         if len(reason) < 4 or not f_ids:
@@ -1221,6 +1279,7 @@ async def handle_user_event(
             finding.approved_at = utcnow()
             exempted_codes.append(finding.rule_code)
         track.version += 1
+        await _touch_story(db, story.id)
         await append_event(
             db,
             story_id=story.id,
@@ -1233,10 +1292,13 @@ async def handle_user_event(
         return {"ok": True, "data": {"exempted_rules": exempted_codes, "version": track.version}}
 
     if req.action == "reset_circuit_breaker":
+        if not user.is_admin and not (user.allowed_gates or []):
+            raise DomainError("ROLE_FORBIDDEN", "当前账号无任何门禁确认权限，无法解除熔断。", status_code=403)
         track.status = "active"
         track.consecutive_fail_count = 0
         track.blocked_reason = None
         track.version += 1
+        await _touch_story(db, story.id)
         await append_event(
             db,
             story_id=story.id,
@@ -1252,6 +1314,7 @@ async def handle_user_event(
         ver = int(req.payload.get("contract_version", story.api_contract_version))
         track.synced_contract_version = ver
         track.version += 1
+        await _touch_story(db, story.id)
         await append_event(
             db,
             story_id=story.id,
@@ -1264,6 +1327,8 @@ async def handle_user_event(
         return {"ok": True, "data": {"synced_contract_version": ver, "version": track.version}}
 
     if req.action == "complete_delivery":
+        if not user.is_admin and "git_authorize" not in (user.allowed_gates or []):
+            raise DomainError("ROLE_FORBIDDEN", "仅管理员或拥有提交确认权限 (git_authorize) 的成员可标记交付完成。", status_code=403)
         # Deterministic completion after approved git_authorize gate & push/MR execution
         gate_id = str(req.payload.get("gate_id") or "")
         gate = (await db.execute(select(Gate).where(Gate.id == _uuid(gate_id, "gate_id"), Gate.track_id == track.id))).scalar_one_or_none()
@@ -1351,6 +1416,71 @@ async def request_gate(
     return {"ok": True, "data": res_data}
 
 
+@router.post("/gates/{gate_id}/update-scope")
+async def update_gate_scope(
+    gate_id: str,
+    req: GateScopeUpdateReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Safely revise `change_repos` on a pending Gate ① by expiring it and issuing a freshly hashed gate."""
+    gate = (await db.execute(select(Gate).where(Gate.id == _uuid(gate_id, "gate_id")).with_for_update())).scalar_one_or_none()
+    if not gate:
+        raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
+    if gate.gate_type != "confirm_design_scope" or gate.status != "pending":
+        raise DomainError("GATE_EXPIRED", "仅待处理的范围确认门禁 (confirm_design_scope) 允许更新仓库。", status_code=409)
+    track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
+    story = (await db.execute(select(Story).where(Story.id == gate.story_id))).scalar_one()
+    if gate.gate_type not in (user.allowed_gates or []):
+        raise DomainError("ROLE_FORBIDDEN", f"当前用户无权修改门禁 {gate.gate_type}。", status_code=403)
+    _ensure_track_owner_or_admin(user, track)
+
+    cleaned = _normalize_repo_list(req.change_repos)
+    if not cleaned:
+        raise DomainError("INVALID_SCOPE", "请至少指定 1 个拟修改仓库。")
+    await _validate_repos_against_project(db, story.project_id, cleaned)
+
+    new_payload = {**(gate.payload or {}), "change_repos": cleaned}
+    if req.reference_repos is not None:
+        new_payload["reference_repos"] = _normalize_repo_list(req.reference_repos)
+    canonical = json.dumps(new_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    new_sha = sha256_hex(canonical)
+
+    gate.status = "expired"
+    await db.flush()
+    new_gate = Gate(
+        story_id=track.story_id,
+        track_id=track.id,
+        gate_type=gate.gate_type,
+        status="pending",
+        summary=gate.summary,
+        payload=new_payload,
+        payload_sha256=new_sha,
+    )
+    track.version += 1
+    db.add(new_gate)
+    await _touch_story(db, story.id)
+    await db.flush()
+    await append_event(
+        db,
+        story_id=story.id,
+        track_id=track.id,
+        event_type="gate_requested",
+        actor=user.username,
+        payload={"gate_id": str(new_gate.id), "gate_type": new_gate.gate_type, "payload_sha256": new_sha, "scope_updated": True},
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "data": {
+            "gate_id": str(new_gate.id),
+            "payload": new_gate.payload,
+            "payload_sha256": new_gate.payload_sha256,
+            "track_version": track.version,
+        },
+    }
+
+
 @router.post("/gates/{gate_id}/confirm")
 async def confirm_gate(
     gate_id: str,
@@ -1358,30 +1488,42 @@ async def confirm_gate(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    gate = (await db.execute(select(Gate).where(Gate.id == _uuid(gate_id, "gate_id")))).scalar_one_or_none()
+    gate = (await db.execute(select(Gate).where(Gate.id == _uuid(gate_id, "gate_id")).with_for_update())).scalar_one_or_none()
     if not gate:
         raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
     track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
     story = (await db.execute(select(Story).where(Story.id == gate.story_id))).scalar_one()
 
-    # Idempotency: if already decided with the same decision, return existing state
-    if gate.status in ("approved", "rejected", "tweak"):
-        return {
-            "ok": True,
-            "data": {
-                "gate_id": str(gate.id),
-                "status": gate.status,
-                "decision": gate.decision,
-                "next_stage": track.current_stage,
-                "track_version": track.version,
-            },
-        }
-    if gate.status == "expired":
-        raise DomainError("GATE_EXPIRED", "该确认门禁已过期，请使用最新发起的门禁。")
-
+    # Check authorization BEFORE idempotency so unauthorized users cannot probe gate state
     if gate.gate_type not in (user.allowed_gates or []):
         raise DomainError("ROLE_FORBIDDEN", f"当前用户无权确认门禁 {gate.gate_type}。", status_code=403)
     _ensure_track_owner_or_admin(user, track)
+
+    # Strict idempotency: only return 200 if decision AND snapshot hash match
+    if gate.status in ("approved", "rejected", "tweak"):
+        if req.decision == gate.decision and req.payload_sha256 == gate.payload_sha256:
+            return {
+                "ok": True,
+                "data": {
+                    "gate_id": str(gate.id),
+                    "status": gate.status,
+                    "decision": gate.decision,
+                    "next_stage": track.current_stage,
+                    "track_version": track.version,
+                },
+            }
+        raise DomainError(
+            "GATE_ALREADY_DECIDED",
+            f"该确认门禁已被处理（当前结果：{gate.decision}），请刷新查看最新状态。",
+            {
+                "current_status": gate.status,
+                "current_decision": gate.decision,
+                "decided_at": gate.decided_at.isoformat() if gate.decided_at else None,
+            },
+            status_code=409,
+        )
+    if gate.status == "expired":
+        raise DomainError("GATE_EXPIRED", "该确认门禁已过期，请使用最新发起的门禁。", status_code=409)
 
     if req.payload_sha256 != gate.payload_sha256:
         raise DomainError(
@@ -1394,23 +1536,55 @@ async def confirm_gate(
     if req.decision in ("reject", "tweak") and not (req.comment or "").strip():
         raise DomainError("COMMENT_REQUIRED", f"选择 {req.decision} 时必须填写具体意见 (comment)。")
 
+    opts = req.options or {}
+    unlock_shared_req = bool(opts.get("unlock_shared_req"))
     review_passed = str(gate.payload.get("review_conclusion") or "") in ("评审通过", "approved", "passed")
     transition = resolve_gate_decision(
         gate.gate_type,
         track.current_stage,
         req.decision,
         story_req_already_confirmed=(story.req_status == "confirmed"),
+        unlock_shared_req=unlock_shared_req,
         review_passed=review_passed,
     )
 
-    # Apply locked metadata
+    warnings: list[str] = []
+    # Handle explicit unlock of shared requirement doc on reject (multi-track safe)
+    if gate.gate_type == "confirm_design_scope" and req.decision == "reject" and unlock_shared_req and story.req_status == "confirmed":
+        story.req_status = "draft"
+        siblings = (
+            await db.execute(select(Track).where(Track.story_id == story.id, Track.id != track.id))
+        ).scalars().all()
+        if siblings:
+            sib_names = [f"{sb.track_key}({sb.current_stage})" for sb in siblings]
+            warnings.append(f"已解锁共享需求原文，请留意受影响的关联端：{', '.join(sib_names)}")
+        await append_event(
+            db,
+            story_id=story.id,
+            track_id=track.id,
+            event_type="shared_req_unlocked",
+            actor=user.username,
+            payload={"reason": req.comment or "", "affected_tracks": [sb.track_key for sb in siblings]},
+        )
+
+    # Apply locked metadata (NEVER let `options.change_repos` override frozen `gate.payload.change_repos`!)
     if gate.gate_type == "confirm_design_scope" and req.decision == "approve":
-        opts = req.options or {}
-        change_repos = opts.get("change_repos") or gate.payload.get("change_repos") or []
-        if not isinstance(change_repos, list) or not change_repos:
+        frozen_repos = _normalize_repo_list(gate.payload.get("change_repos") or [])
+        if "change_repos" in opts and opts.get("change_repos") is not None:
+            opt_repos = _normalize_repo_list(opts.get("change_repos"))
+            if sorted(opt_repos) != sorted(frozen_repos):
+                raise DomainError(
+                    "SNAPSHOT_MISMATCH",
+                    "确认时不允许通过 options.change_repos 篡改冻结仓库范围！如需调整仓库，请先更新范围并重新生成确认快照。",
+                    {"frozen_change_repos": frozen_repos, "requested_change_repos": opt_repos},
+                    status_code=409,
+                )
+        change_repos = frozen_repos
+        if not change_repos:
             raise DomainError("INVALID_SCOPE", "确认点①必须指定至少 1 个可修改仓库 (change_repos)。")
+        await _validate_repos_against_project(db, story.project_id, change_repos)
         track.change_repos = change_repos
-        track.reference_repos = opts.get("reference_repos") if "reference_repos" in opts else (gate.payload.get("reference_repos") or [])
+        track.reference_repos = _normalize_repo_list(gate.payload.get("reference_repos") or [])
         if gate.payload.get("figma_url"):
             story.figma_url = gate.payload["figma_url"]
         if story.req_status != "confirmed":
@@ -1488,38 +1662,39 @@ async def confirm_gate(
     await db.commit()
     gate_waiter.notify(str(gate.id))
 
-    return {
-        "ok": True,
-        "data": {
-            "gate_id": str(gate.id),
-            "status": gate.status,
-            "decision": gate.decision,
-            "comment": gate.comment,
-            "next_stage": track.current_stage,
-            "track_version": track.version,
-            "payload": gate.payload,
-        },
+    res_payload = {
+        "gate_id": str(gate.id),
+        "status": gate.status,
+        "decision": gate.decision,
+        "comment": gate.comment,
+        "next_stage": track.current_stage,
+        "track_version": track.version,
+        "payload": gate.payload,
     }
+    if warnings:
+        res_payload["warnings"] = warnings
+    return {"ok": True, "data": res_payload}
 
 
 @router.get("/gates/{gate_id}")
 async def get_or_wait_gate(
     gate_id: str,
     wait: int = Query(default=0, ge=0, le=120),
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     g_uuid = _uuid(gate_id, "gate_id")
     gate = (await db.execute(select(Gate).where(Gate.id == g_uuid))).scalar_one_or_none()
     if not gate:
         raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
+    track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
+    _ensure_track_owner_or_admin(user, track)
 
     if gate.status == "pending" and wait > 0:
         await gate_waiter.wait_for_decision(str(gate.id), float(wait))
         db.expire_all()
         gate = (await db.execute(select(Gate).where(Gate.id == g_uuid))).scalar_one()
-
-    track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
+        track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
     return {
         "ok": True,
         "data": {
@@ -1552,47 +1727,64 @@ async def upload_artifacts(
         raise DomainError("NOT_FOUND", "Story 不存在。", status_code=404)
 
     t_uuid = _uuid(req.track_id, "track_id") if req.track_id else None
+    track_obj: Track | None = None
+    if t_uuid is not None:
+        track_obj = (await db.execute(select(Track).where(Track.id == t_uuid))).scalar_one_or_none()
+        if not track_obj or track_obj.story_id != s_uuid:
+            raise DomainError("INVALID_TRACK", "指定的 track_id 不存在或不属于该 Story。", status_code=400)
     if req.story_title and req.story_title.strip():
         story.title = req.story_title.strip()
 
     committed = []
+    reserved_req_files = ("01-requirement/req.md", "01-requirement/raw-source.md")
     for item in req.files:
-        norm_rel = posixpath.normpath(item.rel_path.replace("\\", "/").lstrip("/"))
-        if story.req_status == "confirmed" and norm_rel in ("01-requirement/req.md", "01-requirement/raw-source.md"):
-            raise DomainError(
-                "REQ_IMMUTABLE",
-                f"共享需求原文 {norm_rel} 在确认点①已锁定为只读基线，禁止覆盖篡改！"
-                "如需补充业务澄清，请追加至 01-requirement/clarifications.md；本端范围裁剪请记录在确认点① scope_notes 中。",
-                status_code=409,
-            )
+        norm_rel = posixpath.normpath(str(item.rel_path).replace("\\", "/").lstrip("/"))
+        if norm_rel in ("", ".") or norm_rel.startswith("../") or ".." in norm_rel.split("/"):
+            raise DomainError("INVALID_ARTIFACT_PATH", f"非法的产物相对路径: {item.rel_path!r}", status_code=400)
         lower_path = norm_rel.lower()
+        if lower_path in reserved_req_files:
+            if story.req_status == "confirmed":
+                raise DomainError(
+                    "REQ_IMMUTABLE",
+                    f"共享需求原文 {norm_rel} 在确认点①已锁定为只读基线，禁止覆盖篡改！"
+                    "如需补充业务澄清，请追加至 01-requirement/clarifications.md；本端范围裁剪请记录在确认点① scope_notes 中。",
+                    status_code=409,
+                )
+            if norm_rel != lower_path:
+                raise DomainError("INVALID_ARTIFACT_PATH", f"保留需求文件路径必须全小写: {lower_path}", status_code=400)
+        if t_uuid is None and lower_path.startswith("tracks/"):
+            raise DomainError("INVALID_ARTIFACT_PATH", "共享层产物不得写入 tracks/ 命名空间。", status_code=400)
+        if track_obj is not None and not lower_path.startswith("01-requirement/"):
+            expected_prefix = f"tracks/{track_obj.track_key}/"
+            if not norm_rel.startswith(expected_prefix):
+                raise DomainError("INVALID_ARTIFACT_PATH", f"Track 产物路径必须位于 {expected_prefix} 下。", status_code=400)
         if lower_path.endswith(FORBIDDEN_CODE_EXTS):
             raise DomainError(
                 "SOURCE_CODE_UPLOAD_FORBIDDEN",
-                f"安全红线拦截：严禁将业务源代码文件 ({item.rel_path}) 上传至中心数据库！",
+                f"安全红线拦截：严禁将业务源代码文件 ({norm_rel}) 上传至中心数据库！",
             )
         actual_sha = sha256_hex(item.content_text)
         if actual_sha != item.sha256:
-            raise DomainError("ARTIFACT_SHA_MISMATCH", f"产物 {item.rel_path} 的 SHA256 校验不匹配。")
+            raise DomainError("ARTIFACT_SHA_MISMATCH", f"产物 {norm_rel} 的 SHA256 校验不匹配。")
 
         max_ver_stmt = select(func.coalesce(func.max(Artifact.version), 0)).where(
             Artifact.story_id == s_uuid,
             Artifact.track_id.is_(None) if t_uuid is None else Artifact.track_id == t_uuid,
-            Artifact.rel_path == item.rel_path,
+            Artifact.rel_path == norm_rel,
         )
         next_ver = int((await db.execute(max_ver_stmt)).scalar_one()) + 1
         art = Artifact(
             story_id=s_uuid,
             track_id=t_uuid,
             kind=item.kind,
-            rel_path=item.rel_path,
+            rel_path=norm_rel,
             version=next_ver,
             sha256=item.sha256,
             content_text=item.content_text,
             uploaded_by=user.id,
         )
         db.add(art)
-        committed.append({"rel_path": item.rel_path, "version": next_ver, "sha256": item.sha256})
+        committed.append({"rel_path": norm_rel, "version": next_ver, "sha256": item.sha256})
 
     story.updated_at = utcnow()
     await db.commit()
@@ -1736,6 +1928,7 @@ async def board_stories(
 ) -> dict[str, Any]:
     stories = (await db.execute(select(Story).order_by(desc(Story.updated_at)).limit(300))).scalars().all()
     all_users = {u.id: u for u in (await db.execute(select(User))).scalars().all()}
+    all_projects = {p.id: p for p in (await db.execute(select(Project))).scalars().all()}
     pending_gates_rows = (
         await db.execute(select(Gate).where(Gate.status == "pending"))
     ).scalars().all()
@@ -1814,11 +2007,19 @@ async def board_stories(
                     ),
                 }
             )
+        proj = all_projects.get(s.project_id) if s.project_id else None
+        reg_repos = [
+            str(entry.get("name") or "").strip()
+            for entry in ((proj.repos_registry if proj else None) or [])
+            if isinstance(entry, dict) and str(entry.get("name") or "").strip()
+        ]
         cards.append(
             {
                 "story_id": str(s.id),
                 "story_key": s.story_key,
                 "title": s.title,
+                "project_key": proj.project_key if proj else None,
+                "project_repos": reg_repos,
                 "external_source": s.external_source,
                 "external_ref": s.external_ref,
                 "status": s.status,
@@ -1996,6 +2197,16 @@ async def metrics_overview(
         all_gates = [g for g in all_gates if g.created_at and g.created_at >= cutoff]
         all_findings = [f for f in all_findings if f.created_at and f.created_at >= cutoff]
         need_human_events = [e for e in need_human_events if e.created_at and e.created_at >= cutoff]
+        active_in_window_tids = {r.track_id for r in all_runs} | {g.track_id for g in all_gates}
+        all_tracks = [
+            t
+            for t in all_tracks
+            if t.id in active_in_window_tids
+            or (t.created_at and t.created_at >= cutoff)
+            or (t.completed_at and t.completed_at >= cutoff)
+        ]
+        window_story_ids = {t.story_id for t in all_tracks}
+        all_stories = [s for s in all_stories if s.id in window_story_ids]
 
     all_stories_cnt = len(all_stories)
 
@@ -2006,29 +2217,40 @@ async def metrics_overview(
     blocked_tracks = sum(1 for t in all_tracks if t.status == "blocked")
     first_pass_tracks = sum(1 for t in all_tracks if t.status == "completed" and t.rework_count == 0)
 
-    # 2. Model breakdown
+    # 2. Model breakdown (exclude orchestrator session-span durations from per-run averages!)
     by_model: dict[str, dict[str, Any]] = {}
     for r in all_runs:
         m = r.model_name or "unknown"
         st = by_model.setdefault(
             m,
-            {"model_name": m, "runs": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "total_tokens": 0, "ai_duration_ms": 0},
+            {
+                "model_name": m,
+                "runs": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cached_tokens": 0,
+                "total_tokens": 0,
+                "ai_duration_ms": 0,
+                "duration_samples": 0,
+            },
         )
         st["runs"] += 1
         st["input_tokens"] += int(r.input_tokens or 0)
         st["output_tokens"] += int(r.output_tokens or 0)
         st["cached_tokens"] += int(r.cached_tokens or 0)
         st["total_tokens"] += int(r.total_tokens or 0)
-        st["ai_duration_ms"] += int(r.duration_ms or 0)
+        if r.role != "orchestrator" and r.duration_ms is not None:
+            st["ai_duration_ms"] += int(r.duration_ms)
+            st["duration_samples"] += 1
 
     models_list = []
     for st in sorted(by_model.values(), key=lambda x: x["total_tokens"], reverse=True):
         denom = st["input_tokens"] + st["cached_tokens"]
         st["cache_hit_rate"] = round(st["cached_tokens"] / denom, 4) if denom > 0 else 0.0
-        st["avg_duration_ms"] = int(st["ai_duration_ms"] / st["runs"]) if st["runs"] else 0
+        st["avg_duration_ms"] = int(st["ai_duration_ms"] / st["duration_samples"]) if st["duration_samples"] else 0
         models_list.append(st)
 
-    # 3. Role / stage breakdown
+    # 3. Role / stage breakdown (orchestrator keeps token totals, never session-span avg_duration_ms)
     need_human_by_role: dict[str, int] = {}
     for ev in need_human_events:
         need_human_by_role[ev.actor] = need_human_by_role.get(ev.actor, 0) + 1
@@ -2053,7 +2275,7 @@ async def metrics_overview(
         if r.status in ("succeeded", "failed", "in_flight"):
             rs[r.status] += 1
         rs["total_tokens"] += int(r.total_tokens or 0)
-        if r.duration_ms is not None:
+        if r.role != "orchestrator" and r.duration_ms is not None:
             rs["total_duration_ms"] += int(r.duration_ms)
             rs["duration_samples"] += 1
 

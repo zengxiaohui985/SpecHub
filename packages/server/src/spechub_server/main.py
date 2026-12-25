@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -36,6 +37,24 @@ def create_app() -> FastAPI:
                 "details": exc.details,
             },
         )
+
+    @app.middleware("http")
+    async def csrf_origin_guard(request: Request, call_next):
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and "spechub_key" in request.cookies:
+            origin = request.headers.get("origin")
+            host = request.headers.get("host")
+            if origin and host and urlparse(origin).netloc != host:
+                return JSONResponse(
+                    status_code=403,
+                    content={"ok": False, "code": "CSRF_ORIGIN_MISMATCH", "message": "跨站请求已被拒绝。", "details": {}},
+                )
+            sec_fetch_site = (request.headers.get("sec-fetch-site") or "").lower()
+            if sec_fetch_site == "cross-site":
+                return JSONResponse(
+                    status_code=403,
+                    content={"ok": False, "code": "CSRF_ORIGIN_MISMATCH", "message": "跨站请求已被拒绝。", "details": {}},
+                )
+        return await call_next(request)
 
     app.include_router(v1_router)
     app.include_router(web_router)

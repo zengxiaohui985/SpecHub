@@ -117,6 +117,11 @@ class GateConfirmReq(StrictModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
+class GateScopeUpdateReq(StrictModel):
+    change_repos: list[str]
+    reference_repos: list[str] | None = None
+
+
 class LintFindingItem(StrictModel):
     finding_fingerprint: str
     pack_name: str

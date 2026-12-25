@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import posixpath
 import time
 from pathlib import Path
 from typing import Any, Callable, Literal
+
+logger = logging.getLogger(__name__)
 
 from pydantic import BaseModel, Field
 
@@ -89,6 +93,7 @@ class SpecHubBridgeRuntime:
         self.api = ServerApiClient(self.cfg, self.store)
         self.pack_mgr = PackManager(self.cfg.pack_paths)
         self._audit_ctx: dict[str, str | None] = {}
+        self._orch_sessions: dict[str, str] = {}
         # Scan user global & project external adapter directories (`~/.spechub/adapters/*.py`)
         load_external_plugin_dirs([self.cfg.home_dir / "adapters", Path.cwd() / ".spechub" / "adapters"])
 
@@ -346,31 +351,48 @@ class SpecHubBridgeRuntime:
 
         return self._execute_audited("task_dispatch", _run)
 
-    def _sync_orchestrator_usage_best_effort(self, track_id: str | None, engine: str = "opencode2") -> None:
-        """Best-effort sync of orchestrator (`spechub`) host session token usage so cost monitoring has zero blindspots."""
+    def _sync_orchestrator_usage_best_effort(
+        self,
+        track_id: str | None,
+        engine: str = "opencode2",
+        orchestrator_session_id: str | None = None,
+    ) -> None:
+        """Best-effort sync of orchestrator (`spechub`) host session token usage, pinned per track_id."""
         if not self._cfg_from_disk or not track_id or engine != "opencode2" or engine not in UsageCollectorAdapter.registered_names():
             return
         try:
             collector: UsageCollectorAdapter = UsageCollectorAdapter.create(engine)
-            orch = collector.collect(None, role="orchestrator")  # type: ignore[call-arg]
-            sess_id = orch.pop("_resolved_session_id", None)
+            bound = (
+                (orchestrator_session_id or "").strip()
+                or (os.environ.get("OPENCODE_SESSION_ID") or "").strip()
+                or self._orch_sessions.get(track_id)
+                or None
+            )
+            if bound:
+                self._orch_sessions[track_id] = bound
+                orch = collector.collect(bound, role="orchestrator")  # type: ignore[call-arg]
+            else:
+                other_bound = {sid for tid, sid in self._orch_sessions.items() if tid != track_id}
+                orch = collector.collect(None, role="orchestrator", exclude_session_ids=other_bound)  # type: ignore[call-arg]
+            sess_id = orch.pop("_resolved_session_id", None) or bound
             dur_ms = orch.pop("_resolved_duration_ms", None)
             if not sess_id or (orch.get("total_tokens", 0) <= 0 and not orch.get("model_name")):
                 return
+            self._orch_sessions[track_id] = str(sess_id)
             self.api.request(
                 "POST",
                 f"/api/v1/tracks/{track_id}/orchestrator-usage",
                 json_body={
                     "engine": engine,
-                    "engine_session_id": sess_id,
+                    "engine_session_id": str(sess_id),
                     "duration_ms": dur_ms,
                     **orch,
                 },
                 is_write=True,
                 timeout=3.0,
             )
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("orchestrator-usage sync failed for track %s: %s", track_id, exc)
 
     def task_record(
         self,
@@ -880,28 +902,29 @@ class SpecHubBridgeRuntime:
                         f"非法的产物相对路径: {rel!r}（请使用 rel_path 字段传入如 '01-requirement/req.md' 或 '.receipts/<execution_id>.json'）",
                     )
 
-                rel = posixpath.normpath(rel)
-                if rel in (".", "") or rel.startswith("../"):
+                rel = posixpath.normpath(rel.replace("\\", "/").lstrip("/"))
+                if rel in (".", "") or rel.startswith("../") or ".." in rel.split("/"):
                     raise BridgeError(
                         "INVALID_ARTIFACT_PATH",
                         f"非法的产物相对路径: {rel!r}",
                     )
 
-                # Enforce strict role directory write isolation (docs/15 & docs/16)
-                is_shared_req = rel.startswith("01-requirement/")
+                # Enforce strict role directory write isolation (docs/15 & docs/16), case-insensitive for APFS safety
+                lower_rel = rel.lower()
+                is_shared_req = lower_rel.startswith("01-requirement/")
                 if is_shared_req:
-                    if ctx.get("req_status") == "confirmed" and rel in (
-                        "01-requirement/req.md",
-                        "01-requirement/raw-source.md",
-                    ):
-                        raise BridgeError(
-                            "REQ_IMMUTABLE",
-                            f"共享需求原文 {rel} 在确认点①已锁定为只读基线，禁止覆盖篡改！"
-                            "如需补充业务澄清，请追加至 01-requirement/clarifications.md；本端范围裁剪请记录在确认点① scope_notes 中。",
-                        )
+                    if lower_rel in ("01-requirement/req.md", "01-requirement/raw-source.md"):
+                        if ctx.get("req_status") == "confirmed":
+                            raise BridgeError(
+                                "REQ_IMMUTABLE",
+                                f"共享需求原文 {rel} 在确认点①已锁定为只读基线，禁止覆盖篡改！"
+                                "如需补充业务澄清，请追加至 01-requirement/clarifications.md；本端范围裁剪请记录在确认点① scope_notes 中。",
+                            )
+                        if rel != lower_rel:
+                            raise BridgeError("INVALID_ARTIFACT_PATH", f"保留需求文件路径必须全小写: {lower_rel}")
                     if role == "requirement":
                         pass
-                    elif role == "design" and rel == "01-requirement/clarifications.md":
+                    elif role == "design" and lower_rel == "01-requirement/clarifications.md":
                         pass
                     else:
                         raise BridgeError("ROLE_FORBIDDEN", f"角色 {role} 无权写入共享需求目录: {rel}")

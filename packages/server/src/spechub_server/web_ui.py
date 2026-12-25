@@ -750,6 +750,7 @@ const state = {
   prevView: "my",
   me: null,
   stories: [],
+  users: [],
   metrics: null,
   projects: [],
   teamLayout: "kanban",   // kanban | list
@@ -775,6 +776,15 @@ const state = {
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const safeHttpUrl = u => {
+  const s = String(u ?? "").trim();
+  return /^https?:\/\//i.test(s) ? s : "";
+};
+const renderMrLink = (mr, cls="btn btn-sm") => {
+  const url = safeHttpUrl(mr && mr.url);
+  const label = `PR #${esc(mr && mr.mr_iid)}`;
+  return url ? `<a class="${cls}" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${label}</a>` : `<span class="badge">${label}</span>`;
+};
 const sideLabel = t => (t.track_type === "frontend" || t.track_key === "frontend") ? "前端" : "后端";
 const sideKey = t => (t.track_type === "frontend" || t.track_key === "frontend") ? "frontend" : "backend";
 const fmtTok = n => {
@@ -980,7 +990,7 @@ function renderHeader(){
     const found = findTrack(state.selectedTrackId);
     const backLbl = state.prevView === "team" ? "团队看板" : "我的需求";
     hdr.innerHTML = `<div class="crumb">
-      <button class="crumb-back" onclick="switchView('${state.prevView}')">← 返回${backLbl}</button>
+      <button class="crumb-back" data-act="switch-view" data-view="${esc(state.prevView)}">← 返回${backLbl}</button>
       <span style="color:var(--sub)">/</span>
       <span class="mono" style="font-weight:700">${found ? esc(found.story.story_key) : ""}</span>
       ${found ? `<span class="badge badge-sq">${sideLabel(found.track)}</span>` : ""}
@@ -1025,7 +1035,7 @@ function renderMyView(){
     const btnCls = mode === "warn" ? (t.status === "blocked" ? "btn btn-err-solid" : "btn btn-pri") : "btn";
     const btnLbl = t.status === "blocked" ? "去处理" : (t.pending_gate ? "去确认 →" : "查看详情");
     const targetTab = (t.pending_gate || t.status === "blocked") ? "confirm" : "overview";
-    return `<div class="row-card ${mode==='warn'?'warn':(t.status==='cancelled'?'muted':'')}" onclick="openDetail('${esc(t.track_id)}','overview')">
+    return `<div class="row-card ${mode==='warn'?'warn':(t.status==='cancelled'?'muted':'')}" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="overview">
       <div class="row-main">
         <div class="row-top">
           <span class="badge ${sm.cls}"><span class="dot" style="background:${sm.dot}"></span>${esc(sm.label)}</span>
@@ -1042,7 +1052,7 @@ function renderMyView(){
       ${renderMiniProgress(t)}
       <div class="row-right">
         <div class="row-cost"><div class="row-cost-val tnum">${fmtTok(t.total_tokens)} tok</div><div class="row-cost-lbl">累计消耗</div></div>
-        <button class="${btnCls}" onclick="event.stopPropagation();openDetail('${esc(t.track_id)}','${targetTab}')">${btnLbl}</button>
+        <button class="${btnCls}" data-stop="1" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="${esc(targetTab)}">${btnLbl}</button>
       </div>
     </div>`;
   };
@@ -1272,7 +1282,7 @@ function renderTeamView(){
           ${cards.length ? cards.map(({ s, t }) => {
             const sm = statusMeta(t);
             const ownerName = t.owner_display_name || t.owner_username || "未分配";
-            return `<div class="kcard ${t.status==='cancelled'?'muted':''}" style="border-left:3px solid ${sm.dot}" onclick="openDetail('${esc(t.track_id)}','overview')">
+            return `<div class="kcard ${t.status==='cancelled'?'muted':''}" style="border-left:3px solid ${sm.dot}" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="overview">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
                 <span class="mono" style="color:var(--sub);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.story_key)}</span>
                 <span class="badge badge-sq ${sideKey(t)==='frontend'?'b-pri':''}">${sideLabel(t)}</span>
@@ -1314,7 +1324,7 @@ function renderTeamView(){
       </div>
       ${tracks.map(t => {
         const sm = statusMeta(t);
-        return `<div class="sgroup-row" onclick="openDetail('${esc(t.track_id)}','overview')">
+        return `<div class="sgroup-row" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="overview">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:0">
             <span class="badge badge-sq ${sideKey(t)==='frontend'?'b-pri':''}">${sideLabel(t)}</span>
             <span style="font-weight:500">${esc(t.owner_display_name||t.owner_username)}</span>
@@ -1601,7 +1611,7 @@ function renderDetailView(){
   } else if(t.status === "completed"){
     callout = `<div class="callout ok">
       <div class="callout-title" style="color:var(--ok)">已完成全部 5 个阶段并交付</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">${(t.mr_links||[]).map(mr => `<a class="btn btn-sm" href="${esc(mr.url)}" target="_blank">PR #${esc(mr.mr_iid)}</a>`).join("")}</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">${(t.mr_links||[]).map(mr => renderMrLink(mr, "btn btn-sm")).join("")}</div>
     </div>`;
   } else if(t.status === "cancelled"){
     callout = `<div class="callout" style="background:var(--content)"><div class="callout-desc" style="margin:0">该需求已作废取消，以下仅保留历史记录供回溯。</div></div>`;
@@ -1668,19 +1678,28 @@ function renderDetailView(){
         const isCode = pg.gate_type === "confirm_code";
         const payload = pg.payload || {};
         const reviewPassed = String(payload.review_conclusion || "") === "评审通过";
-        const defaultRepos = (payload.change_repos || t.change_repos || []).join(", ");
+        const defaultReposList = Array.isArray(payload.change_repos) && payload.change_repos.length ? payload.change_repos : (t.change_repos || []);
+        const defaultRepos = defaultReposList.join(", ");
+        const regRepos = Array.isArray(s.project_repos) ? s.project_repos : [];
         const defaultNotes = String(payload.scope_notes || "");
         const qs = Array.isArray(payload.open_questions) ? payload.open_questions : [];
+        const reqLocked = s.req_status === "confirmed";
+        const repoPickerHtml = regRepos.length ? `
+          <div class="perm-checks" id="cf-repos-checks" style="padding:10px 12px;border:1px solid var(--bd);border-radius:10px;background:var(--content)">
+            ${regRepos.map(rn => `<label><input type="checkbox" data-repo-chk="${esc(rn)}" ${defaultReposList.includes(rn)?"checked":""}> <code>${esc(rn)}</code></label>`).join("")}
+          </div>` : `
+          <input id="cf-repos" class="input mono" style="width:100%" value="${esc(defaultRepos)}" placeholder="例如：project_back_sh_born">`;
         leftHtml = `<div style="display:flex;flex-direction:column;gap:18px">
           <div class="callout warn" style="padding:13px 16px">
             <div><div class="callout-title">${esc(GATE_LABELS[pg.gate_type] || "待确认")}</div>
-            <div class="callout-desc">确认通过后，流程将自动推进至下一阶段。</div></div>
+            <div class="callout-desc">确认通过后，流程将自动推进至下一阶段。修改仓库会先重算确认快照再提交。</div></div>
           </div>
           ${isScope ? `
-            <div><label class="field-lbl" for="cf-repos">1. 这次准备修改哪个仓库？（必填，英文逗号分隔）</label>
-              <input id="cf-repos" class="input mono" style="width:100%" value="${esc(defaultRepos)}" placeholder="例如：project_back_sh_born"></div>
+            <div><label class="field-lbl" for="cf-repos">1. 这次准备修改哪个仓库？（必填${regRepos.length?"，从项目登记清单勾选":"，英文逗号分隔"}）</label>
+              ${repoPickerHtml}</div>
             <div><label class="field-lbl" for="cf-notes">2. 本端范围裁剪与补充口径（不会改动原始 req.md）</label>
               <textarea id="cf-notes" rows="4" placeholder="例如：公告不改、只做提交拦截、人社失败返回 null…">${esc(defaultNotes)}</textarea></div>
+            ${reqLocked ? `<label class="chk" style="color:var(--warn)"><input type="checkbox" id="cf-unlock-req"> 退回时同时解锁共享需求原文 <code>req.md</code> 重提（会影响同需求其他端）</label>` : ""}
           ` : `<div><label class="field-lbl" for="cf-notes">确认说明 / 退回或微调意见</label>
             <textarea id="cf-notes" rows="4" placeholder="退回或微调时必须填写具体意见…"></textarea></div>`}
           ${qs.length ? `<div style="display:flex;flex-direction:column;gap:8px">
@@ -1721,7 +1740,7 @@ function renderDetailView(){
         <div class="span-4" style="display:flex;flex-direction:column;gap:8px">
           ${arts.map((a, i) => {
             const am = artifactMeta(a, s);
-            return `<button class="art-item ${i===idx?'active':''}" onclick="state.selectedArtifactIdx=${i};renderDetailView()">
+            return `<button class="art-item ${i===idx?'active':''}" data-act="pick-art" data-idx="${i}">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
                 <span class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(am.name)}</span>
                 <span class="badge badge-sq ${am.cls}">${esc(am.badge)}</span>
@@ -1787,7 +1806,7 @@ function renderDetailView(){
     <div class="detail-grid">
       <div class="span-8 detail-main">
         <div class="tabs">
-          ${tabs.map(tb => `<button class="tab-btn ${state.detailTab===tb.k?'active':''}" onclick="setDetailTab('${tb.k}')">
+          ${tabs.map(tb => `<button class="tab-btn ${state.detailTab===tb.k?'active':''}" data-act="detail-tab" data-tab="${esc(tb.k)}">
             <span>${tb.lbl}</span>${tb.dot ? `<span class="dot" style="background:${t.status==='blocked'?'var(--err)':'var(--warn)'}"></span>` : ""}
           </button>`).join("")}
         </div>
@@ -1802,7 +1821,7 @@ function renderDetailView(){
           <div class="kv-row"><span class="kv-k">拟改仓库</span><span class="kv-v mono">${(t.change_repos||[]).length ? esc(t.change_repos.join(", ")) : `<span style="color:var(--warn)">待确认指定</span>`}</span></div>
           <div class="kv-row"><span class="kv-k">需求来源</span><span class="kv-v">${esc(srcText(s))}</span></div>
           <div class="kv-row"><span class="kv-k">最近更新</span><span class="kv-v tnum">${esc(fmtShortTs(s.updated_at))}</span></div>
-          ${(t.mr_links||[]).length ? `<div class="kv-row"><span class="kv-k">代码合并</span><span class="kv-v">${t.mr_links.map(mr => `<a href="${esc(mr.url)}" target="_blank" style="color:var(--pri)">PR #${esc(mr.mr_iid)}</a>`).join(" · ")}</span></div>` : ""}
+          ${(t.mr_links||[]).length ? `<div class="kv-row"><span class="kv-k">代码合并</span><span class="kv-v" style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">${t.mr_links.map(mr => renderMrLink(mr, "btn btn-sm")).join("")}</span></div>` : ""}
         </div>
 
         <div class="card" style="display:flex;flex-direction:column;gap:14px">
@@ -1851,23 +1870,46 @@ function renderDetailView(){
 async function submitGateDecision(decision){
   const found = findTrack(state.selectedTrackId);
   if(!found || !found.track.pending_gate) return;
-  const pg = found.track.pending_gate;
+  let pg = found.track.pending_gate;
   const notes = ($("cf-notes")?.value || "").trim();
   if((decision === "reject" || decision === "tweak") && !notes){
     toast("退回或微调时必须填写具体意见", "err"); return;
   }
   const options = {};
   if(pg.gate_type === "confirm_design_scope" && decision === "approve"){
-    const repos = ($("cf-repos")?.value || "").split(",").map(s => s.trim()).filter(Boolean);
-    if(!repos.length){ toast("请至少填写 1 个拟修改仓库名", "err"); return; }
-    options.change_repos = repos;
+    const chkBox = $("cf-repos-checks");
+    const repos = chkBox
+      ? [...chkBox.querySelectorAll("input[data-repo-chk]:checked")].map(el => el.dataset.repoChk).filter(Boolean)
+      : ($("cf-repos")?.value || "").split(",").map(s => s.trim()).filter(Boolean);
+    if(!repos.length){ toast("请至少选择或填写 1 个拟修改仓库名", "err"); return; }
+    const frozen = Array.isArray((pg.payload||{}).change_repos) ? pg.payload.change_repos : [];
+    const norm = arr => [...new Set(arr.map(x => String(x).trim()).filter(Boolean))].sort().join("|");
+    if(norm(repos) !== norm(frozen)){
+      const up = await api(`/api/v1/gates/${pg.gate_id}/update-scope`, {
+        method: "POST",
+        body: JSON.stringify({ change_repos: repos })
+      });
+      if(!up.ok){ toast("更新仓库快照失败：" + up.message, "err"); return; }
+      pg = { ...pg, gate_id: up.data.gate_id, payload: up.data.payload, payload_sha256: up.data.payload_sha256 };
+    }
     if(notes) options.scope_notes = notes;
+  }
+  if(pg.gate_type === "confirm_design_scope" && decision === "reject" && $("cf-unlock-req")?.checked){
+    options.unlock_shared_req = true;
   }
   const r = await api(`/api/v1/gates/${pg.gate_id}/confirm`, {
     method: "POST",
     body: JSON.stringify({ decision, payload_sha256: pg.payload_sha256, comment: notes || null, channel: "web", options })
   });
-  if(!r.ok){ toast("操作失败：" + r.message, "err"); return; }
+  if(!r.ok){
+    if(r.code === "GATE_ALREADY_DECIDED" || r.code === "GATE_EXPIRED"){
+      toast(r.message || "该确认已被他人处理，已为你刷新最新状态", "err");
+      await refreshAll(false);
+      await reloadDetail();
+      return;
+    }
+    toast("操作失败：" + r.message, "err"); return;
+  }
   toast(`已推进至 ${STAGE_TEXT[r.data.next_stage] || r.data.next_stage}`, "ok");
   state.detailTab = "overview";
   await refreshAll(false);
@@ -1968,14 +2010,14 @@ function renderMonitor(){
   ].map(k => `<div class="kpi"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val tnum">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join("");
 
   const alerts = [];
-  blocked.forEach(b => alerts.push(`<div class="alert-item"><span><b>熔断告警</b> · <code>${esc(b.track_key)}</code>（${esc(b.current_stage)}）：${esc(b.blocked_reason||"连续失败满上限")}</span><button class="btn btn-sm" onclick="openDetail('${esc(b.track_id)}','confirm')">去处理</button></div>`));
-  stuck.forEach(s => alerts.push(`<div class="alert-item warn"><span><b>长时在途提醒</b> · <code>${esc(s.execution_id)}</code>（${esc(s.role)}）已运行 ${Math.round(s.elapsed_s/60)} 分钟未结账</span><button class="btn btn-sm" onclick="openDetail('${esc(s.track_id)}','overview')">查看现场</button></div>`));
+  blocked.forEach(b => alerts.push(`<div class="alert-item"><span><b>熔断告警</b> · <code>${esc(b.track_key)}</code>（${esc(b.current_stage)}）：${esc(b.blocked_reason||"连续失败满上限")}</span><button class="btn btn-sm" data-act="open-detail" data-tid="${esc(b.track_id)}" data-tab="confirm">去处理</button></div>`));
+  stuck.forEach(s => alerts.push(`<div class="alert-item warn"><span><b>长时在途提醒</b> · <code>${esc(s.execution_id)}</code>（${esc(s.role)}）已运行 ${Math.round(s.elapsed_s/60)} 分钟未结账</span><button class="btn btn-sm" data-act="open-detail" data-tid="${esc(s.track_id)}" data-tab="overview">查看现场</button></div>`));
   $("mon-alerts").innerHTML = alerts.join("");
 
   const errs = d.error_codes || [], maxErr = Math.max(...errs.map(e => e.count), 1);
   $("btn-clr-err").classList.toggle("hidden", !state.errFilter);
   $("chart-errors").innerHTML = errs.length ? errs.map(e => `
-    <button class="err-btn ${state.errFilter===e.error_code?"active":""}" onclick="toggleErrFilter('${esc(e.error_code)}')">
+    <button class="err-btn ${state.errFilter===e.error_code?"active":""}" data-act="toggle-err" data-code="${esc(e.error_code)}">
       <div style="display:flex;justify-content:space-between;gap:8px;align-items:center"><code>${esc(e.error_code)}</code><span class="mono tnum" style="font-weight:700">${e.count}</span></div>
       <div class="thin-bar"><div style="height:100%;width:${Math.max(4,(e.count/maxErr)*100)}%;background:var(--c4);border-radius:99px"></div></div>
     </button>`).join("") : `<div class="empty">当前零异常记录</div>`;
@@ -1998,21 +2040,21 @@ function renderMonitor(){
 async function loadMembers(){
   const r = await api("/api/v1/admin/users");
   if(!r.ok){ $("users-table").innerHTML = `<div class="empty">${esc(r.message||"需要管理员权限")}</div>`; return; }
+  state.users = r.data || [];
   $("users-table").innerHTML = `<table><thead><tr><th>账号 / 姓名</th><th>Key 前缀</th><th>确认权限</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody>
-    ${r.data.map(u => {
+    ${state.users.map(u => {
       const isSelf = state.me && state.me.user_id === u.user_id;
       const gates = new Set(u.allowed_gates||[]);
-      const gatesJson = JSON.stringify(u.allowed_gates||[]).replace(/"/g,"&quot;");
       return `<tr>
         <td><div class="mono" style="font-weight:600">${esc(u.username)}</div><div style="color:var(--sub)">${esc(u.display_name)}${isSelf?"（当前）":""}</div></td>
         <td class="mono" style="color:var(--sub)">${esc(u.key_prefix)}...</td>
-        <td><div class="perm-checks">${ALL_GATES.map(([gk, gl]) => `<label><input type="checkbox" ${gates.has(gk)?"checked":""} onchange="toggleUserGate('${esc(u.user_id)}','${gk}',this.checked,${gatesJson})">${gl}</label>`).join("")}</div></td>
+        <td><div class="perm-checks">${ALL_GATES.map(([gk, gl]) => `<label><input type="checkbox" ${gates.has(gk)?"checked":""} data-change="toggle-gate" data-uid="${esc(u.user_id)}" data-gate="${esc(gk)}">${gl}</label>`).join("")}</div></td>
         <td><span class="badge ${u.is_admin?"b-pri":""}">${u.is_admin?"管理员":"成员"}</span></td>
         <td><span class="badge ${u.status==="active"?"b-ok":"b-err"}">${u.status==="active"?"正常":"停用"}</span></td>
         <td style="white-space:nowrap;display:flex;gap:5px;flex-wrap:wrap">
-          <button class="btn btn-sm" onclick="resetUserKey('${esc(u.user_id)}','${esc(u.username)}')">重置 Key</button>
-          ${isSelf ? "" : `<button class="btn btn-sm" onclick="patchUser('${esc(u.user_id)}',{is_admin:${!u.is_admin}})">${u.is_admin?"取消管理":"设为管理"}</button>`}
-          ${isSelf ? "" : `<button class="btn btn-sm ${u.status==="active"?"btn-err":""}" onclick="patchUser('${esc(u.user_id)}',{status:'${u.status==="active"?"disabled":"active"}'})">${u.status==="active"?"停用":"启用"}</button>`}
+          <button class="btn btn-sm" data-act="reset-key" data-uid="${esc(u.user_id)}" data-uname="${esc(u.username)}">重置 Key</button>
+          ${isSelf ? "" : `<button class="btn btn-sm" data-act="toggle-admin" data-uid="${esc(u.user_id)}" data-next="${!u.is_admin}">${u.is_admin?"取消管理":"设为管理"}</button>`}
+          ${isSelf ? "" : `<button class="btn btn-sm ${u.status==="active"?"btn-err":""}" data-act="toggle-status" data-uid="${esc(u.user_id)}" data-next="${u.status==="active"?"disabled":"active"}">${u.status==="active"?"停用":"启用"}</button>`}
         </td>
       </tr>`;
     }).join("")}
@@ -2073,7 +2115,7 @@ async function loadSettings(){
         <td><div class="mono" style="font-weight:600">${esc(p.project_key)}</div><div style="color:var(--sub)">${esc(p.name)}</div></td>
         <td class="mono">${esc(JSON.stringify(p.default_profiles||{}))}</td>
         <td>${(p.repos_registry||[]).map(rp => `<div><code>${esc(rp.name||"")}</code> ${rp.git_url?`<span class="mono" style="color:var(--sub)">${esc(rp.git_url)}</span>`:""}</div>`).join("") || `<span style="color:var(--sub)">未登记</span>`}</td>
-        <td><button class="btn btn-sm" onclick="editProject('${esc(p.project_key)}')">编辑</button></td>
+        <td><button class="btn btn-sm" data-act="edit-project" data-key="${esc(p.project_key)}">编辑</button></td>
       </tr>`).join("")}
     </tbody></table>` : `<div class="empty">暂未登记项目，可在左侧表单录入项目编码与信任仓库清单。</div>`;
   }
@@ -2143,6 +2185,29 @@ setInterval(() => {
   refreshAll(false);
   if(state.view === "detail") reloadDetail();
 }, 15000);
+
+document.addEventListener("click", ev => {
+  const el = ev.target.closest("[data-act]");
+  if(!el) return;
+  if(el.dataset.stop) ev.stopPropagation();
+  const act = el.dataset.act;
+  if(act === "switch-view") switchView(el.dataset.view);
+  else if(act === "open-detail") openDetail(el.dataset.tid, el.dataset.tab || "overview");
+  else if(act === "detail-tab") setDetailTab(el.dataset.tab);
+  else if(act === "toggle-err") toggleErrFilter(el.dataset.code);
+  else if(act === "reset-key") resetUserKey(el.dataset.uid, el.dataset.uname);
+  else if(act === "toggle-admin") patchUser(el.dataset.uid, { is_admin: el.dataset.next === "true" });
+  else if(act === "toggle-status") patchUser(el.dataset.uid, { status: el.dataset.next });
+  else if(act === "edit-project") editProject(el.dataset.key);
+  else if(act === "pick-art"){ state.selectedArtifactIdx = Number(el.dataset.idx || 0); renderDetailView(); }
+});
+document.addEventListener("change", ev => {
+  const el = ev.target;
+  if(el && el.dataset && el.dataset.change === "toggle-gate"){
+    const u = state.users.find(x => x.user_id === el.dataset.uid);
+    toggleUserGate(el.dataset.uid, el.dataset.gate, el.checked, (u && u.allowed_gates) || []);
+  }
+});
 
 initTheme();
 switchView(INITIAL_VIEW || "my");

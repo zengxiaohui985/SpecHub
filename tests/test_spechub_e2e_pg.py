@@ -850,3 +850,268 @@ def test_auth_login_cookie_owner_rbac_and_projects_admin(live_pg_server: str) ->
     out = bob_client.post("/api/v1/auth/logout")
     assert out.status_code == 200
     assert bob_client.get("/login").status_code == 200
+
+
+def test_audit_f1_to_f10_regressions(live_pg_server: str) -> None:
+    """Comprehensive regression suite verifying independent audit findings F1–F10."""
+    import hashlib
+    import json as _json
+    import httpx as _httpx
+
+    # --- Setup users & project with repos_registry ---
+    p_res = _httpx.post(
+        f"{live_pg_server}/api/v1/projects",
+        json={
+            "project_key": "audit-proj",
+            "name": "Audit Project",
+            "repos_registry": [{"name": "repo-a"}, {"name": "repo-b"}],
+        },
+    ).json()
+    assert p_res["ok"]
+
+    u_alice = _httpx.post(
+        f"{live_pg_server}/api/v1/admin/users",
+        json={"username": "audit_alice", "display_name": "Alice", "is_admin": False},
+    ).json()["data"]
+    u_bob = _httpx.post(
+        f"{live_pg_server}/api/v1/admin/users",
+        json={"username": "audit_bob", "display_name": "Bob", "is_admin": False},
+    ).json()["data"]
+    _httpx.patch(
+        f"{live_pg_server}/api/v1/admin/users/{u_bob['user_id']}",
+        json={"allowed_gates": []},
+    )
+
+    alice = _httpx.Client(base_url=live_pg_server)
+    alice.post("/api/v1/auth/login", json={"personal_key": u_alice["issued_key"]})
+    bob = _httpx.Client(base_url=live_pg_server)
+    bob.post("/api/v1/auth/login", json={"personal_key": u_bob["issued_key"]})
+
+    # F6 CSRF Origin check on cookie-auth POST
+    csrf = alice.post(
+        "/api/v1/tasks/init",
+        headers={"Origin": "https://evil.example"},
+        json={"track_type": "backend", "external_source": "inline", "title": "CSRF"},
+    )
+    assert csrf.status_code == 403 and csrf.json()["code"] == "CSRF_ORIGIN_MISMATCH"
+
+    # F6 stale cookie in auth_mode=off falls back to local-dev
+    stale = _httpx.Client(base_url=live_pg_server, cookies={"spechub_key": "sh_stale_invalid_key"})
+    assert stale.get("/api/v1/me").status_code == 200
+
+    # Create Story with Track A (backend, owned by Alice) and Track B (frontend, owned by Alice)
+    ta = alice.post(
+        "/api/v1/tasks/init",
+        json={
+            "project_key": "audit-proj",
+            "track_type": "backend",
+            "external_source": "inline",
+            "title": "审计回归需求",
+        },
+    ).json()["data"]
+    sid = ta["story_id"]
+    skey = ta["story_key"]
+    tid_a = ta["track_id"]
+    ver_a = ta["version"]
+
+    # F1: same orchestrator session_id synced to BOTH Track A and Track B -> NO IntegrityError 500!
+    tb = alice.post(
+        "/api/v1/tasks/init",
+        json={"story_key": skey, "project_key": "audit-proj", "track_type": "frontend"},
+    ).json()["data"]
+    tid_b = tb["track_id"]
+    for tid in (tid_a, tid_b):
+        ou = _httpx.post(
+            f"{live_pg_server}/api/v1/tracks/{tid}/orchestrator-usage",
+            json={
+                "engine": "opencode2",
+                "engine_session_id": "ses_shared_orch_multi_track",
+                "model_name": "cortex/DeepSeek-V4.1-Flash",
+                "input_tokens": 2000,
+                "output_tokens": 500,
+                "cached_tokens": 1000,
+                "total_tokens": 3500,
+                "duration_ms": 600000,
+                "usage_source": "oc2_session_v2",
+            },
+        )
+        assert ou.status_code == 200 and ou.json()["ok"]
+
+    # F7: Run1 (100k, oc2) -> Run2 (0, failed, unavailable) -> Run3 (130k, oc2) => Run3 MUST be 30k, NOT 130k!
+    d1 = alice.post(f"/api/v1/tracks/{tid_a}/dispatch", json={"role": "requirement", "expected_version": ver_a, "engine": "opencode2"}).json()["data"]
+    r1 = alice.post(
+        f"/api/v1/tracks/{tid_a}/record",
+        json={
+            "run_id": d1["run_id"],
+            "execution_id": d1["execution_id"],
+            "expected_version": d1["track_version"],
+            "outcome": "need_human",
+            "engine_session_id": "ses_delta_gap",
+            "model_name": "cortex/GLM-5.3-Flash",
+            "input_tokens": 70000,
+            "output_tokens": 10000,
+            "cached_tokens": 20000,
+            "total_tokens": 100000,
+            "duration_ms": 999999,
+            "usage_source": "oc2_session_v2",
+            "result_json": {"questions": ["q1"]},
+        },
+    ).json()["data"]
+    assert r1["version"] > d1["track_version"]
+
+    d2 = alice.post(f"/api/v1/tracks/{tid_a}/dispatch", json={"role": "requirement", "expected_version": r1["version"], "engine": "opencode2"}).json()["data"]
+    r2 = alice.post(
+        f"/api/v1/tracks/{tid_a}/record",
+        json={
+            "run_id": d2["run_id"],
+            "execution_id": d2["execution_id"],
+            "expected_version": d2["track_version"],
+            "outcome": "failed",
+            "engine_session_id": "ses_delta_gap",
+            "usage_source": "unavailable",
+            "result_json": {"error": "crash"},
+        },
+    ).json()["data"]
+
+    d3 = alice.post(f"/api/v1/tracks/{tid_a}/dispatch", json={"role": "requirement", "expected_version": r2["version"], "engine": "opencode2"}).json()["data"]
+    r3 = alice.post(
+        f"/api/v1/tracks/{tid_a}/record",
+        json={
+            "run_id": d3["run_id"],
+            "execution_id": d3["execution_id"],
+            "expected_version": d3["track_version"],
+            "outcome": "succeeded",
+            "engine_session_id": "ses_delta_gap",
+            "model_name": "cortex/GLM-5.3-Flash",
+            "input_tokens": 90000,
+            "output_tokens": 15000,
+            "cached_tokens": 25000,
+            "total_tokens": 130000,
+            "duration_ms": 888888,
+            "usage_source": "oc2_session_v2",
+            "result_json": {},
+        },
+    ).json()["data"]
+    tr_a = alice.get(f"/api/v1/tracks/{tid_a}/trace").json()["data"]
+    run1 = [x for x in tr_a["runs"] if x["execution_id"] == d1["execution_id"]][0]
+    run3 = [x for x in tr_a["runs"] if x["execution_id"] == d3["execution_id"]][0]
+    assert run1["total_tokens"] == 100000
+    assert run3["total_tokens"] == 30000
+    assert run3["duration_ms"] is not None and run3["duration_ms"] < 60000  # F7: caller 888888 ignored!
+
+    # Upload initial req.md (valid lowercase)
+    req_body = "# req\n"
+    req_sha = hashlib.sha256(req_body.encode()).hexdigest()
+    assert alice.post(
+        f"/api/v1/stories/{sid}/artifacts",
+        json={"track_id": None, "files": [{"rel_path": "01-requirement/req.md", "kind": "requirement_doc", "sha256": req_sha, "content_text": req_body}]},
+    ).json()["ok"]
+
+    # F4: canonical normalization collapses `./tracks/backend/02-design/d.md` & `tracks/backend/02-design/d.md`
+    d_body = "# design"
+    d_sha = hashlib.sha256(d_body.encode()).hexdigest()
+    u1 = alice.post(
+        f"/api/v1/stories/{sid}/artifacts",
+        json={"track_id": tid_a, "files": [{"rel_path": "./tracks/backend/02-design/d.md", "kind": "design_doc", "sha256": d_sha, "content_text": d_body}]},
+    ).json()
+    u2 = alice.post(
+        f"/api/v1/stories/{sid}/artifacts",
+        json={"track_id": tid_a, "files": [{"rel_path": "tracks/backend/02-design/d.md", "kind": "design_doc", "sha256": d_sha, "content_text": d_body}]},
+    ).json()
+    assert u1["ok"] and u2["ok"]
+    assert u1["data"]["committed"][0]["rel_path"] == "tracks/backend/02-design/d.md"
+    assert u1["data"]["committed"][0]["version"] == 1 and u2["data"]["committed"][0]["version"] == 2
+
+    # F4: reject `../` path & mismatched track_id
+    bad_trav = alice.post(
+        f"/api/v1/stories/{sid}/artifacts",
+        json={"track_id": None, "files": [{"rel_path": "../escape.md", "kind": "doc", "sha256": d_sha, "content_text": d_body}]},
+    )
+    assert bad_trav.status_code == 400 and bad_trav.json()["code"] == "INVALID_ARTIFACT_PATH"
+
+    # F2: Gate① with frozen `change_repos=["repo-a"]` rejects mismatched `options.change_repos=["repo-b"]`
+    g1_payload = {"change_repos": ["repo-a"]}
+    g1_sha = hashlib.sha256(_json.dumps(g1_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    g1_a = alice.post(
+        "/api/v1/gates",
+        json={"track_id": tid_a, "gate_type": "confirm_design_scope", "expected_version": r3["version"], "summary": "scope", "payload": g1_payload, "payload_sha256": g1_sha},
+    ).json()["data"]
+
+    # F10: Bob cannot read Alice's gate details
+    assert bob.get(f"/api/v1/gates/{g1_a['gate_id']}").status_code == 403
+
+    bad_repo_opt = alice.post(
+        f"/api/v1/gates/{g1_a['gate_id']}/confirm",
+        json={"decision": "approve", "payload_sha256": g1_sha, "options": {"change_repos": ["repo-b"]}},
+    )
+    assert bad_repo_opt.status_code == 409 and bad_repo_opt.json()["code"] == "SNAPSHOT_MISMATCH"
+
+    # F2: update-scope rejects unregistered repo & accepts registered repo
+    bad_reg = alice.post(f"/api/v1/gates/{g1_a['gate_id']}/update-scope", json={"change_repos": ["not-registered"]})
+    assert bad_reg.status_code == 400 and bad_reg.json()["code"] == "INVALID_SCOPE"
+    upd_g1 = alice.post(f"/api/v1/gates/{g1_a['gate_id']}/update-scope", json={"change_repos": ["repo-b"]}).json()["data"]
+
+    # Alice approves updated Gate①
+    ok_g1 = alice.post(
+        f"/api/v1/gates/{upd_g1['gate_id']}/confirm",
+        json={"decision": "approve", "payload_sha256": upd_g1["payload_sha256"], "channel": "web"},
+    )
+    assert ok_g1.status_code == 200 and ok_g1.json()["data"]["next_stage"] == "DESIGN_RUNNING"
+
+    # F3: conflicting reject on already-approved gate MUST return 409 GATE_ALREADY_DECIDED!
+    conflict = alice.post(
+        f"/api/v1/gates/{upd_g1['gate_id']}/confirm",
+        json={"decision": "reject", "payload_sha256": upd_g1["payload_sha256"], "comment": "迟到反对"},
+    )
+    assert conflict.status_code == 409 and conflict.json()["code"] == "GATE_ALREADY_DECIDED"
+    # F3: unauthorized Bob gets 403 BEFORE idempotency!
+    assert bob.post(
+        f"/api/v1/gates/{upd_g1['gate_id']}/confirm",
+        json={"decision": "approve", "payload_sha256": upd_g1["payload_sha256"]},
+    ).status_code == 403
+
+    # F4: case-variant `01-Requirement/req.md` & `01-requirement/REQ.MD` blocked with 409 REQ_IMMUTABLE!
+    for bad_rel in ("01-Requirement/req.md", "01-requirement/REQ.MD", "./01-requirement/req.md"):
+        blk = alice.post(
+            f"/api/v1/stories/{sid}/artifacts",
+            json={"track_id": None, "files": [{"rel_path": bad_rel, "kind": "requirement_doc", "sha256": d_sha, "content_text": d_body}]},
+        )
+        assert blk.status_code == 409 and blk.json()["code"] == "REQ_IMMUTABLE", (bad_rel, blk.text)
+
+    # F5: Track B advances to SCOPE_CONFIRMING, rejects while req is locked -> 409 REQ_ALREADY_LOCKED; with unlock_shared_req=True -> REQUIREMENT_RUNNING!
+    ver_b = tb["version"]
+    if tb["current_stage"] == "REQUIREMENT_RUNNING":
+        db1 = alice.post(f"/api/v1/tracks/{tid_b}/dispatch", json={"role": "requirement", "expected_version": ver_b, "engine": "opencode2"}).json()["data"]
+        rb1 = alice.post(
+            f"/api/v1/tracks/{tid_b}/record",
+            json={"run_id": db1["run_id"], "execution_id": db1["execution_id"], "expected_version": db1["track_version"], "outcome": "succeeded", "result_json": {}},
+        ).json()["data"]
+        ver_b = rb1["version"]
+    g1_b = alice.post(
+        "/api/v1/gates",
+        json={"track_id": tid_b, "gate_type": "confirm_design_scope", "expected_version": ver_b, "summary": "fe scope", "payload": {"change_repos": ["repo-a"]}, "payload_sha256": g1_sha},
+    ).json()["data"]
+    rej_locked = alice.post(
+        f"/api/v1/gates/{g1_b['gate_id']}/confirm",
+        json={"decision": "reject", "payload_sha256": g1_sha, "comment": "原文漏了附件"},
+    )
+    assert rej_locked.status_code == 409 and rej_locked.json()["code"] == "REQ_ALREADY_LOCKED"
+    rej_unlock = alice.post(
+        f"/api/v1/gates/{g1_b['gate_id']}/confirm",
+        json={"decision": "reject", "payload_sha256": g1_sha, "comment": "解锁重提", "options": {"unlock_shared_req": True}},
+    ).json()
+    assert rej_unlock["ok"] and rej_unlock["data"]["next_stage"] == "REQUIREMENT_RUNNING"
+    assert rej_unlock["data"].get("warnings")
+
+    # F6: member with allowed_gates=[] cannot reset circuit breaker or exempt lint
+    _httpx.patch(f"{live_pg_server}/api/v1/admin/users/{u_alice['user_id']}", json={"allowed_gates": []})
+    forbid_rst = alice.post(
+        f"/api/v1/tracks/{tid_a}/user-events",
+        json={"expected_version": ok_g1.json()["data"]["track_version"], "action": "reset_circuit_breaker", "payload": {}},
+    )
+    assert forbid_rst.status_code == 403
+
+    # F8: metrics_overview keeps orchestrator avg_duration_ms == 0 (no session-span pollution)
+    m = _httpx.get(f"{live_pg_server}/api/v1/metrics/overview?since_hours=1").json()["data"]
+    orch_roles = [r for r in m["roles"] if r["role"] == "orchestrator"]
+    assert orch_roles and orch_roles[0]["avg_duration_ms"] == 0
