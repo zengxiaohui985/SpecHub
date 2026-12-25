@@ -1131,17 +1131,26 @@ function renderTeamView(){
 
   const visiblePairs = [];
   const filteredStories = [];
+  let hiddenCancelTok = 0;
+  let hiddenCancelCnt = 0;
   state.stories.forEach(s => {
-    if(!state.showCancelledTeam && s.status === "cancelled") return;
     if(q){
       const hay = (s.story_key+" "+s.title+" "+(s.tracks||[]).map(t => (t.change_repos||[]).join(" ")+" "+(t.owner_display_name||"")).join(" ")).toLowerCase();
       if(!hay.includes(q)) return;
     }
-    const matchedTracks = (s.tracks||[]).filter(t => {
-      if(!state.showCancelledTeam && t.status === "cancelled") return false;
+    const baseTracks = (s.tracks||[]).filter(t => {
       if(state.teamSide !== "all" && sideKey(t) !== state.teamSide) return false;
       if(state.teamOwner !== "all" && t.owner_username !== state.teamOwner) return false;
       if(!trackMatchesTeamRange(s, t, bounds)) return false;
+      return true;
+    });
+    const matchedTracks = baseTracks.filter(t => {
+      const isCancelled = (s.status === "cancelled" || t.status === "cancelled");
+      if(isCancelled && !state.showCancelledTeam){
+        hiddenCancelTok += (t.total_tokens || 0);
+        hiddenCancelCnt += 1;
+        return false;
+      }
       return true;
     });
     if(!matchedTracks.length) return;
@@ -1149,14 +1158,21 @@ function renderTeamView(){
     matchedTracks.forEach(t => visiblePairs.push({ s, t }));
   });
 
-  // Team summary KPIs (derived from current filters & time range!)
-  const liveTracks = visiblePairs.filter(x => x.t.status !== "cancelled");
+  // Team summary KPIs (cost tracks follow `显示已作废` honestly; hidden cancel spend is called out explicitly!)
+  const liveTracks = visiblePairs.filter(x => x.s.status !== "cancelled" && x.t.status !== "cancelled");
+  const cancelledVisible = visiblePairs.filter(x => x.s.status === "cancelled" || x.t.status === "cancelled");
   const activeCnt = liveTracks.filter(x => x.t.status === "active" || x.t.status === "blocked").length;
   const blockedCnt = liveTracks.filter(x => x.t.status === "blocked").length;
   const waitCnt = liveTracks.filter(x => !!x.t.pending_gate && x.t.status === "active").length;
   const doneCnt = liveTracks.filter(x => x.t.status === "completed").length;
-  const sumTok = liveTracks.reduce((a, x) => a + (x.t.total_tokens||0), 0);
-  const sumDur = liveTracks.reduce((a, x) => a + (x.t.ai_duration_ms||0), 0);
+  const sumTok = visiblePairs.reduce((a, x) => a + (x.t.total_tokens||0), 0);
+  const sumDur = visiblePairs.reduce((a, x) => a + (x.t.ai_duration_ms||0), 0);
+  const cancelVisTok = cancelledVisible.reduce((a, x) => a + (x.t.total_tokens||0), 0);
+  const tokSub = state.showCancelledTeam && cancelledVisible.length
+    ? `${sumDur > 0 ? `AI ${fmtDur(sumDur)} · ` : ""}含已作废 ${fmtTok(cancelVisTok)}`
+    : (hiddenCancelCnt > 0
+      ? `${sumDur > 0 ? `AI ${fmtDur(sumDur)} · ` : ""}不含已作废 ${fmtTok(hiddenCancelTok)}`
+      : `${sumDur > 0 ? `AI 执行共 ${fmtDur(sumDur)} · ` : ""}共 ${visiblePairs.length} 条流`);
 
   const kpiHtml = `<div class="kpi-4">
     <div class="kpi">
@@ -1177,7 +1193,7 @@ function renderTeamView(){
     <div class="kpi">
       <div class="kpi-lbl">累计消耗 Token</div>
       <div class="kpi-val tnum">${fmtTok(sumTok)}</div>
-      <div class="kpi-sub tnum">${sumDur > 0 ? `AI 执行共 ${fmtDur(sumDur)} · ` : ""}共 ${liveTracks.length} 条流</div>
+      <div class="kpi-sub tnum">${esc(tokSub)}</div>
     </div>
   </div>`;
 

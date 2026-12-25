@@ -1182,8 +1182,14 @@ async def handle_user_event(
             t.status = "cancelled"
             t.version += 1
             for r in (await db.execute(select(Run).where(Run.track_id == t.id, Run.status == "in_flight"))).scalars():
+                now_ts = utcnow()
                 r.status = "cancelled"
-                r.finished_at = utcnow()
+                r.finished_at = now_ts
+                if r.duration_ms is None and r.started_at is not None:
+                    started = r.started_at
+                    if started.tzinfo is None:
+                        started = started.replace(tzinfo=timezone.utc)
+                    r.duration_ms = max(0, int((now_ts - started).total_seconds() * 1000))
             for g in (await db.execute(select(Gate).where(Gate.track_id == t.id, Gate.status == "pending"))).scalars():
                 g.status = "expired"
         await append_event(
