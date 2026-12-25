@@ -51,7 +51,8 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
      - 若 `gate_wait` 返回 `status != "pending"`（`approved` / `rejected` / `tweak` / `expired`）：直接读取 `decision` + `comment` + `payload` 自动推进下一步或派发返工（把退回意见 `comment` 原样带给子角色），无需用户再输 `继续`！
      - 若 120s 后仍为 `pending`：安静结束本轮并留 1 行提示：`仍在等待网页确认（http://127.0.0.1:8765/board）；拍板后回复「继续」，或直接在此输入选项编号确认。`**禁止死循环重复调用 `gate_wait` 空耗 Token。**
      - 若用户在中断后回复「继续」：先调 `task_inspect`，读取最新 `current_stage` 与最近一条 gate 的 `decision`/`comment` 后直接接手执行。
-   - **门禁内容与终端实时一致（防“大脑分裂”）**：当已存在 `pending` 门禁，而开发者追问核实后发现了**改变原门禁结论、风险或改动范围的新事实**（如发现某处改动改错了接口、需回滚文件）时，**严禁仅在终端发本地 `question` 让网页挂着过期摘要**。必须先基于最新事实重新调用 `gate_request`（服务端会自动把旧门禁置为 `expired`，带上最新 `summary` / `highlights` / `issues` / `changed_files`），再输出门禁卡并 `gate_wait` 等待确认。
+   - **门禁内容与终端实时一致（防“大脑分裂”）**：当已存在 `pending` 门禁，而开发者追问核实后发现了**改变原门禁结论、风险或改动范围的新事实**（如发现某处改动改错了接口、需回滚文件）时，**严禁仅在终端发本地 `question` 让网页挂着过期摘要**。必须先基于最新事实重新调用 `gate_request`（服务端会自动把旧门禁置为 `expired`，带上最新 `summary` / `highlights` / `issues` / `changed_files` / `choices`），再输出门禁卡并 `gate_wait` 等待确认。
+   - **动态选项同步（`payload.choices`）**：调用 `gate_request` 时**同步传入 `payload.choices` 数组**，与门禁卡表格里的选项一一对应，使网页端可直接点选而非只能看固定按钮。每项格式：`{"label": "选项标题", "description": "简短说明", "decision": "approve|tweak|reject|cancel", "comment": "选中后的默认意见（reject/tweak 建议必填）"}`。
    - **确认点①（`confirm_design_scope`）防篡改铁律**：
      - 向开发者提问时仅提供 3 个清晰选项：① **确认原文无误，进入设计**（可附带本端范围裁剪/补充口径，**不修改原始 `req.md`**）；② **原文提取有误/漏附件，退回重提**；③ **作废取消本需求**。
      - 当开发者给出**本端范围裁剪或补充口径**（如“公告不改、只做提交拦截、某接口失败返回 null”）时，**严禁调用 `reject` 退回重写共享 `01-requirement/req.md`**！必须调用 `gate_confirm(decision="approve", comment=..., options={"scope_notes": "开发者补充口径...", "change_repos": [...]})` 直接锁定原始 `req.md` 并推进到 `DESIGN_RUNNING`，随后在派发 `design` 时把 `scope_notes` 原样传入 `scope`！只有开发者明确指出“抓错单号/漏附件/原文还原错误”时才允许 `reject`。

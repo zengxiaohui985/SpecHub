@@ -1792,7 +1792,7 @@ function renderDetailView(){
           "phase","story_key","external_source","external_ref","directory_manifest_sha256","payload_sha256",
           "code_tree_sha","artifacts","change_repos","reference_repos","scope_notes","requirement_summary",
           "revision_note","open_questions","review_conclusion","review_verdict","lint","compile","commit_push",
-          "highlights","issues","changed_files","design_doc","review_report","target_branch","confirmed_options","figma_url"
+          "highlights","issues","changed_files","design_doc","review_report","target_branch","confirmed_options","figma_url","choices"
         ]);
         const extraRows = Object.entries(payload).filter(([k,v]) => !handledKeys.has(k) && v !== null && v !== undefined && v !== "");
         if(extraRows.length){
@@ -1807,6 +1807,31 @@ function renderDetailView(){
           : (isCode ? "确认通过后将进入「交付与提交」；若评审已通过，可选择「轻量微调」免重跑评审。"
           : (pg.gate_type === "git_authorize" ? "确认通过后将执行最终提交、推送及创建 PR/MR。" : "确认通过后将自动推进至下一阶段。"));
 
+        const choices = Array.isArray(payload.choices)
+          ? payload.choices.filter(c => c && typeof c === "object" && c.label && ["approve","tweak","reject","cancel"].includes(String(c.decision||"").toLowerCase()))
+          : [];
+        const choicesHtml = choices.length ? `
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div style="font-size:12px;font-weight:600">可选处置方案（与终端实时同步）</div>
+            <div style="display:flex;flex-direction:column;gap:8px" id="cf-choices">
+              ${choices.map((c, ci) => {
+                const dec = String(c.decision).toLowerCase();
+                const decLbl = dec==="approve"?"通过":(dec==="tweak"?"微调":(dec==="reject"?"退回":"作废"));
+                const decCls = dec==="approve"?"b-ok":(dec==="reject"?"b-err":(dec==="cancel"?"":"b-warn"));
+                return `<button type="button" class="art-item" style="flex-direction:row;align-items:flex-start;justify-content:space-between;gap:10px" data-act="apply-choice" data-idx="${ci}">
+                  <div style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                      <span class="badge badge-sq ${decCls}">${ci+1} · ${decLbl}</span>
+                      <span style="font-weight:600;color:var(--fg)">${esc(c.label)}</span>
+                    </div>
+                    ${c.description ? `<div style="font-size:12px;color:var(--sub);line-height:1.45">${esc(c.description)}</div>` : ""}
+                  </div>
+                  <span class="btn btn-sm ${dec==='approve'?'btn-pri':(dec==='cancel'?'btn-err':'')}" style="pointer-events:none">执行</span>
+                </button>`;
+              }).join("")}
+            </div>
+          </div>` : "";
+
         leftHtml = `<div style="display:flex;flex-direction:column;gap:16px">
           <div class="callout warn" style="padding:14px 16px;flex-direction:column;align-items:flex-start;gap:4px">
             <div class="callout-title">${esc(GATE_LABELS[pg.gate_type] || "待确认")}</div>
@@ -1815,6 +1840,8 @@ function renderDetailView(){
           </div>
 
           ${ctxBlocks.length ? `<div style="display:flex;flex-direction:column;gap:14px;padding:14px 16px;border:1px solid var(--bd);border-radius:12px;background:var(--card)">${ctxBlocks.join("")}</div>` : ""}
+
+          ${choicesHtml}
 
           ${isScope ? `
             <div><label class="field-lbl" for="cf-repos">拟修改仓库（必填${regRepos.length?"，从项目登记清单勾选":"，英文逗号分隔"}）</label>
@@ -1989,6 +2016,21 @@ function renderDetailView(){
 }
 
 /* ===== CONFIRMATION ACTIONS ===== */
+async function applyGateChoice(idx){
+  const found = findTrack(state.selectedTrackId);
+  if(!found || !found.track.pending_gate) return;
+  const raw = (found.track.pending_gate.payload || {}).choices;
+  const list = Array.isArray(raw) ? raw.filter(c => c && typeof c === "object" && c.label && ["approve","tweak","reject","cancel"].includes(String(c.decision||"").toLowerCase())) : [];
+  const ch = list[idx]; if(!ch) return;
+  const dec = String(ch.decision).toLowerCase();
+  if(dec === "cancel"){ await submitCancelStory(); return; }
+  const ta = $("cf-notes");
+  if(ta && !ta.value.trim() && ch.comment) ta.value = String(ch.comment);
+  if((dec === "reject" || dec === "tweak") && ta && !ta.value.trim()){
+    ta.value = String(ch.label || "");
+  }
+  await submitGateDecision(dec);
+}
 async function submitGateDecision(decision){
   const found = findTrack(state.selectedTrackId);
   if(!found || !found.track.pending_gate) return;
@@ -2323,6 +2365,7 @@ document.addEventListener("click", ev => {
   else if(act === "edit-project") editProject(el.dataset.key);
   else if(act === "pick-art"){ state.selectedArtifactIdx = Number(el.dataset.idx || 0); renderDetailView(); }
   else if(act === "pick-art-open"){ state.selectedArtifactIdx = Number(el.dataset.idx || 0); state.detailTab = "artifacts"; renderDetailView(); }
+  else if(act === "apply-choice"){ applyGateChoice(Number(el.dataset.idx || 0)); }
   else if(act === "copy-resume"){
     const cmd = el.dataset.cmd || "";
     navigator.clipboard?.writeText(cmd).then(() => toast(`已复制：${cmd}`, "ok")).catch(() => toast(`请手动复制：${cmd}`));
