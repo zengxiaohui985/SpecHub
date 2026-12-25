@@ -1,8 +1,9 @@
 """Embedded self-contained SpecHub Web Console (`/login`, `/board`, `/admin`).
 
 Zero external CDN dependencies (intranet-ready), auto Light/Dark theme with manual toggle,
-dedicated `/login` page (HttpOnly `spechub_key` cookie), and 6 focused views:
-`我的需求` / `团队看板` / `效能度量` / `运行监控` / `成员管理` (admin) / `平台配置` (admin).
+dedicated `/login` page (HttpOnly `spechub_key` cookie), action-first `我的需求`,
+de-noised `团队看板`, full-workspace Requirement Detail view (replaces narrow drawer),
+plus `效能度量` / `运行监控` / `成员管理` (admin) / `平台配置` (admin).
 """
 
 from __future__ import annotations
@@ -14,26 +15,28 @@ web_router = APIRouter()
 
 _THEME_VARS = r"""
 :root{
-  --bg:#f4f6f9;--sidebar:#f9fafb;--card:#ffffff;--content:#f6f8fa;
-  --bd:#e2e7ee;--bd-soft:#edf0f4;--fg:#18202b;--sub:#637083;--ph:#94a0b2;
-  --pri:#2563eb;--pri-fg:#ffffff;--pri-soft:#eff4ff;
-  --ok:#16a34a;--ok-soft:#eafaf0;
-  --warn:#d97706;--warn-soft:#fff7e6;
-  --err:#dc2626;--err-soft:#fef1f1;
+  --bg:#f4f6f9;--sidebar:#f8fafc;--card:#ffffff;--content:#f4f6fa;
+  --bd:#e2e7ee;--bd-soft:#edf1f5;--fg:#17202c;--sub:#64748b;--ph:#94a3b8;
+  --pri:#2563eb;--pri-fg:#ffffff;--pri-soft:rgba(37,99,235,.10);
+  --ok:#16a34a;--ok-soft:rgba(22,163,74,.11);--ok-bd:rgba(22,163,74,.30);
+  --warn:#d97706;--warn-soft:rgba(217,119,6,.12);--warn-bd:rgba(217,119,6,.36);
+  --err:#dc2626;--err-soft:rgba(220,38,38,.10);--err-bd:rgba(220,38,38,.32);
+  --pri-bd:rgba(37,99,235,.32);
+  --mut-soft:rgba(100,116,139,.12);
   --c1:#3b82f6;--c2:#8b5cf6;--c3:#10b981;--c4:#f59e0b;
   --shadow:0 1px 2px rgba(15,23,42,.04);
-  --drawer-shadow:-12px 0 36px rgba(15,23,42,.16);
 }
 [data-theme="dark"]{
   --bg:#0d1117;--sidebar:#11161f;--card:#161b22;--content:#0f141c;
   --bd:#2b323d;--bd-soft:#212731;--fg:#e6edf3;--sub:#919dad;--ph:#606d7e;
   --pri:#3b82f6;--pri-fg:#ffffff;--pri-soft:rgba(59,130,246,.16);
-  --ok:#22c55e;--ok-soft:rgba(34,197,94,.16);
-  --warn:#f59e0b;--warn-soft:rgba(245,158,11,.16);
-  --err:#ef4444;--err-soft:rgba(239,68,68,.16);
+  --ok:#22c55e;--ok-soft:rgba(34,197,94,.16);--ok-bd:rgba(34,197,94,.36);
+  --warn:#f59e0b;--warn-soft:rgba(245,158,11,.16);--warn-bd:rgba(245,158,11,.42);
+  --err:#ef4444;--err-soft:rgba(239,68,68,.16);--err-bd:rgba(239,68,68,.38);
+  --pri-bd:rgba(59,130,246,.38);
+  --mut-soft:rgba(145,157,173,.16);
   --c1:#60a5fa;--c2:#a78bfa;--c3:#34d399;--c4:#fbbf24;
   --shadow:none;
-  --drawer-shadow:-12px 0 40px rgba(0,0,0,.5);
 }
 """
 
@@ -72,7 +75,7 @@ input:focus{border-color:var(--pri)}
     <div class="logo">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7l9 5 9-5-9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg>
     </div>
-    <div><h1>SpecHub</h1><div class="sub">规范驱动研发协作平台</div></div>
+    <div><h1>SpecHub</h1><div class="sub">规范驱动研发协作台</div></div>
   </div>
   <div id="mode-note" class="note" style="display:none">
     当前服务端为<b>本机单人免密模式（<code>auth_mode=off</code>）</b>，可直接进入看板；也可在下方输入管理员颁发的个人 Key 切换身份。
@@ -139,7 +142,7 @@ _APP_HTML = (
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SpecHub · 规范驱动研发协作平台</title>
+<title>SpecHub · 研发协作台</title>
 <style>
 """
     + _THEME_VARS
@@ -152,98 +155,208 @@ code{background:var(--content);border:1px solid var(--bd-soft);padding:1px 5px;b
 .hidden{display:none!important}
 .app{display:flex;min-height:100vh}
 
-aside{width:236px;flex-shrink:0;background:var(--sidebar);border-right:1px solid var(--bd);display:flex;flex-direction:column;justify-content:space-between}
-.side-top{padding:16px 14px}
-.brand{display:flex;align-items:center;gap:10px;padding:0 4px 16px}
+/* Sidebar */
+aside{width:224px;flex-shrink:0;background:var(--sidebar);border-right:1px solid var(--bd);display:flex;flex-direction:column;justify-content:space-between}
+.side-top{padding:16px 12px;display:flex;flex-direction:column;gap:16px}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 6px;border:none;background:none;color:var(--fg);cursor:pointer;text-align:left;width:100%}
 .brand-logo{width:32px;height:32px;border-radius:9px;background:var(--pri);color:var(--pri-fg);display:flex;align-items:center;justify-content:center;flex-shrink:0}
-.brand-name{font-weight:700;font-size:15px;line-height:1.2}
-.brand-sub{font-size:11px;color:var(--sub)}
-.nav-group{font-size:11px;font-weight:600;color:var(--sub);padding:12px 11px 4px;letter-spacing:.04em}
+.brand-name{font-weight:700;font-size:14px;line-height:1.2}
+.brand-sub{font-size:12px;color:var(--sub);margin-top:1px}
 nav{display:flex;flex-direction:column;gap:3px}
-.nav-btn{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--sub);font-size:13px;font-weight:500;cursor:pointer;text-align:left;transition:background .15s,color .15s}
+.nav-group{font-size:12px;color:var(--sub);padding:12px 10px 4px;opacity:.8}
+.nav-btn{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;border:none;background:transparent;color:var(--sub);font-size:13px;font-weight:500;cursor:pointer;text-align:left;transition:background .14s,color .14s}
 .nav-btn:hover{background:var(--content);color:var(--fg)}
 .nav-btn.active{background:var(--pri-soft);color:var(--pri);font-weight:600}
-.nav-lbl{display:flex;align-items:center;gap:9px;min-width:0}
-.side-foot{padding:14px 16px;border-top:1px solid var(--bd);font-size:12px;color:var(--sub);display:flex;flex-direction:column;gap:8px}
-.foot-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
-.dot-live{width:8px;height:8px;border-radius:99px;background:var(--ok);display:inline-block;margin-right:6px;animation:pulse 2s infinite}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+.nav-lbl{display:flex;align-items:center;gap:8px;min-width:0}
+.side-foot{padding:14px;border-top:1px solid var(--bd);display:flex;flex-direction:column;gap:10px;font-size:12px}
+.user-row{display:flex;align-items:center;gap:9px;min-width:0}
+.avatar{width:28px;height:28px;border-radius:99px;background:var(--pri-soft);color:var(--pri);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;flex-shrink:0}
+.user-meta{min-width:0;flex:1}
+.user-name{font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.user-role{color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.foot-meta{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:8px;border-top:1px solid var(--bd-soft);color:var(--sub)}
+.dot-live{width:7px;height:7px;border-radius:99px;background:var(--ok);display:inline-block;margin-right:6px;animation:shPulse 2s ease-in-out infinite}
+@keyframes shPulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.22);opacity:.65}}
 
+/* Layout Shell */
 .main-wrap{flex:1;min-width:0;display:flex;flex-direction:column}
-header{position:sticky;top:0;z-index:20;background:var(--card);border-bottom:1px solid var(--bd);padding:12px 24px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{position:sticky;top:0;z-index:20;background:var(--card);border-bottom:1px solid var(--bd);padding:12px 28px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.hdr-left{min-width:0}
 .hdr-title{font-size:16px;font-weight:700;margin:0;line-height:1.25}
 .hdr-sub{font-size:12px;color:var(--sub);margin:2px 0 0}
+.crumb{display:flex;align-items:center;gap:8px;font-size:12px;flex-wrap:wrap}
+.crumb-back{border:none;background:none;padding:0;color:var(--sub);font-size:12px;font-weight:500;cursor:pointer}
+.crumb-back:hover{color:var(--pri)}
 .hdr-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-main{padding:20px 24px 40px;max-width:1400px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+main{padding:24px 28px 48px;max-width:1280px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:22px;min-width:0}
 
-.btn{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border-radius:7px;border:1px solid var(--bd);background:var(--card);color:var(--fg);font-size:12px;font-weight:500;cursor:pointer;text-decoration:none;transition:border-color .15s,background .15s}
+/* Controls */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--card);color:var(--fg);font-size:12px;font-weight:500;cursor:pointer;text-decoration:none;white-space:nowrap;transition:border-color .14s,background .14s}
 .btn:hover{border-color:var(--pri)}
-.btn-sm{padding:4px 8px;font-size:11px}
-.btn:disabled{opacity:.5;cursor:not-allowed}
-.btn-pri{background:var(--pri);border-color:var(--pri);color:var(--pri-fg)}
+.btn-sm{padding:4px 9px;font-size:12px}
+.btn-pri{background:var(--pri);border-color:var(--pri);color:var(--pri-fg);font-weight:600}
 .btn-pri:hover{opacity:.92;border-color:var(--pri)}
-.btn-ok{background:var(--ok);border-color:var(--ok);color:#fff}
+.btn-err-solid{background:var(--err);border-color:var(--err);color:#fff;font-weight:600}
+.btn-err-ghost{color:var(--err);border-color:transparent;background:transparent}
+.btn-err-ghost:hover{text-decoration:underline;border-color:transparent}
 .btn-err{color:var(--err)}
-.btn-err:hover{border-color:var(--err);background:var(--err-soft)}
-.input,select,textarea{padding:7px 10px;border-radius:7px;border:1px solid var(--bd);background:var(--content);color:var(--fg);font-size:12px;font-family:inherit;outline:none}
+.btn-err:hover{border-color:var(--err-bd);background:var(--err-soft)}
+.btn-ok{background:var(--ok);border-color:var(--ok);color:#fff;font-weight:600}
+.btn-link{border:none;background:none;padding:0;color:var(--sub);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.btn-link:hover{color:var(--fg)}
+.input,select,textarea{padding:7px 11px;border-radius:8px;border:1px solid var(--bd);background:var(--content);color:var(--fg);font-size:12px;font-family:inherit;outline:none}
 .input:focus,select:focus,textarea:focus{border-color:var(--pri)}
 .input::placeholder,textarea::placeholder{color:var(--ph)}
 textarea{width:100%;resize:vertical;line-height:1.6}
+.chk{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--sub);cursor:pointer;user-select:none}
+.chk input{accent-color:var(--pri)}
 
-.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:99px;font-size:12px;line-height:18px;font-weight:500;white-space:nowrap;background:var(--content);color:var(--sub);border:1px solid var(--bd-soft)}
-.b-pri{background:var(--pri-soft);color:var(--pri);border-color:transparent}
-.b-ok{background:var(--ok-soft);color:var(--ok);border-color:transparent}
-.b-warn{background:var(--warn-soft);color:var(--warn);border-color:transparent}
-.b-err{background:var(--err-soft);color:var(--err);border-color:transparent}
+/* Badges & Chips */
+.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:99px;font-size:12px;line-height:18px;font-weight:500;white-space:nowrap;background:var(--mut-soft);color:var(--sub)}
+.badge-sq{border-radius:6px;padding:2px 7px}
+.b-pri{background:var(--pri-soft);color:var(--pri)}
+.b-ok{background:var(--ok-soft);color:var(--ok)}
+.b-warn{background:var(--warn-soft);color:var(--warn)}
+.b-err{background:var(--err-soft);color:var(--err)}
+.dot{width:6px;height:6px;border-radius:99px;display:inline-block;flex-shrink:0}
+.dot-lg{width:8px;height:8px;border-radius:99px;display:inline-block;flex-shrink:0}
 
-.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px 18px;box-shadow:var(--shadow)}
-.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
-.kpi{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px 16px;text-align:left;box-shadow:var(--shadow);transition:border-color .15s}
+/* Cards */
+.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:18px 20px;box-shadow:var(--shadow)}
+.kpi-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.kpi-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.kpi-5{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}
+.kpi{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px 16px;text-align:left;box-shadow:var(--shadow);transition:border-color .14s}
 .kpi.clickable{cursor:pointer}
-.kpi.clickable:hover{border-color:var(--pri)}
+.kpi.clickable:hover{border-color:var(--pri-bd)}
 .kpi-lbl{font-size:12px;color:var(--sub)}
-.kpi-val{font-size:24px;font-weight:700;margin-top:6px;line-height:1.1}
-.kpi-sub{font-size:12px;color:var(--sub);margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi-val{font-size:24px;font-weight:700;margin-top:4px;line-height:1.15;color:var(--fg)}
+.kpi-sub{font-size:12px;color:var(--sub);margin-top:4px}
 
+/* Action-First Personal Rows */
+.grp{display:flex;flex-direction:column;gap:10px}
+.grp-hdr{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--fg)}
+.row-card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px 20px;display:flex;align-items:center;justify-content:space-between;gap:20px;cursor:pointer;box-shadow:var(--shadow);transition:border-color .14s,background .14s}
+.row-card:hover{border-color:var(--pri-bd)}
+.row-card.warn{border-color:var(--warn-bd)}
+.row-card.muted{opacity:.62}
+.row-main{min-width:0;flex:1;display:flex;flex-direction:column;gap:5px}
+.row-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row-title{font-size:14px;font-weight:600;color:var(--fg);line-height:1.35}
+.row-meta{font-size:12px;color:var(--sub);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.row-right{display:flex;align-items:center;gap:16px;flex-shrink:0}
+.row-cost{text-align:right}
+.row-cost-val{font-size:12px;font-weight:600;color:var(--fg)}
+.row-cost-lbl{font-size:12px;color:var(--sub)}
+
+/* Mini 5-step dot bar */
+.mini-prog{width:176px;flex-shrink:0;display:flex;flex-direction:column;gap:6px}
+.mini-dots{display:flex;align-items:center}
+.mdot{width:10px;height:10px;border-radius:99px;flex-shrink:0;background:var(--bd)}
+.mdot.done{background:var(--ok)}
+.mdot.pri{background:var(--pri);box-shadow:0 0 0 3px var(--pri-soft);animation:shPulse 2s ease-in-out infinite}
+.mdot.warn{background:var(--warn);box-shadow:0 0 0 3px var(--warn-soft);animation:shPulse 2s ease-in-out infinite}
+.mdot.err{background:var(--err);box-shadow:0 0 0 3px var(--err-soft)}
+.mline{height:2px;flex:1;min-width:14px;background:var(--bd)}
+.mline.done{background:var(--ok)}
+.mini-lbl{font-size:12px;color:var(--sub)}
+
+/* Toolbar */
 .toolbar{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .tb-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:0}
-.pills{display:flex;align-items:center;gap:4px;overflow-x:auto;white-space:nowrap}
-.pill{padding:5px 10px;border-radius:7px;border:none;background:transparent;color:var(--sub);font-size:12px;cursor:pointer;font-weight:500}
-.pill:hover{background:var(--content);color:var(--fg)}
-.pill.active{background:var(--pri-soft);color:var(--pri);font-weight:600}
 .seg{display:flex;gap:2px;background:var(--content);border:1px solid var(--bd);border-radius:8px;padding:2px}
+.pill{padding:5px 11px;border-radius:6px;border:none;background:transparent;color:var(--sub);font-size:12px;cursor:pointer;font-weight:500;white-space:nowrap}
+.pill:hover{color:var(--fg)}
+.pill.active{background:var(--pri-soft);color:var(--pri);font-weight:600}
 
-.story-card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px 18px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--shadow);transition:border-color .15s}
-.story-card:hover{border-color:var(--pri)}
-.story-hdr{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
-.story-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.story-key{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:700;padding:2px 8px;border-radius:6px;background:var(--content);border:1px solid var(--bd)}
-.story-title{font-size:14px;font-weight:600;margin:0}
-.story-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;font-size:12px;color:var(--sub)}
-.track-row{background:var(--content);border:1px solid var(--bd-soft);border-radius:10px;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
-.track-info{min-width:220px;flex:1.1;display:flex;flex-direction:column;gap:6px}
-.track-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.track-sub{font-size:12px;color:var(--sub);word-break:break-all}
-.stepper{display:flex;align-items:center;gap:6px;flex:1.2;min-width:220px;max-width:340px}
-.step{flex:1;min-width:0}
-.step-bar{height:6px;border-radius:99px;background:var(--bd);opacity:.5}
-.step.done .step-bar{background:var(--ok);opacity:1}
-.step.cur .step-bar{background:var(--pri);opacity:1}
-.step.err .step-bar{background:var(--err);opacity:1}
-.step.cancel .step-bar{background:var(--sub);opacity:.8}
-.step-lbl{font-size:11px;color:var(--sub);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.step.cur .step-lbl,.step.done .step-lbl{color:var(--fg)}
-.step.cur .step-lbl{font-weight:600}
-.track-acts{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+/* Team Kanban & Grouped Story List */
+.kanban{display:flex;gap:12px;overflow-x:auto;padding-bottom:6px}
+.kcol{background:var(--content);border:1px solid var(--bd);border-radius:12px;padding:12px;flex:1;min-width:215px;display:flex;flex-direction:column;gap:10px}
+.kcol-hdr{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600;padding:0 2px}
+.kcard{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px;cursor:pointer;transition:border-color .14s}
+.kcard:hover{border-color:var(--pri-bd)}
+.kcard-foot{display:flex;justify-content:space-between;align-items:center;padding-top:8px;border-top:1px solid var(--bd-soft);font-size:12px;color:var(--sub)}
+.sgroup{background:var(--card);border:1px solid var(--bd);border-radius:16px;overflow:hidden;box-shadow:var(--shadow)}
+.sgroup-hdr{padding:12px 20px;background:var(--content);border-bottom:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.sgroup-row{padding:14px 20px;display:flex;align-items:center;justify-content:space-between;gap:16px;cursor:pointer;border-bottom:1px solid var(--bd-soft);transition:background .12s}
+.sgroup-row:last-child{border-bottom:none}
+.sgroup-row:hover{background:var(--content)}
 
-.kanban{display:grid;grid-template-columns:repeat(5,minmax(210px,1fr));gap:12px;overflow-x:auto;padding-bottom:6px}
-.kcol{background:var(--content);border:1px solid var(--bd);border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:8px;min-height:220px}
-.kcol-hdr{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600;padding:2px 4px}
-.kcard{background:var(--card);border:1px solid var(--bd);border-radius:9px;padding:10px;display:flex;flex-direction:column;gap:7px;cursor:pointer;transition:border-color .15s}
-.kcard:hover{border-color:var(--pri)}
+/* Full-Workspace Requirement Detail View */
+.detail-head{display:flex;flex-direction:column;gap:8px}
+.detail-title{font-size:20px;font-weight:700;margin:0;line-height:1.35}
+.journey-card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:18px 24px;overflow-x:auto;box-shadow:var(--shadow)}
+.journey{display:flex;align-items:flex-start;min-width:520px}
+.jstep{display:flex;align-items:flex-start;flex:1}
+.jstep:last-child{flex:0 0 auto}
+.jnode{display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;min-width:86px}
+.jcircle{width:28px;height:28px;border-radius:99px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;border:1.5px solid var(--bd);background:var(--content);color:var(--sub)}
+.jcircle.done{background:var(--ok);border-color:var(--ok);color:#fff}
+.jcircle.cur{border:2px solid var(--pri);background:var(--pri-soft);color:var(--pri);animation:shPulse 2s ease-in-out infinite}
+.jcircle.warn{border:2px solid var(--warn);background:var(--warn-soft);color:var(--warn);animation:shPulse 2s ease-in-out infinite}
+.jcircle.err{border:2px solid var(--err);background:var(--err-soft);color:var(--err)}
+.jline{height:2px;flex:1;margin:13px 8px 0;background:var(--bd)}
+.jline.done{background:var(--ok)}
+.jlbl{font-size:12px;font-weight:600;color:var(--sub)}
+.jlbl.on{color:var(--fg)}
+.jsub{font-size:12px;color:var(--sub)}
 
+.callout{border:1px solid var(--bd);border-radius:12px;padding:16px 20px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.callout.warn{background:var(--warn-soft);border-color:var(--warn-bd)}
+.callout.err{background:var(--err-soft);border-color:var(--err-bd)}
+.callout.ok{background:var(--ok-soft);border-color:var(--ok-bd)}
+.callout.pri{background:var(--pri-soft);border-color:var(--pri-bd)}
+.callout-title{font-size:14px;font-weight:600;color:var(--fg)}
+.callout-desc{font-size:12px;color:var(--sub);margin-top:3px}
+
+.detail-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:20px;align-items:start}
+.span-8{grid-column:span 8}.span-4{grid-column:span 4}
+.span-7{grid-column:span 7}.span-6{grid-column:span 6}.span-5{grid-column:span 5}.span-12{grid-column:span 12}
+.detail-main{background:var(--card);border:1px solid var(--bd);border-radius:16px;overflow:hidden;box-shadow:var(--shadow)}
+.tabs{display:flex;gap:22px;padding:0 20px;border-bottom:1px solid var(--bd);overflow-x:auto;white-space:nowrap}
+.tab-btn{padding:12px 0;border:none;border-bottom:2px solid transparent;background:none;color:var(--sub);font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.tab-btn:hover{color:var(--fg)}
+.tab-btn.active{color:var(--pri);border-bottom-color:var(--pri);font-weight:600}
+.tab-body{padding:20px;display:flex;flex-direction:column;gap:20px}
+.rail{display:flex;flex-direction:column;gap:14px;position:sticky;top:76px}
+.kv-row{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;font-size:12px}
+.kv-k{color:var(--sub);white-space:nowrap}
+.kv-v{text-align:right;color:var(--fg);word-break:break-word}
+
+/* Timeline */
+.tl-list{display:flex;flex-direction:column}
+.tl-row{display:flex;gap:12px}
+.tl-rail{display:flex;flex-direction:column;align-items:center;flex-shrink:0;padding-top:5px}
+.tl-dot{width:9px;height:9px;border-radius:99px;background:var(--pri);flex-shrink:0}
+.tl-dot.ok{background:var(--ok)}.tl-dot.warn{background:var(--warn)}.tl-dot.err{background:var(--err)}
+.tl-line{width:1px;flex:1;background:var(--bd);margin:4px 0}
+.tl-content{padding-bottom:16px;flex:1;min-width:0}
+.tl-row:last-child .tl-content{padding-bottom:0}
+.tl-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+.tl-title{font-size:12px;font-weight:600;color:var(--fg)}
+.tl-desc{font-size:12px;color:var(--sub);margin-top:2px;line-height:1.55}
+
+/* Collapsible raw logs */
+details.dbg{border:1px solid var(--bd);border-radius:12px;background:var(--content);padding:11px 14px}
+details.dbg>summary{cursor:pointer;font-size:12px;color:var(--sub);display:flex;justify-content:space-between;align-items:center;list-style:none;user-select:none}
+details.dbg>summary::-webkit-details-marker{display:none}
+details.dbg[open]>summary{color:var(--fg);margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--bd)}
+.dbg-row{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--sub);padding:3px 0;flex-wrap:wrap}
+
+/* Artifacts split reader */
+.art-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:14px}
+.art-item{width:100%;text-align:left;padding:11px 12px;border-radius:11px;border:1px solid var(--bd);background:var(--content);color:var(--fg);cursor:pointer;display:flex;flex-direction:column;gap:4px;transition:border-color .14s}
+.art-item.active{background:var(--pri-soft);border-color:var(--pri-bd)}
+.art-view{border:1px solid var(--bd);border-radius:12px;background:var(--content);padding:14px 16px}
+pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif;font-size:12px;line-height:1.65;color:var(--fg);max-height:480px;overflow:auto}
+pre.code-doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6;color:var(--fg);background:var(--content);border:1px solid var(--bd);border-radius:10px;padding:12px}
+
+/* Token stacked bars & tables */
+.mini-bar{height:8px;border-radius:99px;background:var(--content);overflow:hidden;display:flex}
+.stack-bar{height:16px;border-radius:6px;background:var(--content);overflow:hidden;display:flex}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:12px;color:var(--sub)}
+.lg-dot{width:8px;height:8px;border-radius:99px;display:inline-block;margin-right:5px;vertical-align:middle}
 .two-col{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:14px}
-.span-5{grid-column:span 5}.span-6{grid-column:span 6}.span-7{grid-column:span 7}.span-12{grid-column:span 12}
 .sec-hdr{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap}
 .sec-title{font-size:14px;font-weight:600;margin:0}
 .sec-sub{font-size:12px;color:var(--sub);margin:2px 0 0}
@@ -254,64 +367,49 @@ th{color:var(--sub);font-weight:600;white-space:nowrap}
 td.num,th.num{text-align:right}
 .bar-row{display:flex;flex-direction:column;gap:5px;margin-bottom:12px}
 .bar-hdr{display:flex;justify-content:space-between;gap:8px;font-size:12px}
-.stack-bar{height:18px;border-radius:6px;background:var(--content);overflow:hidden;display:flex}
-.err-btn{width:100%;border:none;background:transparent;color:inherit;text-align:left;padding:6px 8px;border-radius:8px;cursor:pointer;margin-bottom:6px;display:flex;flex-direction:column;gap:5px}
+.err-btn{width:100%;border:none;background:transparent;color:inherit;text-align:left;padding:7px 9px;border-radius:8px;cursor:pointer;margin-bottom:6px;display:flex;flex-direction:column;gap:5px}
 .err-btn:hover{background:var(--content)}
 .err-btn.active{background:var(--pri-soft)}
-.thin-bar{height:8px;border-radius:99px;background:var(--content);overflow:hidden}
-.legend{display:flex;flex-wrap:wrap;gap:14px;padding-top:10px;border-top:1px solid var(--bd-soft);font-size:12px;color:var(--sub)}
-.lg-dot{width:10px;height:10px;border-radius:3px;display:inline-block;margin-right:5px;vertical-align:middle}
-.empty{padding:26px 16px;text-align:center;color:var(--sub);background:var(--content);border:1px dashed var(--bd);border-radius:10px;font-size:12px}
+.thin-bar{height:7px;border-radius:99px;background:var(--content);overflow:hidden}
+.empty{padding:26px 16px;text-align:center;color:var(--sub);background:var(--content);border:1px dashed var(--bd);border-radius:12px;font-size:12px}
 .perm-checks{display:flex;flex-wrap:wrap;gap:8px;font-size:12px}
 .perm-checks label{display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--sub)}
-
-.backdrop{position:fixed;inset:0;z-index:50;background:rgba(15,23,42,.38);display:none;justify-content:flex-end}
-.backdrop.open{display:flex}
-.drawer{width:min(760px,96vw);height:100%;background:var(--card);border-left:1px solid var(--bd);box-shadow:var(--drawer-shadow);display:flex;flex-direction:column}
-.drawer-hdr{padding:16px 20px;border-bottom:1px solid var(--bd);display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
-.drawer-tabs{padding:0 20px;border-bottom:1px solid var(--bd);display:flex;gap:18px;overflow-x:auto;white-space:nowrap}
-.dtab{padding:10px 0;border:none;border-bottom:2px solid transparent;background:transparent;color:var(--sub);font-size:13px;font-weight:500;cursor:pointer}
-.dtab.active{color:var(--pri);border-bottom-color:var(--pri);font-weight:600}
-.drawer-body{flex:1;overflow-y:auto;padding:18px 20px;display:flex;flex-direction:column;gap:14px}
-.mile-list{display:flex;flex-direction:column;gap:8px;position:relative;padding-left:16px}
-.mile-list::before{content:"";position:absolute;left:5px;top:8px;bottom:8px;width:2px;background:var(--bd)}
-.mile-item{position:relative;background:var(--content);border:1px solid var(--bd-soft);border-radius:9px;padding:9px 12px;display:flex;flex-direction:column;gap:3px}
-.mile-item::before{content:"";position:absolute;left:-15px;top:14px;width:10px;height:10px;border-radius:99px;background:var(--pri);border:2px solid var(--card)}
-.mile-item.ok::before{background:var(--ok)}.mile-item.warn::before{background:var(--warn)}.mile-item.err::before{background:var(--err)}
-.mile-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-details.dbg{border:1px solid var(--bd-soft);border-radius:9px;padding:8px 12px;background:var(--content)}
-details.dbg>summary{cursor:pointer;font-size:12px;color:var(--sub);font-weight:500;user-select:none}
-details.dbg[open]>summary{margin-bottom:10px;color:var(--fg)}
-.drawer-cta{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 14px;border-radius:10px;font-size:12px;background:var(--warn-soft);color:var(--warn);flex-wrap:wrap}
-.drawer-cta.err{background:var(--err-soft);color:var(--err)}.drawer-cta.ok{background:var(--ok-soft);color:var(--ok)}
-.mini-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-.mini-kpi{background:var(--content);border:1px solid var(--bd-soft);border-radius:9px;padding:10px 12px}
-.mini-kpi .lbl{font-size:11px;color:var(--sub)}.mini-kpi .val{font-size:17px;font-weight:700;margin-top:3px}.mini-kpi .sub{font-size:11px;color:var(--sub);margin-top:2px}
-.tl-item{background:var(--card);border:1px solid var(--bd-soft);border-left:3px solid var(--bd);border-radius:0 7px 7px 0;padding:7px 10px;display:flex;flex-direction:column;gap:3px;font-size:12px}
-.tl-item.ok{border-left-color:var(--ok)}.tl-item.warn{border-left-color:var(--warn)}.tl-item.err{border-left-color:var(--err)}.tl-item.info{border-left-color:var(--pri)}
-pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6;color:var(--fg);background:var(--card);border:1px solid var(--bd-soft);border-radius:8px;padding:12px;max-height:360px;overflow:auto}
+.q-list{border:1px solid var(--bd);border-radius:12px;overflow:hidden}
+.q-item{display:flex;align-items:flex-start;gap:10px;padding:10px 13px;font-size:12px;border-bottom:1px solid var(--bd-soft);line-height:1.5}
+.q-item:last-child{border-bottom:none}
+.q-item.done{opacity:.6}
+.field-lbl{font-size:12px;font-weight:600;margin-bottom:6px;display:block;color:var(--fg)}
+.sys-strip{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.alert-item{padding:11px 14px;border-radius:10px;background:var(--err-soft);border:1px solid var(--err-bd);display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;color:var(--err);flex-wrap:wrap}
+.alert-item.warn{background:var(--warn-soft);border-color:var(--warn-bd);color:var(--warn)}
 .modal-bg{position:fixed;inset:0;z-index:60;background:rgba(15,23,42,.42);display:none;align-items:center;justify-content:center;padding:16px}
 .modal-bg.open{display:flex}
-.modal{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:20px;width:min(520px,96vw);display:flex;flex-direction:column;gap:12px;box-shadow:0 20px 50px rgba(0,0,0,.25)}
-.toast{position:fixed;bottom:20px;right:20px;z-index:80;background:var(--card);border:1px solid var(--bd);border-left:4px solid var(--pri);border-radius:8px;padding:10px 14px;box-shadow:0 10px 30px rgba(0,0,0,.18);font-size:12px;font-weight:500;max-width:380px}
+.modal{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:22px;width:min(480px,96vw);display:flex;flex-direction:column;gap:14px;box-shadow:0 20px 50px rgba(0,0,0,.25)}
+.toast{position:fixed;bottom:20px;right:20px;z-index:80;background:var(--card);border:1px solid var(--bd);border-left:4px solid var(--pri);border-radius:10px;padding:10px 14px;box-shadow:0 10px 30px rgba(0,0,0,.18);font-size:12px;font-weight:500;max-width:380px}
 .toast.err{border-left-color:var(--err)}.toast.ok{border-left-color:var(--ok)}
-.field-lbl{font-size:12px;font-weight:600;margin-bottom:5px;display:block}
-.sys-strip{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
-.alert-item{padding:10px 12px;border-radius:9px;background:var(--err-soft);border:1px solid transparent;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;color:var(--err)}
-.alert-item.warn{background:var(--warn-soft);color:var(--warn)}
+.chev{display:inline-block;transition:transform .14s}
+.chev.open{transform:rotate(90deg)}
 
-@media (max-width:980px){.span-5,.span-6,.span-7{grid-column:span 12}}
+@media (max-width:1024px){
+  .span-8,.span-4,.span-7,.span-6,.span-5{grid-column:span 12}
+  .rail{position:static}
+  .kpi-4,.kpi-5{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 @media (max-width:760px){
   .app{flex-direction:column}
   aside{width:100%;border-right:none;border-bottom:1px solid var(--bd)}
-  .side-top{padding:10px 12px}
-  .brand{padding-bottom:8px}
+  .side-top{padding:10px 12px;gap:10px}
   .nav-group{display:none}
   nav{flex-direction:row;overflow-x:auto;padding-bottom:2px}
   .nav-btn{width:auto;white-space:nowrap}
   .side-foot{display:none}
   header{padding:10px 14px}
-  main{padding:14px}
+  main{padding:16px 14px 36px}
+  .row-card,.sgroup-row{flex-direction:column;align-items:stretch;gap:12px}
+  .mini-prog{width:100%}
+  .row-right{justify-content:space-between;padding-top:10px;border-top:1px solid var(--bd-soft)}
+  .row-cost{text-align:left}
+  .kpi-3{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 }
 </style>
 </head>
@@ -319,15 +417,15 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
 <div class="app">
   <aside>
     <div class="side-top">
-      <div class="brand">
+      <button class="brand" onclick="switchView('my')">
         <div class="brand-logo">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7l9 5 9-5-9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7l9 5 9-5-9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg>
         </div>
         <div>
           <div class="brand-name">SpecHub</div>
-          <div class="brand-sub">规范驱动研发协作平台</div>
+          <div class="brand-sub">研发协作台</div>
         </div>
-      </div>
+      </button>
       <nav>
         <button class="nav-btn active" data-view="my" onclick="switchView('my')">
           <span class="nav-lbl">
@@ -343,6 +441,8 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
           </span>
           <span id="nav-team-badge" class="badge tnum">0</span>
         </button>
+
+        <div class="nav-group">数据与排查</div>
         <button class="nav-btn" data-view="efficiency" onclick="switchView('efficiency')">
           <span class="nav-lbl">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 3v18h18"/><path d="M7 16v-5"/><path d="M12 16V8"/><path d="M17 16v-3"/></svg>
@@ -356,11 +456,12 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
           </span>
           <span id="nav-err-badge" class="badge b-err tnum hidden">0</span>
         </button>
+
         <div id="admin-nav-group" class="hidden">
           <div class="nav-group">管理</div>
           <button class="nav-btn" data-view="members" onclick="switchView('members')">
             <span class="nav-lbl">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/></svg>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="9" cy="8" r="3.5"/><path d="M2 20c0-3.3 3-6 7-6s7 2.7 7 6"/><path d="M17 11a3 3 0 1 0 0-6"/><path d="M22 20c0-2.7-2-4.9-5-5.6"/></svg>
               成员管理
             </span>
           </button>
@@ -374,56 +475,45 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
       </nav>
     </div>
     <div class="side-foot">
-      <div class="foot-row"><span><span class="dot-live"></span>服务在线</span><span id="foot-db" class="mono">PostgreSQL</span></div>
-      <div class="foot-row">
-        <span id="foot-user" style="color:var(--fg);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">-</span>
-        <button class="btn btn-sm" onclick="doLogout()">退出 / 切换</button>
+      <div class="user-row">
+        <div id="foot-avatar" class="avatar">本</div>
+        <div class="user-meta">
+          <div id="foot-user" class="user-name">-</div>
+          <div id="foot-role" class="user-role">加载中</div>
+        </div>
+      </div>
+      <div class="foot-meta">
+        <span><span class="dot-live"></span><span id="foot-db">在线</span></span>
+        <button class="btn-link" onclick="doLogout()">退出</button>
       </div>
     </div>
   </aside>
 
   <div class="main-wrap">
     <header>
-      <div>
-        <h1 id="page-title" class="hdr-title">我的需求</h1>
-        <p id="page-sub" class="hdr-sub">仅展示我负责的需求与待确认事项 · 点开卡片即可对照原文完成范围裁剪与确认</p>
+      <div id="hdr-left" class="hdr-left">
+        <h1 class="hdr-title">我的需求</h1>
+        <p class="hdr-sub">只把需要你拍板的放最上面，其余安静追踪</p>
       </div>
       <div class="hdr-actions">
-        <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--sub);cursor:pointer">
-          <input type="checkbox" id="auto-refresh" checked> 15s 自动刷新
-        </label>
-        <button class="btn" id="theme-btn" onclick="toggleTheme()">切换深浅色</button>
-        <button class="btn" onclick="refreshAll(true)">刷新</button>
+        <label class="chk"><input type="checkbox" id="auto-refresh" checked> 15s 自动刷新</label>
+        <button class="btn" id="theme-btn" onclick="toggleTheme()">深色模式</button>
+        <button class="btn" onclick="refreshCurrent(true)">刷新</button>
         <button class="btn btn-pri" onclick="openModal('guide-modal')">+ 起单说明</button>
       </div>
     </header>
 
     <main>
-      <!-- VIEW 1 & 2: MY REQUIREMENTS / TEAM BOARD -->
-      <section id="view-board" style="display:flex;flex-direction:column;gap:14px">
-        <div id="board-kpis" class="kpi-grid"></div>
-        <div class="toolbar">
-          <div class="tb-left">
-            <input id="story-search" class="input" style="min-width:190px;max-width:280px;flex:1" placeholder="搜索单号、标题或仓库名…" oninput="renderBoard()">
-            <select id="owner-filter" class="hidden" onchange="renderBoard()"></select>
-            <div class="pills">
-              <button class="pill active" data-filter="all" onclick="setFilter('all')">全部</button>
-              <button class="pill" data-filter="pending_gate" onclick="setFilter('pending_gate')">待确认</button>
-              <button class="pill" data-filter="active" onclick="setFilter('active')">进行中</button>
-              <button class="pill" data-filter="blocked" onclick="setFilter('blocked')">已熔断</button>
-              <button class="pill" data-filter="completed" onclick="setFilter('completed')">已完成</button>
-              <button class="pill" data-filter="cancelled" onclick="setFilter('cancelled')">已作废</button>
-            </div>
-          </div>
-          <div class="seg">
-            <button class="pill active" data-layout="cards" onclick="setLayout('cards')">Story 卡片</button>
-            <button class="pill" data-layout="kanban" onclick="setLayout('kanban')">5 阶段泳道</button>
-          </div>
-        </div>
-        <div id="board-list" style="display:flex;flex-direction:column;gap:12px"></div>
-      </section>
+      <!-- VIEW: MY REQUIREMENTS -->
+      <section id="view-my" style="display:flex;flex-direction:column;gap:20px"></section>
 
-      <!-- SHARED FILTER BAR (for Efficiency & Monitor) -->
+      <!-- VIEW: TEAM BOARD -->
+      <section id="view-team" class="hidden" style="display:flex;flex-direction:column;gap:16px"></section>
+
+      <!-- VIEW: FULL-WORKSPACE REQUIREMENT DETAIL -->
+      <section id="view-detail" class="hidden" style="display:flex;flex-direction:column;gap:18px"></section>
+
+      <!-- SHARED ANALYTICS FILTER BAR -->
       <div id="analytics-filter-bar" class="toolbar hidden">
         <div class="tb-left">
           <div class="seg">
@@ -431,23 +521,23 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
             <button class="pill" data-since="24" onclick="setWindow('24')">近 24 小时</button>
             <button class="pill" data-since="1" onclick="setWindow('1')">近 1 小时</button>
           </div>
-          <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--sub);cursor:pointer;margin-left:6px">
+          <label class="chk" style="margin-left:6px">
             <input type="checkbox" id="excl-cancel" onchange="loadMetricsOnly()"> 排除已作废需求
           </label>
         </div>
-        <span id="analytics-hint" class="mono" style="font-size:12px;color:var(--sub)"></span>
+        <span id="analytics-hint" style="font-size:12px;color:var(--sub)"></span>
       </div>
 
-      <!-- VIEW 3: EFFICIENCY METRICS -->
-      <section id="view-efficiency" class="hidden" style="display:flex;flex-direction:column;gap:14px">
-        <div id="eff-kpis" class="kpi-grid"></div>
+      <!-- VIEW: EFFICIENCY METRICS -->
+      <section id="view-efficiency" class="hidden" style="display:flex;flex-direction:column;gap:16px">
+        <div id="eff-kpis" class="kpi-5"></div>
         <div class="two-col">
           <div class="card span-6">
-            <div class="sec-hdr"><div><h2 class="sec-title">模型 Token 构成对比</h2><p class="sec-sub">Input / Output / Prompt Cache 分布与命中率</p></div></div>
+            <div class="sec-hdr"><div><h2 class="sec-title">模型 Token 构成对比</h2><p class="sec-sub">输入 / 输出 / 缓存命中分布与命中率</p></div></div>
             <div id="chart-models"></div>
           </div>
           <div class="card span-6">
-            <div class="sec-hdr"><div><h2 class="sec-title">各角色阶段均耗与成本</h2><p class="sec-sub">含总指挥 (orchestrator) 主会话成本，辅助选型 Flash 与强模型</p></div></div>
+            <div class="sec-hdr"><div><h2 class="sec-title">各角色阶段均耗与成本</h2><p class="sec-sub">含总指挥主会话成本，辅助选型 Flash 与强模型</p></div></div>
             <div id="roles-table" class="table-wrap"></div>
           </div>
         </div>
@@ -463,14 +553,14 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
         </div>
       </section>
 
-      <!-- VIEW 4: RUNTIME MONITORING -->
-      <section id="view-monitor" class="hidden" style="display:flex;flex-direction:column;gap:14px">
-        <div id="mon-kpis" class="kpi-grid"></div>
+      <!-- VIEW: RUNTIME MONITORING -->
+      <section id="view-monitor" class="hidden" style="display:flex;flex-direction:column;gap:16px">
+        <div id="mon-kpis" class="kpi-4"></div>
         <div id="mon-alerts" style="display:flex;flex-direction:column;gap:8px"></div>
         <div class="two-col">
           <div class="card span-5">
             <div class="sec-hdr">
-              <div><h2 class="sec-title">错误码分布排行</h2><p class="sec-sub">点击任一错误码筛选右侧异常流水</p></div>
+              <div><h2 class="sec-title">错误码分布排行</h2><p class="sec-sub">点击任一错误码筛选下方异常流水</p></div>
               <button id="btn-clr-err" class="btn btn-sm hidden" onclick="clearErrFilter()">清除筛选</button>
             </div>
             <div id="chart-errors"></div>
@@ -493,19 +583,17 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
         </div>
       </section>
 
-      <!-- VIEW 5: MEMBERS MANAGEMENT (ADMIN ONLY) -->
-      <section id="view-members" class="hidden" style="display:flex;flex-direction:column;gap:14px">
+      <!-- VIEW: MEMBERS MANAGEMENT (ADMIN ONLY) -->
+      <section id="view-members" class="hidden" style="display:flex;flex-direction:column;gap:16px">
         <div class="card">
           <div class="sec-hdr"><div><h2 class="sec-title">新增成员并颁发个人 Key</h2><p class="sec-sub">生成以 <code>sh_</code> 开头的专属访问密钥，仅在此刻展示一次明文</p></div></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <input id="new-uname" class="input" style="min-width:150px;flex:1" placeholder="账号（如 zhangsan）">
             <input id="new-dname" class="input" style="min-width:150px;flex:1" placeholder="姓名（如 张三）">
-            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--sub);cursor:pointer">
-              <input id="new-is-admin" type="checkbox"> 设为管理员
-            </label>
+            <label class="chk"><input id="new-is-admin" type="checkbox"> 设为管理员</label>
             <button class="btn btn-pri" onclick="issueUserKey()">颁发 Key</button>
           </div>
-          <div id="issued-box" class="hidden" style="margin-top:12px;padding:10px 12px;border-radius:8px;background:var(--ok-soft);color:var(--ok);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div id="issued-box" class="hidden" style="margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--ok-soft);color:var(--ok);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
             <span>已生成 Key（请立即复制保存）：<code id="issued-key-val" style="color:var(--fg)"></code></span>
             <button class="btn btn-sm" onclick="copyIssuedKey()">复制</button>
           </div>
@@ -516,8 +604,8 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
         </div>
       </section>
 
-      <!-- VIEW 6: PLATFORM SETTINGS (ADMIN ONLY) -->
-      <section id="view-settings" class="hidden" style="display:flex;flex-direction:column;gap:14px">
+      <!-- VIEW: PLATFORM SETTINGS (ADMIN ONLY) -->
+      <section id="view-settings" class="hidden" style="display:flex;flex-direction:column;gap:16px">
         <div class="card">
           <div class="sec-hdr"><div><h2 class="sec-title">服务端运行状态</h2><p class="sec-sub">个人外部平台账号（禅道 / Apifox / GitHub）仅存各自本机 <code>~/.spechub/config.json</code>（权限 <code>0600</code>），中心库不收集</p></div></div>
           <div id="sys-strip" class="sys-strip"></div>
@@ -546,41 +634,15 @@ pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monos
   </div>
 </div>
 
-<!-- REQUIREMENT DETAIL & CONFIRMATION DRAWER -->
-<div id="drawer-bg" class="backdrop" onclick="if(event.target===this)closeDrawer()">
-  <div class="drawer">
-    <div class="drawer-hdr">
-      <div style="min-width:0">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <h2 id="drawer-title" style="margin:0;font-size:15px;font-weight:700"></h2>
-          <span id="drawer-badge" class="badge b-pri"></span>
-        </div>
-        <div id="drawer-sub" style="font-size:12px;color:var(--sub);margin-top:3px"></div>
-      </div>
-      <div style="display:flex;gap:6px;flex-shrink:0">
-        <button class="btn" onclick="reloadDrawer()">刷新</button>
-        <button class="btn" onclick="closeDrawer()">关闭</button>
-      </div>
-    </div>
-    <div class="drawer-tabs">
-      <button class="dtab active" data-dtab="trace" onclick="setDrawerTab('trace')">进展与消耗</button>
-      <button class="dtab" data-dtab="confirm" id="dtab-confirm" onclick="setDrawerTab('confirm')">确认操作</button>
-      <button class="dtab" data-dtab="artifacts" onclick="setDrawerTab('artifacts')">文档与产物</button>
-      <button class="dtab" data-dtab="findings" onclick="setDrawerTab('findings')">规范检查</button>
-    </div>
-    <div id="drawer-body" class="drawer-body"></div>
-  </div>
-</div>
-
 <!-- NEW STORY GUIDE MODAL -->
 <div id="guide-modal" class="modal-bg" onclick="if(event.target===this)closeModal('guide-modal')">
   <div class="modal">
     <div style="display:flex;justify-content:space-between;align-items:center">
-      <h2 style="margin:0;font-size:15px;font-weight:700">在终端发起新需求</h2>
-      <button class="btn" onclick="closeModal('guide-modal')">关闭</button>
+      <h2 style="margin:0;font-size:15px;font-weight:700">在终端发起一条新需求</h2>
+      <button class="btn btn-sm" onclick="closeModal('guide-modal')">关闭</button>
     </div>
-    <p style="margin:0;font-size:12px;color:var(--sub)">在 OpenCode 2.x 中切换至 <code>spechub</code> Agent，发送任意一句话即可实时同步至看板：</p>
-    <pre class="doc">用 spechub 做禅道需求 #78155
+    <p style="margin:0;font-size:12px;color:var(--sub);line-height:1.6">打开 OpenCode 2.x 并切换到 <code>spechub</code>，发送下面任意一句话即可。创建后会自动同步到这里：</p>
+    <pre class="code-doc">用 spechub 做禅道需求 #78155
 用 spechub 做一个后端需求，文档在 ./req.docx，仓库 demo-service
 继续 SH-20261225-02（中断或重启后无损续跑）</pre>
     <div style="display:flex;justify-content:flex-end"><button class="btn btn-pri" onclick="closeModal('guide-modal')">知道了</button></div>
@@ -597,116 +659,110 @@ const ALL_GATES = [
   ["confirm_code", "③ 代码"],
   ["git_authorize", "④ 提交"]
 ];
-const STAGES = [
-  { key: "req", label: "需求", stages: ["REQUIREMENT_RUNNING", "SCOPE_CONFIRMING"] },
-  { key: "design", label: "设计", stages: ["DESIGN_RUNNING", "DESIGN_CONFIRMING"] },
-  { key: "dev", label: "开发", stages: ["DEVELOPMENT_RUNNING"] },
-  { key: "review", label: "评审", stages: ["REVIEW_RUNNING", "CODE_CONFIRMING", "TWEAK_RUNNING"] },
-  { key: "delivery", label: "交付", stages: ["DELIVERY_RUNNING", "COMMIT_CONFIRMING", "COMPLETED"] }
+const STEPS = [
+  { key: "req",      label: "需求提取", owner: "AI" },
+  { key: "scope",    label: "范围确认", owner: "你" },
+  { key: "design",   label: "方案设计", owner: "AI" },
+  { key: "dev",      label: "编码自检", owner: "AI" },
+  { key: "delivery", label: "评审交付", owner: "你 + AI" }
 ];
-const STAGE_LABELS = {
-  REQUIREMENT_RUNNING: "需求提取中", SCOPE_CONFIRMING: "待确认① 范围",
-  DESIGN_RUNNING: "方案设计中", DESIGN_CONFIRMING: "待确认② 设计",
-  DEVELOPMENT_RUNNING: "编码自检中", REVIEW_RUNNING: "独立评审中",
-  CODE_CONFIRMING: "待确认③ 代码", TWEAK_RUNNING: "微调校验中",
-  DELIVERY_RUNNING: "交付准备中", COMMIT_CONFIRMING: "待确认④ 提交",
-  COMPLETED: "已完成"
+const STAGE_TO_STEP = {
+  REQUIREMENT_RUNNING: 0,
+  SCOPE_CONFIRMING: 1,
+  DESIGN_RUNNING: 2,
+  DESIGN_CONFIRMING: 2,
+  DEVELOPMENT_RUNNING: 3,
+  REVIEW_RUNNING: 4,
+  CODE_CONFIRMING: 4,
+  TWEAK_RUNNING: 4,
+  DELIVERY_RUNNING: 4,
+  COMMIT_CONFIRMING: 4,
+  COMPLETED: 5
+};
+const STAGE_TEXT = {
+  REQUIREMENT_RUNNING: "AI 正在提取需求",
+  SCOPE_CONFIRMING: "等你确认范围",
+  DESIGN_RUNNING: "AI 正在设计方案",
+  DESIGN_CONFIRMING: "等你确认方案",
+  DEVELOPMENT_RUNNING: "AI 正在编码自检",
+  REVIEW_RUNNING: "AI 正在评审代码",
+  CODE_CONFIRMING: "等你确认代码",
+  TWEAK_RUNNING: "AI 正在轻量微调",
+  DELIVERY_RUNNING: "AI 正在整理交付物",
+  COMMIT_CONFIRMING: "等你确认提交",
+  COMPLETED: "已完成交付"
 };
 const GATE_LABELS = {
-  confirm_design_scope: "确认① 范围与原文",
-  confirm_design: "确认② 设计方案",
-  confirm_code: "确认③ 代码评审",
-  git_authorize: "确认④ 提交与发布"
+  confirm_design_scope: "确认需求范围与拟改仓库",
+  confirm_design: "确认方案设计",
+  confirm_code: "确认代码评审结果",
+  git_authorize: "确认提交与发布"
+};
+const GATE_SHORT = {
+  confirm_design_scope: "范围确认",
+  confirm_design: "方案确认",
+  confirm_code: "代码确认",
+  git_authorize: "提交确认"
 };
 const ROLE_LABELS = {
-  orchestrator: "总指挥调度（主会话）",
+  orchestrator: "总指挥调度（主对话）",
   requirement: "需求提取",
   design: "方案设计",
-  development: "编码实现",
+  development: "编码自检",
   "code-review": "独立评审",
   delivery: "交付收尾"
 };
 const STATUS_LABELS = {
-  succeeded: "完成",
+  succeeded: "已完成",
   failed: "失败",
   cancelled: "已取消",
   in_flight: "进行中"
 };
 const DECISION_LABELS = { approve: "通过", reject: "退回", tweak: "微调" };
-function formatEventHuman(ev){
-  const p = ev.detail || {};
-  switch(ev.title){
-    case "story_created": {
-      const src = p.external_source==="zentao" && p.external_ref ? `禅道 #${p.external_ref}` : (p.external_source||"对话/文档");
-      return { cls: "", title: "创建需求", desc: `来源：${src}` };
-    }
-    case "track_initialized":
-      return { cls: "", title: "建立交付流", desc: `起始阶段：${STAGE_LABELS[p.initial_stage]||p.initial_stage||"-"} · 规范：${p.stack_profile||"-"}` };
-    case "track_dispatched":
-      return { cls: "", title: `开始${ROLE_LABELS[p.role]||p.role||"子任务"}`, desc: `由系统派发后台执行` };
-    case "stage_changed":
-      return { cls: "ok", title: `${ROLE_LABELS[p.role]||p.role||"本阶段"}完成`, desc: `推进至：${STAGE_LABELS[p.to]||p.to||"-"}` };
-    case "gate_requested":
-      return { cls: "warn", title: `发起${GATE_LABELS[p.gate_type]||p.gate_type||"人工确认"}`, desc: "等待开发者确认后继续推进" };
-    case "gate_decided": {
-      const d = DECISION_LABELS[p.decision] || p.decision || "处理";
-      return { cls: p.decision==="approve"?"ok":(p.decision==="reject"?"err":"warn"), title: `人工${d}了${GATE_LABELS[p.gate_type]||"确认"}`, desc: `渠道：${p.channel==="web"?"网页端":"终端"} · 下一阶段：${STAGE_LABELS[p.next_stage]||p.next_stage||"-"}` };
-    }
-    case "run_paused_need_human": {
-      const qs = Array.isArray(p.questions) && p.questions.length ? p.questions.join("；") : "等待补充业务确认";
-      return { cls: "warn", title: `${ROLE_LABELS[ev.actor]||ev.actor||"AI"}暂停并请求澄清`, desc: qs };
-    }
-    case "circuit_broken":
-      return { cls: "err", title: "触发自动熔断", desc: `连续失败满 ${p.consecutive_fail_count||3} 次，等待人工排查` };
-    case "circuit_reset":
-      return { cls: "ok", title: "人工解除熔断", desc: p.reason || "已清零失败计数并恢复" };
-    case "lint_exempted":
-      return { cls: "warn", title: "批准规范误报豁免", desc: `${(p.rule_codes||[]).join("、")} · 理由：${p.reason||"-"}` };
-    case "story_cancelled":
-    case "track_cancelled":
-      return { cls: "err", title: "已作废取消", desc: p.reason || "人工取消" };
-    case "track_completed":
-      return { cls: "ok", title: "交付完成", desc: "已完成提交发布流程" };
-    default:
-      return { cls: "", title: ev.title, desc: Object.keys(p).length ? JSON.stringify(p) : "" };
-  }
-}
 const VIEW_META = {
-  my: { title: "我的需求", sub: "仅展示我负责的需求与待确认事项 · 点开卡片即可对照原文完成范围裁剪与确认" },
-  team: { title: "团队看板", sub: "全局查看全团队前后端并行进度、契约变更对齐提醒、PR/MR 与熔断状态" },
-  efficiency: { title: "效能度量", sub: "关注成本与质量：一次通过率、Token 构成与缓存命中、角色均耗与规则豁免率" },
-  monitor: { title: "运行监控", sub: "关注健康与排障：工具异常率、熔断与长时卡单告警、错误码排行与 P95 耗时" },
-  members: { title: "成员管理", sub: "管理员专属：颁发 sh_ 个人密钥、启停账号、切换管理员与配置 4 项确认权" },
-  settings: { title: "平台配置", sub: "管理员专属：服务端运行状态与项目信任仓库登记表（projects）" }
+  my:         ["我的需求", "只把需要你拍板的放最上面，其余安静追踪"],
+  team:       ["团队看板", "一眼看清全队前后端进展、谁在等谁"],
+  efficiency: ["效能度量", "看成本与质量：通过率、模型消耗与缓存命中"],
+  monitor:    ["运行监控", "看健康与排障：熔断告警、卡单与工具异常"],
+  members:    ["成员管理", "管理员专属：颁发 sh_ 密钥、启停成员与分配确认权限"],
+  settings:   ["平台配置", "管理员专属：服务端运行状态与项目信任仓库登记表"]
 };
 
 const state = {
   view: INITIAL_VIEW || "my",
+  prevView: "my",
   me: null,
   stories: [],
   metrics: null,
   projects: [],
-  filter: "all",
-  layout: "cards",
+  teamLayout: "kanban",   // kanban | list
+  teamSearch: "",
+  teamSide: "all",
+  teamOwner: "all",
+  showCancelledMy: false,
+  showCancelledTeam: false,
+  selectedTrackId: null,
+  detailTab: "overview",  // overview | confirm | artifacts | findings
+  selectedArtifactIdx: 0,
+  traceData: null,
+  artifactsData: null,
   toolSort: "errors",
   errFilter: null,
   sinceHours: "",
-  drawer: null,
-  drawerTab: "trace",
-  traceData: null,
-  artifactsData: null,
   lastIssuedKey: ""
 };
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const sideLabel = t => (t.track_type === "frontend" || t.track_key === "frontend") ? "前端" : "后端";
+const sideKey = t => (t.track_type === "frontend" || t.track_key === "frontend") ? "frontend" : "backend";
 const fmtTok = n => {
   const v = Number(n) || 0;
-  if (v >= 100000000) return (v / 100000000).toFixed(2) + "亿";
-  if (v >= 10000) return (v / 10000).toFixed(1) + "万";
-  return v.toLocaleString();
+  if (v >= 100000000) return (v / 100000000).toFixed(2).replace(/\.00$/, "") + "亿";
+  if (v >= 10000) return (v / 10000).toFixed(1).replace(/\.0$/, "") + "万";
+  return v.toLocaleString("zh-CN");
 };
-const fmtPct = v => ((Number(v)||0)*100).toFixed(1) + "%";
+const fmtPct = v => ((Number(v) || 0) * 100).toFixed(1) + "%";
 function fmtTs(iso){
   if(!iso) return "-";
   const d = new Date(iso);
@@ -714,12 +770,28 @@ function fmtTs(iso){
   const p = n => String(n).padStart(2,"0");
   return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
-function fmtShortTs(iso){ return fmtTs(iso).slice(5,16); }
+function fmtShortTs(iso){
+  if(!iso) return "-";
+  const d = new Date(iso);
+  if(Number.isNaN(d.getTime())) return String(iso).slice(5,16);
+  const now = new Date();
+  const p = n => String(n).padStart(2,"0");
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  if(d.toDateString() === now.toDateString()) return `今天 ${hm}`;
+  const y = new Date(now); y.setDate(now.getDate()-1);
+  if(d.toDateString() === y.toDateString()) return `昨天 ${hm}`;
+  return `${p(d.getMonth()+1)}-${p(d.getDate())} ${hm}`;
+}
 function fmtDur(ms){
   if(ms == null || ms <= 0) return "-";
   const s = Math.round(ms/1000);
   if(s < 60) return s + "s";
   return `${Math.floor(s/60)}m ${s%60}s`;
+}
+function srcText(s){
+  if(s.external_source === "zentao" && s.external_ref) return `禅道 #${s.external_ref}`;
+  if(s.external_source === "file") return "本地文档";
+  return s.external_source || "对话/文档";
 }
 function toast(msg, kind=""){
   const el = $("toast");
@@ -756,29 +828,14 @@ async function doLogout(){
   localStorage.removeItem("spechub_key");
   location.href = "/login";
 }
-
-function stageIndex(stage){ return Math.max(0, STAGES.findIndex(g => g.stages.includes(stage))); }
-function renderStepper(stage, status){
-  const idx = stageIndex(stage), done = status==="completed", err = status==="blocked", cancel = status==="cancelled";
-  return `<div class="stepper">${STAGES.map((g, i) => {
-    let cls = "step";
-    if(cancel){ if(i===idx) cls += " cancel"; }
-    else if(done || i < idx) cls += " done";
-    else if(i === idx) cls += err ? " err" : " cur";
-    return `<div class="${cls}"><div class="step-bar"></div><div class="step-lbl">${g.label}</div></div>`;
-  }).join("")}</div>`;
-}
-function trackStatusBadge(t){
-  if(t.pending_gate) return `<span class="badge b-warn">${esc(GATE_LABELS[t.pending_gate.gate_type]||"待确认")}</span>`;
-  if(t.status==="completed") return `<span class="badge b-ok">已完成</span>`;
-  if(t.status==="blocked") return `<span class="badge b-err">熔断 (${t.consecutive_fail_count}/3)</span>`;
-  if(t.status==="cancelled") return `<span class="badge">已作废</span>`;
-  return `<span class="badge b-pri">${esc(STAGE_LABELS[t.current_stage]||t.current_stage)}</span>`;
-}
 function canMutateTrack(t){
   if(!state.me) return false;
   if(state.me.is_admin) return true;
   return !t.owner_username || t.owner_username === state.me.username;
+}
+function isMyTrack(t){
+  const myName = state.me ? state.me.username : "";
+  return !myName || !t.owner_username || t.owner_username === myName;
 }
 function findTrack(trackId){
   for(const s of state.stories){
@@ -788,32 +845,710 @@ function findTrack(trackId){
   }
   return null;
 }
+function statusMeta(t){
+  if(t.status === "cancelled") return { label: "已作废", cls: "", dot: "var(--sub)" };
+  if(t.status === "blocked")   return { label: "已暂停·待排查", cls: "b-err", dot: "var(--err)" };
+  if(t.status === "completed") return { label: "已完成", cls: "b-ok", dot: "var(--ok)" };
+  if(t.pending_gate)           return { label: STAGE_TEXT[t.current_stage] || "等你确认", cls: "b-warn", dot: "var(--warn)" };
+  return { label: STAGE_TEXT[t.current_stage] || "进行中", cls: "b-pri", dot: "var(--pri)" };
+}
+function renderMiniProgress(t){
+  const cur = STAGE_TO_STEP[t.current_stage] ?? 0;
+  const isDone = t.status === "completed";
+  const isWarn = !!t.pending_gate && t.status === "active";
+  const isErr = t.status === "blocked";
+  const isCancel = t.status === "cancelled";
+  const dots = STEPS.map((st, idx) => {
+    const done = isDone || idx < cur;
+    const active = !isDone && !isCancel && idx === cur;
+    let cls = "mdot";
+    if(done) cls += " done";
+    else if(active) cls += isErr ? " err" : (isWarn ? " warn" : " pri");
+    const line = idx < STEPS.length - 1 ? `<div class="mline ${done ? 'done' : ''}"></div>` : "";
+    return `<div class="${cls}" title="${st.label}"></div>${line}`;
+  }).join("");
+  const lbl = isCancel ? "已作废" : isDone ? "5/5 全部完成" : `第 ${cur + 1}/5 步 · ${STEPS[cur]?.label || ""}`;
+  return `<div class="mini-prog"><div class="mini-dots">${dots}</div><div class="mini-lbl tnum">${lbl}</div></div>`;
+}
+function formatEventHuman(ev){
+  const p = ev.detail || {};
+  switch(ev.title){
+    case "story_created":
+      return { cls: "", title: "创建需求", desc: `来源：${p.external_source==="zentao" && p.external_ref ? `禅道 #${p.external_ref}` : (p.external_source||"对话/文档")}` };
+    case "track_initialized":
+      return { cls: "", title: "创建需求并启动流程", desc: `规范：${p.stack_profile||"-"}` };
+    case "track_dispatched":
+      return { cls: "", title: `开始${ROLE_LABELS[p.role]||p.role||"子任务"}`, desc: "系统已派发后台执行" };
+    case "stage_changed":
+      return { cls: "ok", title: `完成${ROLE_LABELS[p.role]||p.role||"当前阶段"}`, desc: `推进至：${STAGE_TEXT[p.to]||p.to||"-"}` };
+    case "gate_requested":
+      return { cls: "warn", title: `发起${GATE_SHORT[p.gate_type]||"人工确认"}，等你拍板`, desc: "确认前不会继续修改或进入下一步" };
+    case "gate_decided": {
+      const d = DECISION_LABELS[p.decision] || p.decision || "处理";
+      return { cls: p.decision==="approve"?"ok":(p.decision==="reject"?"err":"warn"), title: `你${d}了${GATE_SHORT[p.gate_type]||"确认"}`, desc: `渠道：${p.channel==="web"?"网页端":"终端"} · 下一阶段：${STAGE_TEXT[p.next_stage]||p.next_stage||"-"}` };
+    }
+    case "run_paused_need_human": {
+      const qs = Array.isArray(p.questions) && p.questions.length ? p.questions.join("；") : "等待补充业务确认";
+      return { cls: "warn", title: `${ROLE_LABELS[ev.actor]||ev.actor||"AI"}暂停并请求确认`, desc: qs };
+    }
+    case "circuit_broken":
+      return { cls: "err", title: "连续失败触发自动暂停", desc: `已达 ${p.consecutive_fail_count||3} 次上限，等待排查后恢复` };
+    case "circuit_reset":
+      return { cls: "ok", title: "已解除暂停并恢复", desc: p.reason || "已清零失败计数" };
+    case "lint_exempted":
+      return { cls: "warn", title: "批准规范误报豁免", desc: `${(p.rule_codes||[]).join("、")} · 理由：${p.reason||"-"}` };
+    case "story_cancelled":
+    case "track_cancelled":
+      return { cls: "err", title: "需求已作废", desc: p.reason || "人工取消" };
+    case "track_completed":
+      return { cls: "ok", title: "交付完成", desc: "已完成全部阶段闭环" };
+    default:
+      return { cls: "", title: ev.title, desc: Object.keys(p).length ? JSON.stringify(p) : "" };
+  }
+}
+function parseSummaryPoints(text){
+  const raw = String(text || "").trim();
+  if(!raw) return [];
+  const parts = raw.split(/[；;\n]+/).map(s => s.replace(/^[①②③④⑤⑥⑦⑧⑨⑩\-\*\d\.、\s]+/, "").trim()).filter(s => s.length >= 4);
+  if(parts.length >= 2) return parts.slice(0, 6);
+  return [raw];
+}
+function artifactMeta(a, story){
+  const p = a.rel_path || "";
+  const name = p.split("/").pop() || p;
+  if(p === "01-requirement/req.md"){
+    return story.req_status === "confirmed"
+      ? { name, label: `原始需求（v${a.version} · 已锁定只读）`, badge: "原始事实", cls: "b-ok" }
+      : { name, label: `需求原文（v${a.version} · 待确认锁定）`, badge: "需求原文", cls: "b-warn" };
+  }
+  if(name === "01-scope-decisions.md") return { name, label: `本端范围裁剪（v${a.version}）`, badge: "本端专属", cls: "b-pri" };
+  if(name === "raw-source.md") return { name, label: "原始需求来源备份", badge: "只读备份", cls: "" };
+  return { name, label: `${p} · v${a.version}`, badge: a.track_id ? "本端" : "共享", cls: a.track_id ? "b-pri" : "" };
+}
 
+/* ===== NAVIGATION & HEADER ===== */
 function switchView(v){
-  if((v==="members" || v==="settings") && state.me && !state.me.is_admin){
+  if((v === "members" || v === "settings") && state.me && !state.me.is_admin){
     toast("仅管理员可访问此页面", "err"); v = "my";
   }
+  if(v !== "detail") state.prevView = v;
   state.view = v;
-  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.view === v));
-  const isBoard = v==="my" || v==="team";
-  const isAna = v==="efficiency" || v==="monitor";
-  $("view-board").classList.toggle("hidden", !isBoard);
-  $("analytics-filter-bar").classList.toggle("hidden", !isAna);
-  $("view-efficiency").classList.toggle("hidden", v!=="efficiency");
-  $("view-monitor").classList.toggle("hidden", v!=="monitor");
-  $("view-members").classList.toggle("hidden", v!=="members");
-  $("view-settings").classList.toggle("hidden", v!=="settings");
-  $("page-title").textContent = (VIEW_META[v]||VIEW_META.my).title;
-  $("page-sub").textContent = (VIEW_META[v]||VIEW_META.my).sub;
-  $("analytics-hint").textContent = v==="efficiency" ? "含总指挥主会话 Token" : "基于 tool_calls / runs 实时健康巡检";
-  if(isBoard) renderBoard();
-  if(v==="efficiency") renderEfficiency();
-  if(v==="monitor") renderMonitor();
-  if(v==="members") loadMembers();
-  if(v==="settings") loadSettings();
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.view === (v === "detail" ? state.prevView : v)));
+  $("view-my").classList.toggle("hidden", v !== "my");
+  $("view-team").classList.toggle("hidden", v !== "team");
+  $("view-detail").classList.toggle("hidden", v !== "detail");
+  $("analytics-filter-bar").classList.toggle("hidden", !(v === "efficiency" || v === "monitor"));
+  $("view-efficiency").classList.toggle("hidden", v !== "efficiency");
+  $("view-monitor").classList.toggle("hidden", v !== "monitor");
+  $("view-members").classList.toggle("hidden", v !== "members");
+  $("view-settings").classList.toggle("hidden", v !== "settings");
+  $("analytics-hint").textContent = v === "efficiency" ? "含总指挥主对话 Token" : "基于实时工具调用与运行态巡检";
+  renderHeader();
+  if(v === "my") renderMyView();
+  if(v === "team") renderTeamView();
+  if(v === "detail") renderDetailView();
+  if(v === "efficiency") renderEfficiency();
+  if(v === "monitor") renderMonitor();
+  if(v === "members") loadMembers();
+  if(v === "settings") loadSettings();
+  window.scrollTo({ top: 0, behavior: "instant" });
 }
-function setFilter(f){ state.filter = f; document.querySelectorAll("[data-filter]").forEach(p => p.classList.toggle("active", p.dataset.filter===f)); renderBoard(); }
-function setLayout(l){ state.layout = l; document.querySelectorAll("[data-layout]").forEach(p => p.classList.toggle("active", p.dataset.layout===l)); renderBoard(); }
+function renderHeader(){
+  const hdr = $("hdr-left");
+  if(state.view === "detail"){
+    const found = findTrack(state.selectedTrackId);
+    const backLbl = state.prevView === "team" ? "团队看板" : "我的需求";
+    hdr.innerHTML = `<div class="crumb">
+      <button class="crumb-back" onclick="switchView('${state.prevView}')">← 返回${backLbl}</button>
+      <span style="color:var(--sub)">/</span>
+      <span class="mono" style="font-weight:700">${found ? esc(found.story.story_key) : ""}</span>
+      ${found ? `<span class="badge badge-sq">${sideLabel(found.track)}</span>` : ""}
+    </div>`;
+    return;
+  }
+  const m = VIEW_META[state.view] || VIEW_META.my;
+  hdr.innerHTML = `<h1 class="hdr-title">${m[0]}</h1><p class="hdr-sub">${m[1]}</p>`;
+}
+function updateNavBadges(){
+  let myActive = 0, myNeedMe = 0, teamActive = 0;
+  state.stories.forEach(s => (s.tracks||[]).forEach(t => {
+    if(t.status === "cancelled") return;
+    teamActive++;
+    if(isMyTrack(t)){
+      myActive++;
+      if(t.pending_gate || t.status === "blocked") myNeedMe++;
+    }
+  }));
+  const mb = $("nav-my-badge");
+  if(myNeedMe > 0){ mb.textContent = String(myNeedMe); mb.className = "badge b-warn tnum"; }
+  else { mb.textContent = String(myActive); mb.className = "badge tnum"; }
+  $("nav-team-badge").textContent = String(teamActive);
+  const alertCnt = state.metrics ? ((state.metrics.tool_error_count||0) + (state.metrics.stuck_runs||[]).length + (state.metrics.blocked_items||[]).length) : 0;
+  const eb = $("nav-err-badge");
+  eb.textContent = String(alertCnt);
+  eb.classList.toggle("hidden", alertCnt === 0);
+}
+
+/* ===== VIEW 1: 我的需求 (ACTION-FIRST OUTER PAGE) ===== */
+function renderMyView(){
+  const items = [];
+  state.stories.forEach(s => (s.tracks||[]).forEach(t => { if(isMyTrack(t)) items.push({ s, t }); }));
+  const needMe    = items.filter(x => x.t.status !== "cancelled" && (!!x.t.pending_gate || x.t.status === "blocked"));
+  const running   = items.filter(x => x.t.status === "active" && !x.t.pending_gate);
+  const completed = items.filter(x => x.t.status === "completed");
+  const cancelled = items.filter(x => x.t.status === "cancelled");
+
+  const rowHtml = ({ s, t }, mode) => {
+    const sm = statusMeta(t);
+    const repo = (t.change_repos||[]).length ? t.change_repos.join(", ") : "";
+    const btnCls = mode === "warn" ? (t.status === "blocked" ? "btn btn-err-solid" : "btn btn-pri") : "btn";
+    const btnLbl = t.status === "blocked" ? "去处理" : (t.pending_gate ? "去确认 →" : "查看详情");
+    const targetTab = (t.pending_gate || t.status === "blocked") ? "confirm" : "overview";
+    return `<div class="row-card ${mode==='warn'?'warn':(t.status==='cancelled'?'muted':'')}" onclick="openDetail('${esc(t.track_id)}','overview')">
+      <div class="row-main">
+        <div class="row-top">
+          <span class="badge ${sm.cls}"><span class="dot" style="background:${sm.dot}"></span>${esc(sm.label)}</span>
+          <span class="badge badge-sq">${sideLabel(t)}</span>
+          <span class="mono" style="color:var(--sub)">${esc(s.story_key)}</span>
+          ${t.rework_count ? `<span class="badge b-warn">返工 ${t.rework_count}</span>` : ""}
+        </div>
+        <div class="row-title">${esc(s.title)}</div>
+        <div class="row-meta">
+          <span>${esc(srcText(s))}</span><span>·</span><span>更新于 ${esc(fmtShortTs(s.updated_at))}</span>
+          ${repo ? `<span>·</span><span class="mono">${esc(repo)}</span>` : ""}
+        </div>
+      </div>
+      ${renderMiniProgress(t)}
+      <div class="row-right">
+        <div class="row-cost"><div class="row-cost-val tnum">${fmtTok(t.total_tokens)} tok</div><div class="row-cost-lbl">累计消耗</div></div>
+        <button class="${btnCls}" onclick="event.stopPropagation();openDetail('${esc(t.track_id)}','${targetTab}')">${btnLbl}</button>
+      </div>
+    </div>`;
+  };
+  const section = (id, title, color, list, mode, emptyTxt) => `
+    <div id="${id}" class="grp">
+      <div class="grp-hdr"><span class="dot-lg" style="background:${color}"></span><span>${title}</span><span class="badge tnum">${list.length}</span></div>
+      ${list.length ? `<div style="display:flex;flex-direction:column;gap:10px">${list.map(x => rowHtml(x, mode)).join("")}</div>`
+        : `<div class="empty">${emptyTxt}</div>`}
+    </div>`;
+
+  $("view-my").innerHTML = `
+    <div class="kpi-3">
+      <button class="kpi clickable" onclick="document.getElementById('grp-need')?.scrollIntoView({behavior:'smooth'})">
+        <div class="kpi-lbl">等你处理</div>
+        <div class="kpi-val tnum" style="color:${needMe.length?'var(--warn)':'var(--fg)'}">${needMe.length}</div>
+      </button>
+      <button class="kpi clickable" onclick="document.getElementById('grp-run')?.scrollIntoView({behavior:'smooth'})">
+        <div class="kpi-lbl">AI 执行中</div>
+        <div class="kpi-val tnum">${running.length}</div>
+      </button>
+      <div class="kpi">
+        <div class="kpi-lbl">已完成</div>
+        <div class="kpi-val tnum">${completed.length}</div>
+      </div>
+    </div>
+    ${section("grp-need", "需要你处理", "var(--warn)", needMe, "warn", "当前没有等你拍板的需求")}
+    ${section("grp-run", "AI 正在推进", "var(--pri)", running, "normal", "当前没有后台运行中的需求")}
+    ${completed.length ? section("grp-done", "已完成", "var(--ok)", completed, "normal", "") : ""}
+    ${cancelled.length ? `
+      <div style="padding-top:10px;border-top:1px solid var(--bd-soft);display:flex;flex-direction:column;gap:10px">
+        <button class="btn-link" onclick="state.showCancelledMy=!state.showCancelledMy;renderMyView()">
+          <span class="chev ${state.showCancelledMy?'open':''}">›</span>
+          <span>已作废的需求（${cancelled.length} 条 · 默认收起不打扰）</span>
+        </button>
+        ${state.showCancelledMy ? `<div style="display:flex;flex-direction:column;gap:8px">${cancelled.map(x => rowHtml(x, "normal")).join("")}</div>` : ""}
+      </div>` : ""}
+  `;
+}
+
+/* ===== VIEW 2: 团队看板 ===== */
+function renderTeamView(){
+  const owners = new Map();
+  state.stories.forEach(s => (s.tracks||[]).forEach(t => { if(t.owner_username) owners.set(t.owner_username, t.owner_display_name||t.owner_username); }));
+  const q = state.teamSearch.trim().toLowerCase();
+  const filtered = state.stories.filter(s => {
+    if(!state.showCancelledTeam && s.status === "cancelled") return false;
+    const tracks = s.tracks || [];
+    if(!tracks.some(t => (state.teamSide==="all" || sideKey(t)===state.teamSide) && (state.teamOwner==="all" || t.owner_username===state.teamOwner))) return false;
+    if(q){
+      const hay = (s.story_key+" "+s.title+" "+tracks.map(t => (t.change_repos||[]).join(" ")+" "+(t.owner_display_name||"")).join(" ")).toLowerCase();
+      if(!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const toolbar = `<div class="toolbar">
+    <div class="tb-left">
+      <input id="team-search" class="input" style="min-width:190px;max-width:280px;flex:1" value="${esc(state.teamSearch)}" placeholder="搜索需求标题、单号、仓库…" oninput="state.teamSearch=this.value;renderTeamViewKeepFocus()">
+      <select onchange="state.teamSide=this.value;renderTeamView()">
+        <option value="all" ${state.teamSide==="all"?"selected":""}>全部端</option>
+        <option value="backend" ${state.teamSide==="backend"?"selected":""}>仅后端</option>
+        <option value="frontend" ${state.teamSide==="frontend"?"selected":""}>仅前端</option>
+      </select>
+      <select onchange="state.teamOwner=this.value;renderTeamView()">
+        <option value="all" ${state.teamOwner==="all"?"selected":""}>全部成员</option>
+        ${[...owners.entries()].map(([u,d]) => `<option value="${esc(u)}" ${state.teamOwner===u?"selected":""}>${esc(d)}</option>`).join("")}
+      </select>
+      <label class="chk" style="margin-left:4px"><input type="checkbox" ${state.showCancelledTeam?"checked":""} onchange="state.showCancelledTeam=this.checked;renderTeamView()"> 显示已作废</label>
+    </div>
+    <div class="seg">
+      <button class="pill ${state.teamLayout==="kanban"?"active":""}" onclick="state.teamLayout='kanban';renderTeamView()">按阶段泳道</button>
+      <button class="pill ${state.teamLayout==="list"?"active":""}" onclick="state.teamLayout='list';renderTeamView()">按需求分组</button>
+    </div>
+  </div>`;
+
+  if(state.teamLayout === "kanban"){
+    const cols = [
+      { lbl: "需求提取",   fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 0 },
+      { lbl: "范围确认",   fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 1 },
+      { lbl: "方案设计",   fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 2 },
+      { lbl: "编码自检",   fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 3 },
+      { lbl: "评审与交付", fn: t => (STAGE_TO_STEP[t.current_stage]??0) >= 4 }
+    ];
+    const html = cols.map(c => {
+      const cards = [];
+      filtered.forEach(s => (s.tracks||[]).forEach(t => {
+        if(!state.showCancelledTeam && t.status==="cancelled") return;
+        if((state.teamSide==="all" || sideKey(t)===state.teamSide) && (state.teamOwner==="all" || t.owner_username===state.teamOwner) && c.fn(t)) cards.push({ s, t });
+      }));
+      return `<div class="kcol">
+        <div class="kcol-hdr"><span>${c.lbl}</span><span class="badge tnum">${cards.length}</span></div>
+        ${cards.length ? cards.map(({ s, t }) => {
+          const sm = statusMeta(t);
+          return `<div class="kcard" onclick="openDetail('${esc(t.track_id)}','overview')">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+              <span class="mono" style="color:var(--sub)">${esc(s.story_key)}</span>
+              <span class="badge badge-sq">${sideLabel(t)}</span>
+            </div>
+            <div style="font-size:12px;font-weight:600;line-height:1.4">${esc(s.title)}</div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <span class="badge ${sm.cls}">${esc(sm.label)}</span>
+              ${t.contract_drift_pending ? `<span class="badge b-warn">接口待对齐</span>` : ""}
+            </div>
+            <div class="kcard-foot"><span>${esc(t.owner_display_name||t.owner_username)}</span><span class="tnum">${fmtTok(t.total_tokens)}</span></div>
+          </div>`;
+        }).join("") : `<div style="text-align:center;color:var(--sub);font-size:12px;padding:28px 0;opacity:.6">暂无</div>`}
+      </div>`;
+    }).join("");
+    $("view-team").innerHTML = `${toolbar}<div class="kanban">${html}</div>`;
+    return;
+  }
+
+  $("view-team").innerHTML = `${toolbar}` + (filtered.length ? filtered.map(s => `
+    <div class="sgroup">
+      <div class="sgroup-hdr">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <span class="mono" style="font-weight:700;color:var(--pri)">${esc(s.story_key)}</span>
+          <span style="font-size:14px;font-weight:600">${esc(s.title)}</span>
+          ${s.status==="cancelled" ? `<span class="badge">已作废</span>` : ""}
+        </div>
+        <span style="font-size:12px;color:var(--sub)">${esc(srcText(s))} · ${esc(fmtShortTs(s.updated_at))}</span>
+      </div>
+      ${(s.tracks||[]).filter(t => (state.showCancelledTeam || t.status!=="cancelled") && (state.teamSide==="all" || sideKey(t)===state.teamSide) && (state.teamOwner==="all" || t.owner_username===state.teamOwner)).map(t => {
+        const sm = statusMeta(t);
+        return `<div class="sgroup-row" onclick="openDetail('${esc(t.track_id)}','overview')">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:0">
+            <span class="badge badge-sq">${sideLabel(t)}</span>
+            <span style="font-weight:500">${esc(t.owner_display_name||t.owner_username)}</span>
+            <span class="badge ${sm.cls}">${esc(sm.label)}</span>
+            ${t.contract_drift_pending ? `<span class="badge b-warn">接口变更待对齐</span>` : ""}
+          </div>
+          ${renderMiniProgress(t)}
+          <div style="display:flex;align-items:center;gap:14px;flex-shrink:0">
+            <span class="tnum" style="color:var(--sub)">${fmtTok(t.total_tokens)} tok</span>
+            <span style="color:var(--pri);font-weight:500">查看 →</span>
+          </div>
+        </div>`;
+      }).join("")}
+    </div>`).join("") : `<div class="empty">无匹配需求</div>`);
+}
+function renderTeamViewKeepFocus(){
+  const pos = document.activeElement?.selectionStart ?? state.teamSearch.length;
+  renderTeamView();
+  const inp = $("team-search");
+  if(inp){ inp.focus(); inp.setSelectionRange(pos, pos); }
+}
+
+/* ===== VIEW 3: FULL-WORKSPACE REQUIREMENT DETAIL ===== */
+async function openDetail(trackId, tab="overview"){
+  const found = findTrack(trackId); if(!found) return;
+  state.selectedTrackId = trackId;
+  state.detailTab = tab;
+  state.selectedArtifactIdx = 0;
+  state.traceData = null;
+  state.artifactsData = null;
+  switchView("detail");
+  await reloadDetail();
+}
+async function reloadDetail(){
+  if(!state.selectedTrackId) return;
+  const found = findTrack(state.selectedTrackId); if(!found) return;
+  const { story, track } = found;
+  const [trRes, artRes] = await Promise.all([
+    api(`/api/v1/tracks/${track.track_id}/trace`),
+    api(`/api/v1/stories/${story.story_id}/artifacts/latest?track_id=${track.track_id}`)
+  ]);
+  if(trRes.ok) state.traceData = trRes.data;
+  if(artRes.ok) state.artifactsData = artRes.data || [];
+  if(state.view === "detail") renderDetailView();
+}
+function setDetailTab(tab){
+  state.detailTab = tab;
+  renderDetailView();
+}
+function renderMiniBar(inT, outT, cacheT){
+  const sum = Math.max(1, (inT||0) + (outT||0) + (cacheT||0));
+  return `<div class="mini-bar">
+    <div style="width:${((inT||0)/sum)*100}%;background:var(--c1)" title="输入 ${Number(inT||0).toLocaleString()}"></div>
+    <div style="width:${((outT||0)/sum)*100}%;background:var(--c2)" title="输出 ${Number(outT||0).toLocaleString()}"></div>
+    <div style="width:${((cacheT||0)/sum)*100}%;background:var(--c3)" title="缓存命中 ${Number(cacheT||0).toLocaleString()}"></div>
+  </div>`;
+}
+function renderDetailView(){
+  const root = $("view-detail");
+  const found = findTrack(state.selectedTrackId);
+  if(!found){
+    root.innerHTML = `<div class="empty">未找到该需求，请返回列表。</div>`; return;
+  }
+  const { story: s, track: t } = found;
+  const sm = statusMeta(t);
+  const curStep = STAGE_TO_STEP[t.current_stage] ?? 0;
+  const isDone = t.status === "completed";
+  const isCancel = t.status === "cancelled";
+
+  // 5-Step Journey
+  const journey = STEPS.map((st, idx) => {
+    const done = isDone || idx < curStep;
+    const cur = !isDone && !isCancel && idx === curStep;
+    const isWarn = cur && !!t.pending_gate;
+    const isErr = cur && t.status === "blocked";
+    const cCls = done ? "done" : (isErr ? "err" : (isWarn ? "warn" : (cur ? "cur" : "")));
+    const sub = done ? "已完成" : (cur ? (isErr ? "已暂停" : (isWarn ? "等你处理" : "进行中")) : st.owner);
+    const line = idx < STEPS.length - 1 ? `<div class="jline ${done ? 'done' : ''}"></div>` : "";
+    return `<div class="jstep"><div class="jnode">
+      <div class="jcircle ${cCls} tnum">${done ? "✓" : idx + 1}</div>
+      <div><div class="jlbl ${done||cur?'on':''}">${st.label}</div><div class="jsub">${sub}</div></div>
+    </div>${line}</div>`;
+  }).join("");
+
+  // Hero Callout
+  let callout = "";
+  const allowed = canMutateTrack(t);
+  if(t.status === "blocked"){
+    callout = `<div class="callout err">
+      <div><div class="callout-title" style="color:var(--err)">任务已自动暂停，等你排查</div><div class="callout-desc">${esc(t.blocked_reason || "连续失败达到上限，已暂停保护。")}</div></div>
+      ${allowed ? `<button class="btn btn-err-solid" onclick="setDetailTab('confirm')">去处理</button>` : ""}
+    </div>`;
+  } else if(t.pending_gate && state.detailTab !== "confirm"){
+    const pg = t.pending_gate;
+    const qs = Array.isArray((pg.payload||{}).open_questions) ? pg.payload.open_questions : [];
+    const openCnt = qs.filter(x => !String(x).includes("已关闭")).length;
+    callout = `<div class="callout warn">
+      <div style="min-width:0;flex:1">
+        <div class="callout-title">现在轮到你：${esc(GATE_LABELS[pg.gate_type] || "确认当前结果")}</div>
+        <div class="callout-desc">AI 已完成当前阶段工作并停在此处等你拍板——确认前不会擅自修改或进入下一步${openCnt ? `（含 ${openCnt} 条待核对问题）` : ""}。</div>
+      </div>
+      ${allowed ? `<button class="btn btn-pri" onclick="setDetailTab('confirm')">开始确认 →</button>` : `<span class="badge">仅负责人或管理员可确认</span>`}
+    </div>`;
+  } else if(t.status === "completed"){
+    callout = `<div class="callout ok">
+      <div class="callout-title" style="color:var(--ok)">已完成全部 5 个阶段并交付</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">${(t.mr_links||[]).map(mr => `<a class="btn btn-sm" href="${esc(mr.url)}" target="_blank">PR #${esc(mr.mr_iid)}</a>`).join("")}</div>
+    </div>`;
+  } else if(t.status === "cancelled"){
+    callout = `<div class="callout" style="background:var(--content)"><div class="callout-desc" style="margin:0">该需求已作废取消，以下仅保留历史记录供回溯。</div></div>`;
+  }
+
+  // Left Tabs Body
+  const tr = state.traceData;
+  const arts = state.artifactsData || [];
+  let leftHtml = "";
+
+  if(state.detailTab === "overview"){
+    const pgPayload = (t.pending_gate && t.pending_gate.payload) || {};
+    const pts = parseSummaryPoints(pgPayload.requirement_summary);
+    const eventsOnly = tr ? (tr.timeline||[]).filter(it => it.kind === "event") : [];
+    const toolCalls = tr ? (tr.timeline||[]).filter(it => it.kind === "tool_call") : [];
+
+    const summaryBlock = pts.length ? `
+      <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:18px;border-bottom:1px solid var(--bd-soft)">
+        <div style="font-size:12px;font-weight:600;color:var(--sub)">AI 整理的需求要点</div>
+        <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px;font-size:12px;line-height:1.6">
+          ${pts.map(p => `<li>${esc(p)}</li>`).join("")}
+        </ul>
+      </div>` : "";
+
+    const mileBlock = !tr ? `<div class="empty">正在加载进展记录…</div>`
+      : (eventsOnly.length ? `<div class="tl-list">${eventsOnly.map((ev, i) => {
+          const h = formatEventHuman(ev);
+          const line = i < eventsOnly.length - 1 ? `<div class="tl-line"></div>` : "";
+          return `<div class="tl-row">
+            <div class="tl-rail"><div class="tl-dot ${h.cls}"></div>${line}</div>
+            <div class="tl-content">
+              <div class="tl-top"><span class="tl-title">${esc(h.title)}</span><span class="mono tnum" style="color:var(--sub)">${fmtShortTs(ev.ts)}</span></div>
+              ${h.desc ? `<div class="tl-desc">${esc(h.desc)}</div>` : ""}
+            </div>
+          </div>`;
+        }).join("")}</div>` : `<div class="empty">暂无关键进展记录</div>`);
+
+    const dbgBlock = toolCalls.length ? `<details class="dbg">
+      <summary><span><span class="chev">›</span> 底层工具调用日志（仅排查平台问题用 · ${toolCalls.length} 条）</span><span class="mono">默认折叠</span></summary>
+      <div style="display:flex;flex-direction:column;gap:4px;max-height:300px;overflow:auto">
+        ${toolCalls.map(it => `<div class="dbg-row">
+          <span><b style="color:var(--fg)">${esc(it.title)}</b> · ${esc(ROLE_LABELS[it.actor]||it.actor)}${it.error_code ? ` · <span style="color:var(--err)">${esc(it.error_code)}</span>` : ""}${it.duration_ms!=null ? ` · ${it.duration_ms}ms` : ""}</span>
+          <span class="tnum">${fmtTs(it.ts).slice(11)}</span>
+        </div>`).join("")}
+      </div>
+    </details>` : "";
+
+    leftHtml = `${summaryBlock}<div style="display:flex;flex-direction:column;gap:12px"><div style="font-size:12px;font-weight:600;color:var(--sub)">关键进展</div>${mileBlock}</div>${dbgBlock}`;
+  } else if(state.detailTab === "confirm"){
+    if(t.status === "blocked"){
+      leftHtml = `<div style="display:flex;flex-direction:column;gap:14px">
+        <div class="callout err" style="padding:14px 16px"><div><div class="callout-title" style="color:var(--err)">已自动暂停</div><div class="callout-desc">${esc(t.blocked_reason || "连续失败达到上限")}</div></div></div>
+        ${allowed ? `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between">
+          <button class="btn btn-ok" onclick="submitResetBreaker()">解除暂停并恢复</button>
+          <button class="btn btn-err-ghost" onclick="submitCancelStory()">作废该需求</button>
+        </div>` : `<div class="empty">仅负责人 ${esc(t.owner_display_name||"")} 或管理员可操作。</div>`}
+      </div>`;
+    } else if(t.pending_gate){
+      const pg = t.pending_gate;
+      if(!allowed){
+        leftHtml = `<div class="empty">该需求归属 <b>${esc(t.owner_display_name||t.owner_username)}</b>，仅负责人或管理员可执行确认。</div>`;
+      } else {
+        const isScope = pg.gate_type === "confirm_design_scope";
+        const isCode = pg.gate_type === "confirm_code";
+        const payload = pg.payload || {};
+        const reviewPassed = String(payload.review_conclusion || "") === "评审通过";
+        const defaultRepos = (payload.change_repos || t.change_repos || []).join(", ");
+        const defaultNotes = String(payload.scope_notes || "");
+        const qs = Array.isArray(payload.open_questions) ? payload.open_questions : [];
+        leftHtml = `<div style="display:flex;flex-direction:column;gap:18px">
+          <div class="callout warn" style="padding:13px 16px">
+            <div><div class="callout-title">${esc(GATE_LABELS[pg.gate_type] || "待确认")}</div>
+            <div class="callout-desc">确认通过后，流程将自动推进至下一阶段。</div></div>
+          </div>
+          ${isScope ? `
+            <div><label class="field-lbl" for="cf-repos">1. 这次准备修改哪个仓库？（必填，英文逗号分隔）</label>
+              <input id="cf-repos" class="input mono" style="width:100%" value="${esc(defaultRepos)}" placeholder="例如：project_back_sh_born"></div>
+            <div><label class="field-lbl" for="cf-notes">2. 本端范围裁剪与补充口径（不会改动原始 req.md）</label>
+              <textarea id="cf-notes" rows="4" placeholder="例如：公告不改、只做提交拦截、人社失败返回 null…">${esc(defaultNotes)}</textarea></div>
+          ` : `<div><label class="field-lbl" for="cf-notes">确认说明 / 退回或微调意见</label>
+            <textarea id="cf-notes" rows="4" placeholder="退回或微调时必须填写具体意见…"></textarea></div>`}
+          ${qs.length ? `<div style="display:flex;flex-direction:column;gap:8px">
+            <div style="font-size:12px;font-weight:600">3. AI 标记的待确认问题（${qs.filter(q => !String(q).includes("已关闭")).length} 条未闭环）</div>
+            <div class="q-list">${qs.map(q => {
+              const sQ = String(q);
+              const m = sQ.match(/^(Q-\d+)\s*(.*)$/i);
+              const code = m ? m[1] : "•";
+              const body = m ? m[2] : sQ;
+              const resolved = sQ.includes("已关闭");
+              return `<div class="q-item ${resolved?'done':''}"><span class="badge badge-sq ${resolved?'b-ok':'b-warn'} mono">${esc(code)}</span><span>${esc(body)}</span></div>`;
+            }).join("")}</div>
+          </div>` : ""}
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:14px;border-top:1px solid var(--bd-soft)">
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-pri" onclick="submitGateDecision('approve')">✓ ${isScope ? "确认通过，进入方案设计" : "确认通过"}</button>
+              ${isCode && reviewPassed ? `<button class="btn" onclick="submitGateDecision('tweak')">轻量微调（免重评）</button>` : ""}
+              <button class="btn" onclick="submitGateDecision('reject')">${isScope ? "退回重新提取" : "退回修改"}</button>
+            </div>
+            <button class="btn btn-err-ghost" onclick="submitCancelStory()">作废该需求</button>
+          </div>
+        </div>`;
+      }
+    } else {
+      const gates = (tr && tr.gates) || [];
+      leftHtml = gates.length ? `<div class="table-wrap"><table><thead><tr><th>确认节点</th><th>结果</th><th>渠道</th><th class="num">等待</th><th>意见</th></tr></thead><tbody>
+        ${gates.map(g => `<tr><td>${esc(GATE_SHORT[g.gate_type]||g.gate_type)}</td><td><span class="badge ${g.decision==="approve"?"b-ok":(g.decision==="reject"?"b-err":"b-warn")}">${esc(DECISION_LABELS[g.decision]||g.decision||g.status)}</span></td><td>${g.channel==="web"?"网页端":(g.channel==="terminal"?"终端":esc(g.channel||"-"))}</td><td class="num tnum">${fmtDur(g.wait_ms)}</td><td style="color:var(--sub)">${esc(g.comment||g.summary||"-")}</td></tr>`).join("")}
+      </tbody></table></div>` : `<div class="empty">当前没有待你确认的事项。</div>`;
+    }
+  } else if(state.detailTab === "artifacts"){
+    if(!arts.length){
+      leftHtml = `<div class="empty">暂无已同步的文档产物。</div>`;
+    } else {
+      const idx = Math.min(state.selectedArtifactIdx, arts.length - 1);
+      const curArt = arts[idx];
+      const curMeta = artifactMeta(curArt, s);
+      leftHtml = `<div class="art-grid">
+        <div class="span-4" style="display:flex;flex-direction:column;gap:8px">
+          ${arts.map((a, i) => {
+            const am = artifactMeta(a, s);
+            return `<button class="art-item ${i===idx?'active':''}" onclick="state.selectedArtifactIdx=${i};renderDetailView()">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                <span class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(am.name)}</span>
+                <span class="badge badge-sq ${am.cls}">${esc(am.badge)}</span>
+              </div>
+              <div style="font-size:12px;color:var(--sub)">${esc(am.label)}</div>
+            </button>`;
+          }).join("")}
+        </div>
+        <div class="span-8 art-view">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid var(--bd)">
+            <span class="mono" style="font-weight:600">${esc(curArt.rel_path)}</span>
+            <span class="badge ${curMeta.cls}">${esc(curMeta.badge)} · v${curArt.version}</span>
+          </div>
+          <pre class="doc">${esc(curArt.content_text)}</pre>
+        </div>
+      </div>`;
+    }
+  } else {
+    const fs = (tr && tr.findings) || [];
+    leftHtml = fs.length ? `<div class="table-wrap"><table><thead><tr><th>规则</th><th>状态</th><th>位置</th><th>说明 / 豁免理由</th></tr></thead><tbody>
+      ${fs.map(f => `<tr><td class="mono">${esc(f.rule_code)}</td><td><span class="badge ${f.status==="exempted"?"b-warn":(f.status==="fixed"?"b-ok":"b-err")}">${f.status==="exempted"?"已豁免":(f.status==="fixed"?"已修复":"待修复")}</span></td><td class="mono" style="color:var(--sub)">${esc(f.file_path)}:${f.line_no||"-"}</td><td>${esc(f.exemption_reason||f.message)}</td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="empty">进入「编码自检」阶段后，这里会自动展示代码规范扫描结果。</div>`;
+  }
+
+  // Right Sticky Rail
+  const allRuns = (tr && tr.runs) || [];
+  const subRuns = allRuns.filter(r => r.role !== "orchestrator");
+  const orchRuns = allRuns.filter(r => r.role === "orchestrator");
+  const subTot = subRuns.reduce((a, r) => a + (r.total_tokens||0), 0);
+  const subIn = subRuns.reduce((a, r) => a + (r.input_tokens||0), 0);
+  const subOut = subRuns.reduce((a, r) => a + (r.output_tokens||0), 0);
+  const subCache = subRuns.reduce((a, r) => a + (r.cached_tokens||0), 0);
+  const orchTot = orchRuns.reduce((a, r) => a + (r.total_tokens||0), 0);
+  const orchIn = orchRuns.reduce((a, r) => a + (r.input_tokens||0), 0);
+  const orchOut = orchRuns.reduce((a, r) => a + (r.output_tokens||0), 0);
+  const orchCache = orchRuns.reduce((a, r) => a + (r.cached_tokens||0), 0);
+  const grandTot = tr ? (subTot + orchTot) : (t.total_tokens || 0);
+  const orchModel = orchRuns.length ? orchRuns[orchRuns.length - 1].model_name : "";
+  const orchHit = orchTot > 0 ? Math.round((orchCache / orchTot) * 100) : 0;
+
+  const tabs = [
+    { k: "overview",  lbl: "进展总览" },
+    { k: "confirm",   lbl: t.pending_gate ? "确认范围" : (t.status==="blocked"?"暂停处理":"确认记录"), dot: !!t.pending_gate || t.status==="blocked" },
+    { k: "artifacts", lbl: `文档与产物${arts.length ? ` (${arts.length})` : ""}` },
+    { k: "findings",  lbl: "规范检查" }
+  ];
+
+  root.innerHTML = `
+    <div class="detail-head">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="badge ${sm.cls}"><span class="dot" style="background:${sm.dot}"></span>${esc(sm.label)}</span>
+        <span class="badge badge-sq">${sideLabel(t)}</span>
+        <span style="font-size:12px;color:var(--sub)">${esc(srcText(s))}</span>
+      </div>
+      <h2 class="detail-title">${esc(s.title)}</h2>
+    </div>
+
+    <div class="journey-card"><div class="journey">${journey}</div></div>
+    ${callout}
+
+    <div class="detail-grid">
+      <div class="span-8 detail-main">
+        <div class="tabs">
+          ${tabs.map(tb => `<button class="tab-btn ${state.detailTab===tb.k?'active':''}" onclick="setDetailTab('${tb.k}')">
+            <span>${tb.lbl}</span>${tb.dot ? `<span class="dot" style="background:${t.status==='blocked'?'var(--err)':'var(--warn)'}"></span>` : ""}
+          </button>`).join("")}
+        </div>
+        <div class="tab-body">${leftHtml}</div>
+      </div>
+
+      <div class="span-4 rail">
+        <div class="card" style="display:flex;flex-direction:column;gap:12px">
+          <div style="font-size:12px;font-weight:600;color:var(--fg)">基本信息</div>
+          <div class="kv-row"><span class="kv-k">负责人</span><span class="kv-v" style="font-weight:500">${esc(t.owner_display_name||t.owner_username)}</span></div>
+          <div class="kv-row"><span class="kv-k">交付端</span><span class="kv-v">${sideLabel(t)}（${esc(t.stack_profile||"-")}）</span></div>
+          <div class="kv-row"><span class="kv-k">拟改仓库</span><span class="kv-v mono">${(t.change_repos||[]).length ? esc(t.change_repos.join(", ")) : `<span style="color:var(--warn)">待确认指定</span>`}</span></div>
+          <div class="kv-row"><span class="kv-k">需求来源</span><span class="kv-v">${esc(srcText(s))}</span></div>
+          <div class="kv-row"><span class="kv-k">最近更新</span><span class="kv-v tnum">${esc(fmtShortTs(s.updated_at))}</span></div>
+          ${(t.mr_links||[]).length ? `<div class="kv-row"><span class="kv-k">代码合并</span><span class="kv-v">${t.mr_links.map(mr => `<a href="${esc(mr.url)}" target="_blank" style="color:var(--pri)">PR #${esc(mr.mr_iid)}</a>`).join(" · ")}</span></div>` : ""}
+        </div>
+
+        <div class="card" style="display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
+            <span style="font-size:12px;font-weight:600">AI 消耗明细</span>
+            <span class="tnum" style="font-size:16px;font-weight:700">${fmtTok(grandTot)} tok</span>
+          </div>
+          ${!tr ? `<div style="font-size:12px;color:var(--sub)">加载中…</div>` : `
+            <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--bd-soft)">
+              <div style="display:flex;justify-content:space-between;font-size:12px">
+                <span style="font-weight:500">具体干活（子任务 · ${subRuns.length} 次）</span>
+                <span class="tnum" style="font-weight:600">${fmtTok(subTot)}</span>
+              </div>
+              ${subRuns.length ? renderMiniBar(subIn, subOut, subCache) : ""}
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--sub)">
+                ${subRuns.map(r => `<div style="display:flex;justify-content:space-between;gap:8px">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ROLE_LABELS[r.role]||r.role)}</span>
+                  <span class="tnum" style="flex-shrink:0">${fmtTok(r.total_tokens)} · ${fmtDur(r.duration_ms)}</span>
+                </div>`).join("") || `<span>暂无子任务执行</span>`}
+              </div>
+            </div>
+            ${orchRuns.length ? `
+              <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--bd-soft)">
+                <div style="display:flex;justify-content:space-between;font-size:12px">
+                  <span style="font-weight:500">总指挥调度（主对话累计）</span>
+                  <span class="tnum" style="font-weight:600">${fmtTok(orchTot)}</span>
+                </div>
+                ${renderMiniBar(orchIn, orchOut, orchCache)}
+                <div style="font-size:12px;color:var(--sub);line-height:1.5">主对话全程累计（${esc(orchModel.split("/").pop() || orchModel)}），缓存命中约 ${orchHit}%。</div>
+              </div>` : ""}
+            <div class="legend">
+              <span><span class="lg-dot" style="background:var(--c1)"></span>输入</span>
+              <span><span class="lg-dot" style="background:var(--c2)"></span>输出</span>
+              <span><span class="lg-dot" style="background:var(--c3)"></span>缓存命中</span>
+            </div>
+          `}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+/* ===== CONFIRMATION ACTIONS ===== */
+async function submitGateDecision(decision){
+  const found = findTrack(state.selectedTrackId);
+  if(!found || !found.track.pending_gate) return;
+  const pg = found.track.pending_gate;
+  const notes = ($("cf-notes")?.value || "").trim();
+  if((decision === "reject" || decision === "tweak") && !notes){
+    toast("退回或微调时必须填写具体意见", "err"); return;
+  }
+  const options = {};
+  if(pg.gate_type === "confirm_design_scope" && decision === "approve"){
+    const repos = ($("cf-repos")?.value || "").split(",").map(s => s.trim()).filter(Boolean);
+    if(!repos.length){ toast("请至少填写 1 个拟修改仓库名", "err"); return; }
+    options.change_repos = repos;
+    if(notes) options.scope_notes = notes;
+  }
+  const r = await api(`/api/v1/gates/${pg.gate_id}/confirm`, {
+    method: "POST",
+    body: JSON.stringify({ decision, payload_sha256: pg.payload_sha256, comment: notes || null, channel: "web", options })
+  });
+  if(!r.ok){ toast("操作失败：" + r.message, "err"); return; }
+  toast(`已推进至 ${STAGE_TEXT[r.data.next_stage] || r.data.next_stage}`, "ok");
+  state.detailTab = "overview";
+  await refreshAll(false);
+  await reloadDetail();
+}
+async function submitResetBreaker(){
+  const found = findTrack(state.selectedTrackId); if(!found) return;
+  const t = found.track;
+  const r = await api(`/api/v1/tracks/${t.track_id}/user-events`, {
+    method: "POST",
+    body: JSON.stringify({ expected_version: t.version, action: "reset_circuit_breaker", payload: { reason: "网页端人工确认解除暂停" } })
+  });
+  if(!r.ok){ toast("解除失败：" + r.message, "err"); return; }
+  toast("已解除暂停并恢复", "ok");
+  state.detailTab = "overview";
+  await refreshAll(false);
+  await reloadDetail();
+}
+async function submitCancelStory(){
+  const found = findTrack(state.selectedTrackId); if(!found) return;
+  const { story, track } = found;
+  if(!confirm(`确认作废需求 ${story.story_key} 吗？`)) return;
+  const r = await api(`/api/v1/tracks/${track.track_id}/user-events`, {
+    method: "POST",
+    body: JSON.stringify({ expected_version: track.version, action: "cancel_story", payload: { reason: "网页端人工取消" } })
+  });
+  if(!r.ok){ toast("作废失败：" + r.message, "err"); return; }
+  toast(`需求 ${story.story_key} 已作废`, "ok");
+  await refreshAll(false);
+  switchView(state.prevView || "my");
+}
+
+/* ===== ANALYTICS (EFFICIENCY & MONITOR) ===== */
 function setToolSort(s){ state.toolSort = s; document.querySelectorAll("[data-sort]").forEach(p => p.classList.toggle("active", p.dataset.sort===s)); renderMonitor(); }
 function clearErrFilter(){ state.errFilter = null; renderMonitor(); }
 function toggleErrFilter(code){ state.errFilter = state.errFilter===code ? null : code; renderMonitor(); }
@@ -828,121 +1563,10 @@ async function loadMetricsOnly(){
   const r = await api("/api/v1/metrics/overview" + metricsQS());
   if(r.ok){
     state.metrics = r.data; updateNavBadges();
-    if(state.view==="efficiency") renderEfficiency();
-    if(state.view==="monitor") renderMonitor();
+    if(state.view === "efficiency") renderEfficiency();
+    if(state.view === "monitor") renderMonitor();
   }
 }
-
-function updateNavBadges(){
-  const myName = state.me ? state.me.username : "";
-  const myStories = state.stories.filter(s => (s.tracks||[]).some(t => !myName || t.owner_username===myName || !t.owner_username));
-  const myPending = myStories.flatMap(s => s.tracks||[]).filter(t => !!t.pending_gate).length;
-  const mb = $("nav-my-badge");
-  if(myPending > 0){ mb.textContent = `${myPending} 待确认`; mb.className = "badge b-warn tnum"; }
-  else { mb.textContent = String(myStories.length); mb.className = "badge tnum"; }
-  $("nav-team-badge").textContent = String(state.stories.length);
-  const alertCnt = state.metrics ? ((state.metrics.tool_error_count||0) + (state.metrics.stuck_runs||[]).length + (state.metrics.blocked_items||[]).length) : 0;
-  const eb = $("nav-err-badge");
-  eb.textContent = String(alertCnt);
-  eb.classList.toggle("hidden", alertCnt === 0);
-}
-function populateOwnerFilter(){
-  const sel = $("owner-filter"), prev = sel.value || "all", names = new Map();
-  state.stories.forEach(s => (s.tracks||[]).forEach(t => { if(t.owner_username) names.set(t.owner_username, t.owner_display_name||t.owner_username); }));
-  sel.innerHTML = `<option value="all">全部成员</option>` + [...names.entries()].map(([u,d]) => `<option value="${esc(u)}">${esc(d)}</option>`).join("");
-  if([...names.keys()].includes(prev)) sel.value = prev;
-}
-function filteredStories(){
-  const q = ($("story-search").value||"").trim().toLowerCase();
-  const ownerVal = $("owner-filter").value || "all";
-  const myName = state.me ? state.me.username : "";
-  return state.stories.filter(s => {
-    const tracks = s.tracks || [];
-    if(state.view==="my" && myName && !tracks.some(t => t.owner_username===myName || !t.owner_username)) return false;
-    if(state.view==="team" && ownerVal!=="all" && !tracks.some(t => t.owner_username===ownerVal)) return false;
-    if(q){
-      const hay = (s.story_key+" "+s.title+" "+tracks.map(t => (t.change_repos||[]).join(" ")).join(" ")).toLowerCase();
-      if(!hay.includes(q)) return false;
-    }
-    if(state.filter==="all") return true;
-    if(state.filter==="pending_gate") return tracks.some(t => !!t.pending_gate);
-    if(state.filter==="cancelled") return s.status==="cancelled";
-    return tracks.some(t => t.status===state.filter);
-  });
-}
-
-function renderBoard(){
-  updateNavBadges();
-  $("owner-filter").classList.toggle("hidden", state.view!=="team");
-  const myName = state.me ? state.me.username : "";
-  const scopeStories = state.view==="my" ? state.stories.filter(s => (s.tracks||[]).some(t => !myName || t.owner_username===myName || !t.owner_username)) : state.stories;
-  const scopeTracks = scopeStories.flatMap(s => s.tracks||[]);
-  const pendingCnt = scopeTracks.filter(t => !!t.pending_gate).length;
-  const activeCnt = scopeTracks.filter(t => t.status==="active").length;
-  const blockedCnt = scopeTracks.filter(t => t.status==="blocked").length;
-  const m = state.metrics || {};
-
-  $("board-kpis").innerHTML = [
-    { lbl: state.view==="my"?"待我确认":"全队待确认", val: pendingCnt, sub: pendingCnt?"点击筛出待拍板需求":"全部确认已处理", c: pendingCnt?"var(--warn)":"var(--ok)", fn: "setFilter('pending_gate')" },
-    { lbl: state.view==="my"?"我的活跃流":"团队活跃流", val: activeCnt, sub: blockedCnt?`含 ${blockedCnt} 条熔断待排查`:"无熔断异常", c: "var(--pri)", fn: "setFilter('active')" },
-    { lbl: "累计 Token 消耗", val: fmtTok(m.total_tokens||0), sub: `缓存命中率 ${fmtPct(m.cache_hit_rate||0)}`, c: "var(--c2)", fn: "switchView('efficiency')" },
-    { lbl: "工具异常率", val: fmtPct(m.tool_error_rate||0), sub: `${m.tool_error_count||0} / ${m.total_tool_calls||0} 次调用`, c: (m.tool_error_count||0)?"var(--err)":"var(--ok)", fn: "switchView('monitor')" }
-  ].map(k => `<button class="kpi clickable" style="border-top:3px solid ${k.c}" onclick="${k.fn}"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val tnum">${k.val}</div><div class="kpi-sub">${k.sub}</div></button>`).join("");
-
-  const list = filteredStories(), box = $("board-list");
-  if(!list.length){ box.innerHTML = `<div class="empty">当前筛选条件下暂无需求。可在 OpenCode / Codex 中调用 <code>spechub</code> 发起。</div>`; return; }
-
-  if(state.layout==="kanban"){
-    box.innerHTML = `<div class="kanban">${STAGES.map(col => {
-      const items = [];
-      list.forEach(s => (s.tracks||[]).forEach(t => { if(col.stages.includes(t.current_stage)) items.push({ s, t }); }));
-      return `<div class="kcol"><div class="kcol-hdr"><span>${col.label}</span><span class="badge tnum">${items.length}</span></div>
-        ${items.length ? items.map(({ s, t }) => `<div class="kcard" onclick="openDrawer('${esc(t.track_id)}','${t.pending_gate && canMutateTrack(t)?"confirm":"trace"}')">
-          <div style="display:flex;justify-content:space-between;gap:6px"><span class="mono" style="font-weight:700">${esc(s.story_key)}</span><span class="badge">${esc(t.track_key)}</span></div>
-          <div style="font-weight:500">${esc(s.title)}</div>
-          <div style="display:flex;gap:4px;flex-wrap:wrap">${trackStatusBadge(t)}${t.contract_drift_pending?`<span class="badge b-warn">契约待对齐</span>`:""}</div>
-          <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--sub);padding-top:6px;border-top:1px solid var(--bd-soft)"><span>${esc(t.owner_display_name)}</span><span style="color:var(--pri)">详情 →</span></div>
-        </div>`).join("") : `<div style="text-align:center;color:var(--sub);font-size:12px;padding:24px 0;opacity:.65">暂无</div>`}
-      </div>`;
-    }).join("")}</div>`;
-    return;
-  }
-
-  box.innerHTML = list.map(s => {
-    const srcText = s.external_source==="zentao" && s.external_ref ? `禅道 #${s.external_ref}` : (s.external_source||"对话/文档");
-    return `<div class="story-card">
-      <div class="story-hdr">
-        <div style="min-width:0">
-          <div class="story-title-row"><span class="story-key">${esc(s.story_key)}</span><h3 class="story-title">${esc(s.title)}</h3>${s.status==="cancelled"?`<span class="badge">已作废</span>`:""}</div>
-          <div class="story-meta"><span>来源：${esc(srcText)}</span><span>·</span>
-            <span class="badge ${s.req_status==="confirmed"?"b-ok":"b-warn"}">${s.req_status==="confirmed"?"req.md 已锁定只读":"需求待确认"}</span>
-            <span class="badge ${s.api_contract_status==="published"?"b-ok":(s.api_contract_status==="draft_mock"?"b-pri":"")}">API 契约: ${esc(s.api_contract_status)}${s.api_contract_version?` v${s.api_contract_version}`:""}</span>
-          </div>
-        </div>
-        <div class="mono" style="color:var(--sub);flex-shrink:0">${fmtShortTs(s.updated_at)}</div>
-      </div>
-      ${(s.tracks||[]).map(t => `<div class="track-row">
-        <div class="track-info">
-          <div class="track-badges">
-            <span class="badge ${t.track_type==="frontend"?"b-pri":"b-ok"} mono">${esc(t.track_key)}</span>
-            ${trackStatusBadge(t)}
-            ${t.rework_count?`<span class="badge b-warn">返工 ${t.rework_count}</span>`:""}
-            ${t.contract_drift_pending?`<span class="badge b-warn">契约变更待前端对齐</span>`:""}
-          </div>
-          <div class="track-sub">${esc(t.owner_display_name)} · <span class="tnum">累计 ${fmtTok(t.total_tokens)} tok</span>${(t.change_repos||[]).length?` · <code>${esc(t.change_repos.join(", "))}</code>`:""}</div>
-        </div>
-        ${renderStepper(t.current_stage, t.status)}
-        <div class="track-acts">
-          ${(t.mr_links||[]).map(mr => `<a class="btn" href="${esc(mr.url)}" target="_blank">PR #${esc(mr.mr_iid)}</a>`).join("")}
-          ${t.pending_gate && canMutateTrack(t) ? `<button class="btn btn-pri" onclick="openDrawer('${esc(t.track_id)}','confirm')">去确认</button>` : ""}
-          ${t.status==="blocked" && canMutateTrack(t) ? `<button class="btn btn-err" onclick="openDrawer('${esc(t.track_id)}','confirm')">解除熔断</button>` : ""}
-          <button class="btn" onclick="openDrawer('${esc(t.track_id)}','trace')">查看详情</button>
-        </div>
-      </div>`).join("")}
-    </div>`;
-  }).join("");
-}
-
 function renderEfficiency(){
   const d = state.metrics; if(!d) return;
   const avgPerTrack = d.total_tracks ? Math.round((d.total_tokens||0) / d.total_tracks) : 0;
@@ -959,21 +1583,21 @@ function renderEfficiency(){
     <div class="bar-row">
       <div class="bar-hdr"><span style="font-weight:600">${esc(m.model_name)}</span><span class="mono tnum" style="color:var(--sub)">${fmtTok(m.total_tokens)} · 命中 ${fmtPct(m.cache_hit_rate)} · ${m.runs}次</span></div>
       <div class="stack-bar">
-        <div style="width:${(m.input_tokens/maxTok)*100}%;background:var(--c1)" title="Input ${m.input_tokens.toLocaleString()}"></div>
-        <div style="width:${(m.output_tokens/maxTok)*100}%;background:var(--c2)" title="Output ${m.output_tokens.toLocaleString()}"></div>
-        <div style="width:${(m.cached_tokens/maxTok)*100}%;background:var(--c3)" title="Cache ${m.cached_tokens.toLocaleString()}"></div>
+        <div style="width:${(m.input_tokens/maxTok)*100}%;background:var(--c1)" title="输入 ${m.input_tokens.toLocaleString()}"></div>
+        <div style="width:${(m.output_tokens/maxTok)*100}%;background:var(--c2)" title="输出 ${m.output_tokens.toLocaleString()}"></div>
+        <div style="width:${(m.cached_tokens/maxTok)*100}%;background:var(--c3)" title="缓存命中 ${m.cached_tokens.toLocaleString()}"></div>
       </div>
-    </div>`).join("") + `<div class="legend"><span><span class="lg-dot" style="background:var(--c1)"></span>Input</span><span><span class="lg-dot" style="background:var(--c2)"></span>Output</span><span><span class="lg-dot" style="background:var(--c3)"></span>Prompt Cache</span></div>`
+    </div>`).join("") + `<div class="legend" style="padding-top:10px;border-top:1px solid var(--bd-soft)"><span><span class="lg-dot" style="background:var(--c1)"></span>输入</span><span><span class="lg-dot" style="background:var(--c2)"></span>输出</span><span><span class="lg-dot" style="background:var(--c3)"></span>缓存命中</span></div>`
     : `<div class="empty">暂无模型成本数据</div>`;
 
   const roles = d.roles || [];
   $("roles-table").innerHTML = roles.length ? `<table><thead><tr><th>角色</th><th class="num">次数</th><th class="num">总 Token</th><th class="num">均 Token</th><th class="num">均耗时</th><th class="num">停下问人</th></tr></thead><tbody>
-    ${roles.map(r => `<tr><td class="mono" style="font-weight:600">${esc(r.role)}</td><td class="num tnum">${r.runs}</td><td class="num tnum">${fmtTok(r.total_tokens)}</td><td class="num tnum">${fmtTok(r.avg_tokens)}</td><td class="num tnum">${fmtDur(r.avg_duration_ms)}</td><td class="num"><span class="badge ${r.need_human_count?"b-warn":""} tnum">${r.need_human_count}</span></td></tr>`).join("")}
+    ${roles.map(r => `<tr><td style="font-weight:600">${esc(ROLE_LABELS[r.role]||r.role)}</td><td class="num tnum">${r.runs}</td><td class="num tnum">${fmtTok(r.total_tokens)}</td><td class="num tnum">${fmtTok(r.avg_tokens)}</td><td class="num tnum">${fmtDur(r.avg_duration_ms)}</td><td class="num"><span class="badge ${r.need_human_count?"b-warn":""} tnum">${r.need_human_count}</span></td></tr>`).join("")}
   </tbody></table>` : `<div class="empty">暂无角色数据</div>`;
 
   const gates = d.gates || [];
   $("gates-table").innerHTML = gates.length ? `<table><thead><tr><th>确认节点</th><th class="num">通过</th><th class="num">退回</th><th class="num">微调</th><th class="num">均等待</th></tr></thead><tbody>
-    ${gates.map(g => `<tr><td>${esc(GATE_LABELS[g.gate_type]||g.gate_type)}</td><td class="num tnum">${g.approve}</td><td class="num tnum">${g.reject}</td><td class="num tnum">${g.tweak}</td><td class="num tnum">${g.avg_wait_s}s</td></tr>`).join("")}
+    ${gates.map(g => `<tr><td>${esc(GATE_SHORT[g.gate_type]||g.gate_type)}</td><td class="num tnum">${g.approve}</td><td class="num tnum">${g.reject}</td><td class="num tnum">${g.tweak}</td><td class="num tnum">${g.avg_wait_s}s</td></tr>`).join("")}
   </tbody></table>` : `<div class="empty">暂无确认节点统计</div>`;
 
   const rules = d.rules_summary || [];
@@ -981,7 +1605,6 @@ function renderEfficiency(){
     ${rules.map(r => `<tr><td class="mono">${esc(r.rule_code)}</td><td class="num tnum">${r.open}</td><td class="num tnum">${r.fixed}</td><td class="num tnum">${r.exempted}</td><td class="num"><span class="badge ${r.exemption_rate>0.25?"b-warn":"b-ok"} tnum">${fmtPct(r.exemption_rate)}</span></td></tr>`).join("")}
   </tbody></table>` : `<div class="empty">进入开发阶段运行静态扫描后自动汇总</div>`;
 }
-
 function renderMonitor(){
   const d = state.metrics; if(!d) return;
   const stuck = d.stuck_runs || [], blocked = d.blocked_items || [];
@@ -993,8 +1616,8 @@ function renderMonitor(){
   ].map(k => `<div class="kpi"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val tnum">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join("");
 
   const alerts = [];
-  blocked.forEach(b => alerts.push(`<div class="alert-item"><span><b>熔断告警</b> · <code>${esc(b.track_key)}</code>（${esc(b.current_stage)}）：${esc(b.blocked_reason||"连续失败满上限")}</span><button class="btn btn-sm" onclick="openDrawer('${esc(b.track_id)}','confirm')">去处理</button></div>`));
-  stuck.forEach(s => alerts.push(`<div class="alert-item warn"><span><b>长时在途提醒</b> · <code>${esc(s.execution_id)}</code>（${esc(s.role)}）已运行 ${Math.round(s.elapsed_s/60)} 分钟未结账</span><button class="btn btn-sm" onclick="openDrawer('${esc(s.track_id)}','trace')">查看现场</button></div>`));
+  blocked.forEach(b => alerts.push(`<div class="alert-item"><span><b>熔断告警</b> · <code>${esc(b.track_key)}</code>（${esc(b.current_stage)}）：${esc(b.blocked_reason||"连续失败满上限")}</span><button class="btn btn-sm" onclick="openDetail('${esc(b.track_id)}','confirm')">去处理</button></div>`));
+  stuck.forEach(s => alerts.push(`<div class="alert-item warn"><span><b>长时在途提醒</b> · <code>${esc(s.execution_id)}</code>（${esc(s.role)}）已运行 ${Math.round(s.elapsed_s/60)} 分钟未结账</span><button class="btn btn-sm" onclick="openDetail('${esc(s.track_id)}','overview')">查看现场</button></div>`));
   $("mon-alerts").innerHTML = alerts.join("");
 
   const errs = d.error_codes || [], maxErr = Math.max(...errs.map(e => e.count), 1);
@@ -1015,7 +1638,7 @@ function renderMonitor(){
   const rec = (d.recent_errors||[]).filter(e => !state.errFilter || e.error_code===state.errFilter);
   $("err-filter-lbl").textContent = state.errFilter ? `已筛选：${state.errFilter}` : "全部错误码";
   $("recent-errors-table").innerHTML = rec.length ? `<table><thead><tr><th>时间</th><th>工具 / 角色</th><th>错误码</th><th>详情</th></tr></thead><tbody>
-    ${rec.map(e => `<tr><td class="mono tnum" style="white-space:nowrap;color:var(--sub)">${fmtShortTs(e.created_at)}</td><td style="white-space:nowrap"><code>${esc(e.tool_name)}</code><div style="color:var(--sub);font-size:11px">${esc(e.role)}</div></td><td><span class="badge b-err mono">${esc(e.error_code)}</span></td><td style="color:var(--sub)">${esc(e.message)}</td></tr>`).join("")}
+    ${rec.map(e => `<tr><td class="mono tnum" style="white-space:nowrap;color:var(--sub)">${fmtShortTs(e.created_at)}</td><td style="white-space:nowrap"><code>${esc(e.tool_name)}</code><div style="color:var(--sub);font-size:12px">${esc(ROLE_LABELS[e.role]||e.role)}</div></td><td><span class="badge b-err mono">${esc(e.error_code)}</span></td><td style="color:var(--sub)">${esc(e.message)}</td></tr>`).join("")}
   </tbody></table>` : `<div class="empty">无匹配异常记录</div>`;
 }
 
@@ -1027,10 +1650,11 @@ async function loadMembers(){
     ${r.data.map(u => {
       const isSelf = state.me && state.me.user_id === u.user_id;
       const gates = new Set(u.allowed_gates||[]);
+      const gatesJson = JSON.stringify(u.allowed_gates||[]).replace(/"/g,"&quot;");
       return `<tr>
         <td><div class="mono" style="font-weight:600">${esc(u.username)}</div><div style="color:var(--sub)">${esc(u.display_name)}${isSelf?"（当前）":""}</div></td>
         <td class="mono" style="color:var(--sub)">${esc(u.key_prefix)}...</td>
-        <td><div class="perm-checks">${ALL_GATES.map(([gk, gl]) => `<label><input type="checkbox" ${gates.has(gk)?"checked":""} onchange="toggleUserGate('${esc(u.user_id)}','${gk}',this.checked,${JSON.stringify(u.allowed_gates||[]).replace(/"/g,'&quot;')})">${gl}</label>`).join("")}</div></td>
+        <td><div class="perm-checks">${ALL_GATES.map(([gk, gl]) => `<label><input type="checkbox" ${gates.has(gk)?"checked":""} onchange="toggleUserGate('${esc(u.user_id)}','${gk}',this.checked,${gatesJson})">${gl}</label>`).join("")}</div></td>
         <td><span class="badge ${u.is_admin?"b-pri":""}">${u.is_admin?"管理员":"成员"}</span></td>
         <td><span class="badge ${u.status==="active"?"b-ok":"b-err"}">${u.status==="active"?"正常":"停用"}</span></td>
         <td style="white-space:nowrap;display:flex;gap:5px;flex-wrap:wrap">
@@ -1055,8 +1679,7 @@ async function patchUser(uid, payload){
     $("issued-key-val").textContent = state.lastIssuedKey;
     $("issued-box").classList.remove("hidden");
   }
-  toast("成员信息已更新", "ok");
-  loadMembers();
+  toast("成员信息已更新", "ok"); loadMembers();
 }
 async function resetUserKey(uid, uname){
   if(!confirm(`确认重置 ${uname} 的个人 Key 吗？旧 Key 将立即失效。`)) return;
@@ -1071,15 +1694,14 @@ async function issueUserKey(){
   $("issued-key-val").textContent = state.lastIssuedKey;
   $("issued-box").classList.remove("hidden");
   $("new-uname").value = ""; $("new-dname").value = ""; $("new-is-admin").checked = false;
-  toast("已颁发新成员 Key", "ok");
-  loadMembers();
+  toast("已颁发新成员 Key", "ok"); loadMembers();
 }
 function copyIssuedKey(){
   if(!state.lastIssuedKey) return;
   navigator.clipboard?.writeText(state.lastIssuedKey).then(() => toast("已复制到剪贴板", "ok")).catch(() => toast("请手动选中复制"));
 }
 
-/* ===== PLATFORM SETTINGS (`projects` table CRUD) ===== */
+/* ===== PLATFORM SETTINGS ===== */
 async function loadSettings(){
   const [sRes, pRes] = await Promise.all([api("/api/v1/system/info"), api("/api/v1/projects")]);
   if(sRes.ok){
@@ -1125,253 +1747,49 @@ async function saveProject(){
   };
   const r = await api("/api/v1/projects", { method:"POST", body: JSON.stringify({ project_key, name, repos_registry, default_profiles }) });
   if(!r.ok){ toast("保存失败：" + r.message, "err"); return; }
-  toast(`项目 ${project_key} 已保存`, "ok");
-  loadSettings();
+  toast(`项目 ${project_key} 已保存`, "ok"); loadSettings();
 }
 
-/* ===== REQUIREMENT DETAIL & CONFIRMATION DRAWER ===== */
-async function openDrawer(trackId, tab="trace"){
-  const found = findTrack(trackId); if(!found) return;
-  state.drawer = found; state.drawerTab = tab; state.traceData = null; state.artifactsData = null;
-  $("drawer-bg").classList.add("open"); updateDrawerHeader(); await reloadDrawer();
-}
-function closeDrawer(){ state.drawer = null; $("drawer-bg").classList.remove("open"); }
-function setDrawerTab(t){ state.drawerTab = t; document.querySelectorAll(".dtab").forEach(b => b.classList.toggle("active", b.dataset.dtab===t)); renderDrawerBody(); }
-function updateDrawerHeader(){
-  if(!state.drawer) return;
-  const { story, track } = state.drawer;
-  $("drawer-title").textContent = `${story.story_key} / ${track.track_key}`;
-  $("drawer-badge").textContent = track.pending_gate ? (GATE_LABELS[track.pending_gate.gate_type]||"待确认") : (STAGE_LABELS[track.current_stage]||track.current_stage);
-  $("drawer-badge").className = "badge " + (track.pending_gate?"b-warn":(track.status==="blocked"?"b-err":(track.status==="completed"?"b-ok":"b-pri")));
-  $("drawer-sub").textContent = story.title;
-  $("dtab-confirm").textContent = track.pending_gate ? `${GATE_LABELS[track.pending_gate.gate_type]||"待确认"}（待处理）` : (track.status==="blocked"?"熔断处理":"确认记录");
-  document.querySelectorAll(".dtab").forEach(b => b.classList.toggle("active", b.dataset.dtab===state.drawerTab));
-}
-async function reloadDrawer(){
-  if(!state.drawer) return;
-  const { story, track } = state.drawer;
-  const [trRes, artRes] = await Promise.all([
-    api(`/api/v1/tracks/${track.track_id}/trace`),
-    api(`/api/v1/stories/${story.story_id}/artifacts/latest?track_id=${track.track_id}`)
-  ]);
-  if(trRes.ok) state.traceData = trRes.data;
-  if(artRes.ok) state.artifactsData = artRes.data;
-  renderDrawerBody();
-}
-function renderDrawerBody(){
-  const body = $("drawer-body"); if(!state.drawer){ body.innerHTML = ""; return; }
-  const { story, track } = state.drawer;
-
-  if(state.drawerTab==="confirm"){
-    const allowed = canMutateTrack(track);
-    if(track.status==="blocked"){
-      body.innerHTML = `<div class="card" style="display:flex;flex-direction:column;gap:12px">
-        <div><span class="badge b-err">已自动熔断</span> <span style="margin-left:6px;font-weight:600">${esc(track.blocked_reason||"连续失败达到上限")}</span></div>
-        <div style="font-size:12px;color:var(--sub)">${allowed?"排查完报错原因后，可解除熔断继续执行。":"仅该需求负责人或管理员可解除熔断。"}</div>
-        ${allowed?`<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-ok" onclick="submitResetBreaker()">解除熔断并恢复</button><button class="btn btn-err" onclick="submitCancelStory()">作废该需求</button></div>`:""}
-      </div>`; return;
-    }
-    const pg = track.pending_gate;
-    if(pg){
-      if(!allowed){
-        body.innerHTML = `<div class="empty">该需求归属 <b>${esc(track.owner_display_name)}</b>，仅负责人或管理员可执行确认操作。</div>`; return;
-      }
-      const isScope = pg.gate_type==="confirm_design_scope", isCode = pg.gate_type==="confirm_code";
-      const reviewPassed = String((pg.payload||{}).review_conclusion||"") === "评审通过";
-      const defaultRepos = ((pg.payload||{}).change_repos || track.change_repos || []).join(", ");
-      const defaultNotes = String((pg.payload||{}).scope_notes || "");
-      body.innerHTML = `<div class="card" style="display:flex;flex-direction:column;gap:12px">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><b>${esc(GATE_LABELS[pg.gate_type]||pg.gate_type)}</b><span class="badge b-warn">等你确认</span></div>
-        <div style="font-size:12px;color:var(--sub)">${esc(pg.summary||"")}</div>
-        ${isScope ? `
-          <div><label class="field-lbl" for="cf-repos">拟修改仓库 <code>change_repos</code>（必填，英文逗号分隔）</label><input id="cf-repos" class="input mono" style="width:100%" value="${esc(defaultRepos)}" placeholder="project_back_sh_born, project_back_sh_ybsl"></div>
-          <div><label class="field-lbl" for="cf-notes">本端范围裁剪与补充口径 <code>scope_notes</code>（不篡改共享 <code>req.md</code>）</label><textarea id="cf-notes" rows="4" placeholder="例如：公告不改、只做提交拦截…">${esc(defaultNotes)}</textarea></div>
-        ` : `<div><label class="field-lbl" for="cf-notes">确认说明 / 驳回或微调意见</label><textarea id="cf-notes" rows="3" placeholder="退回或微调时必须填写具体意见…"></textarea></div>`}
-        <div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--bd-soft)">
-          <button class="btn btn-ok" onclick="submitGateDecision('approve')">✓ ${isScope?"确认原文并进入设计":"确认通过"}</button>
-          ${isCode && reviewPassed ? `<button class="btn" onclick="submitGateDecision('tweak')">轻量微调（免重评）</button>` : ""}
-          <button class="btn" onclick="submitGateDecision('reject')">${isScope?"原文提取有误，退回重提":"退回修改"}</button>
-          <button class="btn btn-err" onclick="submitCancelStory()">作废需求</button>
-        </div>
-        <div style="font-size:12px;color:var(--sub)">快照哈希：<code>${esc(String(pg.payload_sha256||"").slice(0,16))}...</code> · 提交渠道：网页端</div>
-      </div>`; return;
-    }
-    const gates = (state.traceData && state.traceData.gates) || [];
-    body.innerHTML = gates.length ? `<table><thead><tr><th>确认节点</th><th>结果</th><th>渠道</th><th>等待</th><th>意见</th></tr></thead><tbody>
-      ${gates.map(g => `<tr><td>${esc(GATE_LABELS[g.gate_type]||g.gate_type)}</td><td><span class="badge ${g.decision==="approve"?"b-ok":(g.decision==="reject"?"b-err":"b-warn")}">${esc(g.decision||g.status)}</span></td><td>${esc(g.channel||"-")}</td><td class="tnum">${fmtDur(g.wait_ms)}</td><td>${esc(g.comment||g.summary||"")}</td></tr>`).join("")}
-    </tbody></table>` : `<div class="empty">当前需求暂无待处理或历史确认记录。</div>`; return;
-  }
-
-  if(state.drawerTab==="artifacts"){
-    const arts = state.artifactsData || [];
-    if(!arts.length){ body.innerHTML = `<div class="empty">暂无已同步的文档产物。</div>`; return; }
-    body.innerHTML = arts.map(a => `<div class="card" style="display:flex;flex-direction:column;gap:8px;padding:12px 14px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-        <code style="font-weight:600">${esc(a.rel_path)}</code>
-        <span class="badge ${a.rel_path==="01-requirement/req.md" && story.req_status==="confirmed"?"b-ok":"b-pri"}">${a.rel_path==="01-requirement/req.md" && story.req_status==="confirmed"?"只读锁定 v"+a.version:"v"+a.version+" · "+(a.track_id?"本端":"共享")}</span>
-      </div>
-      <pre class="doc">${esc(a.content_text)}</pre>
-    </div>`).join(""); return;
-  }
-
-  if(state.drawerTab==="findings"){
-    const fs = (state.traceData && state.traceData.findings) || [];
-    if(!fs.length){ body.innerHTML = `<div class="empty">暂无静态规范扫描记录。</div>`; return; }
-    body.innerHTML = `<table><thead><tr><th>规则</th><th>状态</th><th>位置</th><th>说明 / 豁免理由</th></tr></thead><tbody>
-      ${fs.map(f => `<tr><td class="mono">${esc(f.rule_code)}</td><td><span class="badge ${f.status==="exempted"?"b-warn":(f.status==="fixed"?"b-ok":"b-err")}">${esc(f.status)}</span></td><td class="mono">${esc(f.file_path)}:${f.line_no||"-"}</td><td>${esc(f.exemption_reason||f.message)}</td></tr>`).join("")}
-    </tbody></table>`; return;
-  }
-
-  const tr = state.traceData; if(!tr){ body.innerHTML = `<div class="empty">正在加载进展与消耗…</div>`; return; }
-
-  // 1. Top action banner (1-second status clarity)
-  let ctaHtml = "";
-  if(track.pending_gate){
-    ctaHtml = `<div class="drawer-cta"><span><b>当前等待：</b>${esc(GATE_LABELS[track.pending_gate.gate_type]||"人工确认")} — 确认前流程会保持暂停。</span><button class="btn btn-pri btn-sm" onclick="setDrawerTab('confirm')">立即去确认</button></div>`;
-  } else if(track.status==="blocked"){
-    ctaHtml = `<div class="drawer-cta err"><span><b>已熔断暂停：</b>${esc(track.blocked_reason||"连续失败达到上限")}</span><button class="btn btn-sm" onclick="setDrawerTab('confirm')">去处理</button></div>`;
-  } else if(track.status==="completed"){
-    ctaHtml = `<div class="drawer-cta ok"><span><b>已完成交付：</b>全部阶段与确认均已闭环。</span></div>`;
-  } else if(track.status==="cancelled"){
-    ctaHtml = `<div class="drawer-cta" style="background:var(--content);color:var(--sub)"><span><b>已作废取消：</b>以下保留历史记录供回溯。</span></div>`;
-  } else {
-    ctaHtml = `<div class="drawer-cta" style="background:var(--pri-soft);color:var(--pri)"><span><b>当前阶段：</b>${esc(STAGE_LABELS[track.current_stage]||track.current_stage)}</span></div>`;
-  }
-
-  // 2. Separate subagent runs from orchestrator wrapper session
-  const subRuns = (tr.runs||[]).filter(r => r.role !== "orchestrator");
-  const orchRuns = (tr.runs||[]).filter(r => r.role === "orchestrator");
-  const subTok = subRuns.reduce((a,b) => a + (b.total_tokens||0), 0);
-  const subMs = subRuns.reduce((a,b) => a + (b.duration_ms||0), 0);
-  const orchTok = orchRuns.reduce((a,b) => a + (b.total_tokens||0), 0);
-  const stepNum = stageIndex(track.current_stage) + 1;
-
-  const kpiHtml = `<div class="mini-kpis">
-    <div class="mini-kpi"><div class="lbl">当前进度</div><div class="val tnum">第 ${stepNum} / 5 步</div><div class="sub">${esc(STAGE_LABELS[track.current_stage]||track.current_stage)}</div></div>
-    <div class="mini-kpi"><div class="lbl">子角色执行消耗</div><div class="val tnum">${fmtTok(subTok)}</div><div class="sub">${subRuns.length} 次 · 共 ${fmtDur(subMs)}</div></div>
-    <div class="mini-kpi"><div class="lbl">总指挥调度消耗</div><div class="val tnum">${fmtTok(orchTok)}</div><div class="sub">${orchRuns.length ? "主会话全程累计" : "暂无主会话数据"}</div></div>
-  </div>`;
-
-  // 3. Human-readable milestone timeline (ONLY business events, ZERO noisy RPC heartbeats!)
-  const eventsOnly = (tr.timeline||[]).filter(it => it.kind === "event");
-  const mileHtml = eventsOnly.length ? `<div class="mile-list">${eventsOnly.map(ev => {
-    const h = formatEventHuman(ev);
-    return `<div class="mile-item ${h.cls}">
-      <div class="mile-top"><b style="font-size:13px">${esc(h.title)}</b><span class="mono tnum" style="color:var(--sub);font-size:11px">${fmtTs(ev.ts)}</span></div>
-      ${h.desc ? `<div style="font-size:12px;color:var(--sub)">${esc(h.desc)}</div>` : ""}
-    </div>`;
-  }).join("")}</div>` : `<div class="empty">暂无关键进展记录</div>`;
-
-  // 4. Clean grouped AI usage summary (with legend!)
-  const allRuns = [...subRuns, ...orchRuns];
-  const runsHtml = allRuns.length ? `<div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:12px">
-    ${allRuns.map(r => {
-      const tot = Math.max(1, r.total_tokens||0);
-      const isOrch = r.role === "orchestrator";
-      return `<div style="display:flex;flex-direction:column;gap:5px">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-            <b>${esc(ROLE_LABELS[r.role]||r.role)}</b>
-            <span class="badge">${esc(r.model_name)}</span>
-            ${isOrch ? `<span class="badge b-pri">主会话累计</span>` : `<span class="badge ${r.status==="succeeded"?"b-ok":(r.status==="failed"?"b-err":"")}">${esc(STATUS_LABELS[r.status]||r.status)}</span>`}
-          </div>
-          <span class="mono tnum" style="font-size:12px;color:var(--sub)">${isOrch ? fmtTok(r.total_tokens)+" tok" : `${fmtTok(r.total_tokens)} tok · ${fmtDur(r.duration_ms)}`}</span>
-        </div>
-        <div class="stack-bar" style="height:8px">
-          <div style="width:${(r.input_tokens/tot)*100}%;background:var(--c1)" title="输入 ${r.input_tokens.toLocaleString()}"></div>
-          <div style="width:${(r.output_tokens/tot)*100}%;background:var(--c2)" title="输出 ${r.output_tokens.toLocaleString()}"></div>
-          <div style="width:${(r.cached_tokens/tot)*100}%;background:var(--c3)" title="缓存命中 ${r.cached_tokens.toLocaleString()}"></div>
-        </div>
-        <div class="tnum" style="font-size:11px;color:var(--sub)">输入 ${fmtTok(r.input_tokens)} · 输出 ${fmtTok(r.output_tokens)} · 缓存 ${fmtTok(r.cached_tokens)}</div>
-      </div>`;
-    }).join("")}
-    <div class="legend" style="padding-top:8px"><span><span class="lg-dot" style="background:var(--c1)"></span>输入 Token</span><span><span class="lg-dot" style="background:var(--c2)"></span>输出 Token</span><span><span class="lg-dot" style="background:var(--c3)"></span>缓存命中</span></div>
-  </div>` : `<div class="empty">暂无 AI 执行记录</div>`;
-
-  // 5. Raw MCP tool logs tucked inside a collapsed <details> (for platform debugging ONLY!)
-  const toolCalls = (tr.timeline||[]).filter(it => it.kind === "tool_call");
-  const dbgHtml = toolCalls.length ? `<details class="dbg">
-    <summary>查看底层 MCP 调用日志（仅排障用 · ${toolCalls.length} 条）</summary>
-    <div style="display:flex;flex-direction:column;gap:6px">
-      ${toolCalls.map(it => {
-        const cls = (it.status==="error"||it.status==="forbidden")?"err":(it.status==="ok"?"ok":"info");
-        return `<div class="tl-item ${cls}">
-          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><code>${esc(it.title)}</code><span style="color:var(--sub)">${esc(it.actor)}</span>${it.error_code?`<span class="badge b-err mono">${esc(it.error_code)}</span>`:""}${it.duration_ms!=null?`<span class="mono" style="color:var(--sub)">${it.duration_ms}ms</span>`:""}</div>
-            <span class="mono tnum" style="color:var(--sub)">${fmtTs(it.ts)}</span>
-          </div>
-          ${it.detail && Object.keys(it.detail).length ? `<div class="mono" style="color:var(--sub);word-break:break-all">${esc(JSON.stringify(it.detail))}</div>` : ""}
-        </div>`;
-      }).join("")}
-    </div>
-  </details>` : "";
-
-  body.innerHTML = `${ctaHtml}${kpiHtml}<div style="font-size:13px;font-weight:600">需求进展时间线</div>${mileHtml}<div style="font-size:13px;font-weight:600">AI 消耗明细</div>${runsHtml}${dbgHtml}`;
-}
-
-async function submitGateDecision(decision){
-  if(!state.drawer || !state.drawer.track.pending_gate) return;
-  const pg = state.drawer.track.pending_gate, notes = ($("cf-notes")?.value||"").trim();
-  if((decision==="reject"||decision==="tweak") && !notes){ toast("退回或微调时必须填写具体意见", "err"); return; }
-  const options = {};
-  if(pg.gate_type==="confirm_design_scope" && decision==="approve"){
-    const repos = ($("cf-repos")?.value||"").split(",").map(s => s.trim()).filter(Boolean);
-    if(!repos.length){ toast("请至少填写 1 个拟修改仓库名", "err"); return; }
-    options.change_repos = repos;
-    if(notes) options.scope_notes = notes;
-  }
-  const r = await api(`/api/v1/gates/${pg.gate_id}/confirm`, { method:"POST", body: JSON.stringify({ decision, payload_sha256: pg.payload_sha256, comment: notes||null, channel: "web", options }) });
-  if(!r.ok){ toast("操作失败：" + r.message, "err"); return; }
-  toast(`已推进至 ${STAGE_LABELS[r.data.next_stage]||r.data.next_stage}`, "ok");
-  await refreshAll(false);
-  const u = findTrack(state.drawer.track.track_id);
-  if(u){ state.drawer = u; updateDrawerHeader(); await reloadDrawer(); }
-}
-async function submitResetBreaker(){
-  if(!state.drawer) return;
-  const t = state.drawer.track;
-  const r = await api(`/api/v1/tracks/${t.track_id}/user-events`, { method:"POST", body: JSON.stringify({ expected_version: t.version, action: "reset_circuit_breaker", payload: { reason: "网页端人工确认解除熔断" } }) });
-  if(!r.ok){ toast("解除失败：" + r.message, "err"); return; }
-  toast("已解除熔断并恢复", "ok");
-  await refreshAll(false);
-  const u = findTrack(t.track_id); if(u){ state.drawer = u; updateDrawerHeader(); await reloadDrawer(); }
-}
-async function submitCancelStory(){
-  if(!state.drawer) return;
-  const { story, track } = state.drawer;
-  if(!confirm(`确认作废需求 ${story.story_key} 吗？`)) return;
-  const r = await api(`/api/v1/tracks/${track.track_id}/user-events`, { method:"POST", body: JSON.stringify({ expected_version: track.version, action: "cancel_story", payload: { reason: "网页端人工取消" } }) });
-  if(!r.ok){ toast("作废失败：" + r.message, "err"); return; }
-  toast(`需求 ${story.story_key} 已作废`, "ok"); closeDrawer(); await refreshAll(false);
-}
-
+/* ===== REFRESH LOOP ===== */
 async function refreshAll(manual=false){
   const [meRes, stRes, mtRes, sysRes] = await Promise.all([
     api("/api/v1/me"), api("/api/v1/board/stories"), api("/api/v1/metrics/overview" + metricsQS()), api("/api/v1/system/info")
   ]);
   if(meRes.ok){
     state.me = meRes.data;
-    $("foot-user").textContent = meRes.data.display_name || meRes.data.username;
+    const dname = meRes.data.display_name || meRes.data.username || "-";
+    $("foot-user").textContent = dname;
+    $("foot-avatar").textContent = dname.slice(0,1);
+    $("foot-role").textContent = (meRes.data.is_admin ? "管理员" : "成员") + (sysRes.ok && sysRes.data.auth_mode==="off" ? " · 免密模式" : "");
     $("admin-nav-group").classList.toggle("hidden", !meRes.data.is_admin);
+    if((state.view==="members" || state.view==="settings") && !meRes.data.is_admin){
+      switchView("my");
+    }
   }
-  if(stRes.ok){ state.stories = stRes.data || []; populateOwnerFilter(); }
+  if(stRes.ok) state.stories = stRes.data || [];
   if(mtRes.ok) state.metrics = mtRes.data;
   if(sysRes.ok) $("foot-db").textContent = sysRes.data.db_engine;
   updateNavBadges();
-  if(state.view==="my" || state.view==="team") renderBoard();
-  if(state.view==="efficiency") renderEfficiency();
-  if(state.view==="monitor") renderMonitor();
-  if(state.view==="members") loadMembers();
-  if(state.view==="settings") loadSettings();
+  if(state.view === "my") renderMyView();
+  if(state.view === "team") renderTeamView();
+  if(state.view === "detail") renderDetailView();
+  if(state.view === "efficiency") renderEfficiency();
+  if(state.view === "monitor") renderMonitor();
+  if(state.view === "members" && manual) loadMembers();
+  if(state.view === "settings" && manual) loadSettings();
   if(manual) toast("已刷新最新数据", "ok");
+}
+async function refreshCurrent(manual=false){
+  await refreshAll(manual);
+  if(state.view === "detail") await reloadDetail();
 }
 
 setInterval(() => {
   if(!$("auto-refresh").checked) return;
-  if(state.drawer && state.drawerTab==="confirm") return;
-  if(state.view==="members" || state.view==="settings") return;
+  if(state.view === "detail" && state.detailTab === "confirm") return;
+  if(state.view === "members" || state.view === "settings") return;
   refreshAll(false);
-  if(state.drawer) reloadDrawer();
+  if(state.view === "detail") reloadDetail();
 }, 15000);
 
 initTheme();
