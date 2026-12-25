@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import time
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -851,9 +852,25 @@ class SpecHubBridgeRuntime:
                         f"非法的产物相对路径: {rel!r}（请使用 rel_path 字段传入如 '01-requirement/req.md' 或 '.receipts/<execution_id>.json'）",
                     )
 
+                rel = posixpath.normpath(rel)
+                if rel in (".", "") or rel.startswith("../"):
+                    raise BridgeError(
+                        "INVALID_ARTIFACT_PATH",
+                        f"非法的产物相对路径: {rel!r}",
+                    )
+
                 # Enforce strict role directory write isolation (docs/15 & docs/16)
                 is_shared_req = rel.startswith("01-requirement/")
                 if is_shared_req:
+                    if ctx.get("req_status") == "confirmed" and rel in (
+                        "01-requirement/req.md",
+                        "01-requirement/raw-source.md",
+                    ):
+                        raise BridgeError(
+                            "REQ_IMMUTABLE",
+                            f"共享需求原文 {rel} 在确认点①已锁定为只读基线，禁止覆盖篡改！"
+                            "如需补充业务澄清，请追加至 01-requirement/clarifications.md；本端范围裁剪请记录在确认点① scope_notes 中。",
+                        )
                     if role == "requirement":
                         pass
                     elif role == "design" and rel == "01-requirement/clarifications.md":

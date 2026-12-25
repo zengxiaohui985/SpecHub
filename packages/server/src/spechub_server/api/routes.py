@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -579,6 +580,7 @@ async def verify_run_token(
             "run_id": str(run.id),
             "story_id": str(story.id),
             "story_key": story.story_key,
+            "req_status": story.req_status,
             "external_source": story.external_source,
             "external_ref": story.external_ref,
             "track_id": str(track.id),
@@ -1339,7 +1341,7 @@ async def upload_artifacts(
 
     committed = []
     for item in req.files:
-        norm_rel = item.rel_path.replace("\\", "/").lstrip("/")
+        norm_rel = posixpath.normpath(item.rel_path.replace("\\", "/").lstrip("/"))
         if story.req_status == "confirmed" and norm_rel in ("01-requirement/req.md", "01-requirement/raw-source.md"):
             raise DomainError(
                 "REQ_IMMUTABLE",

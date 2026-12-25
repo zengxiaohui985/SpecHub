@@ -284,6 +284,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     assert fe_init["ok"]
     assert fe_init["data"]["current_stage"] == "SCOPE_CONFIRMING"
     assert "01-requirement/req.md" in fe_init["data"]["synced_shared_files"]
+    assert "tracks/backend/01-scope-decisions.md" not in fe_init["data"]["synced_shared_files"]
 
     # ---- STAGE 2: Design two-beat (`need_human` first without tripping breaker, then design + SQL + API draft) ----
     disp_des1 = rt.task_dispatch(track_id=be_track_id, role="design", expected_version=ver)
@@ -302,6 +303,15 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     des_token = disp_des2["data"]["run_token"]
     ver = disp_des2["data"]["track_version"]
     assert rt.spec_get_rules(run_token=des_token)["ok"]
+
+    # Bridge-side pre-write check: even `./01-requirement/req.md` is rejected BEFORE touching local disk
+    blk_local = rt.artifact_commit(
+        run_token=des_token,
+        files=[{"rel_path": "./01-requirement/req.md", "kind": "requirement_doc", "content": "tampered-local"}],
+    )
+    assert not blk_local["ok"] and blk_local["code"] == "REQ_IMMUTABLE"
+    local_req = Path(art_req["data"]["workspace_dir"]) / "01-requirement/req.md"
+    assert "支持按金额部分退款" in local_req.read_text(encoding="utf-8")
 
     draft_apis = [
         {
