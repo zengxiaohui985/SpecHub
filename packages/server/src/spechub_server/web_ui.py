@@ -633,7 +633,12 @@ const state = {
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
-const fmtTok = n => (Number(n)||0) >= 100000 ? ((Number(n)||0)/1000).toFixed(1) + "k" : (Number(n)||0).toLocaleString();
+const fmtTok = n => {
+  const v = Number(n) || 0;
+  if (v >= 100000000) return (v / 100000000).toFixed(2) + "亿";
+  if (v >= 10000) return (v / 10000).toFixed(1) + "万";
+  return v.toLocaleString();
+};
 const fmtPct = v => ((Number(v)||0)*100).toFixed(1) + "%";
 function fmtTs(iso){
   if(!iso) return "-";
