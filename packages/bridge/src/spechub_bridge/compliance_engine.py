@@ -157,26 +157,34 @@ class PackManager:
         code_roots: list[str],
         run_context: dict[str, Any],
         extra_sql_dir: Path | None = None,
-    ) -> tuple[str, list[dict[str, Any]], list[str]]:
+        extra_noise: list[str] | None = None,
+    ) -> tuple[str, list[dict[str, Any]], list[str], dict[str, Any]]:
         self.ensure_linter_plugins_loaded()
         prof = self.load_profile(stack_profile)
         adapter_name = str(prof.get("linter") or "")
         if not adapter_name or adapter_name not in LinterRulePlugin.registered_names():
-            return (adapter_name or "none", [], [])
+            return (
+                adapter_name or "none",
+                [],
+                [],
+                {"scanned_files": [], "scanned_hunks": 0, "skipped_reason": f"未注册 linter 插件: {adapter_name or 'none'}"},
+            )
 
         linter: LinterRulePlugin = LinterRulePlugin.create(adapter_name)
         all_findings: list[dict[str, Any]] = []
         all_changed_files: list[str] = []
         combined_diff = ""
+        scanned_hunks = 0
 
         if repos:
-            snap = build_review_snapshot(repos=repos, code_roots=code_roots)
+            snap = build_review_snapshot(repos=repos, code_roots=code_roots, extra_noise=extra_noise)
             for repo_snap in snap["snapshots"]:
                 r_name = repo_snap["repo"]
                 r_path, _ = resolve_repo_path(r_name, code_roots)
                 diff_scope = parse_unified_diff_hunks(repo_snap["diff_text"], repo_snap["untracked_files"])
+                scanned_hunks += sum(len(lines) for lines in diff_scope.added_lines_by_file.values())
                 combined_diff += "\n" + repo_snap["diff_text"]
-                all_changed_files.extend(repo_snap["changed_files"])
+                all_changed_files.extend(f"{r_name}/{cf}" for cf in repo_snap["changed_files"])
 
                 raw_list = linter.scan_repo(
                     repo_dir=r_path,
@@ -201,7 +209,7 @@ class PackManager:
             sql_files = [p.name for p in sorted(extra_sql_dir.glob("*.sql"))]
             if sql_files:
                 sql_scope = DiffScope(added_lines_by_file={fn: set() for fn in sql_files}, new_files=set(sql_files))
-                all_changed_files.extend(sql_files)
+                all_changed_files.extend(f"02-design/{fn}" for fn in sql_files)
                 for f in linter.scan_repo(repo_dir=extra_sql_dir, diff_scope=sql_scope, context={**run_context, "design_sql_only": True}):
                     fp = _compute_finding_fp(
                         run_context["track_id"],
@@ -224,7 +232,12 @@ class PackManager:
         # Deduplicate by fingerprint
         dedup = {item["finding_fingerprint"]: item for item in all_findings}
         cleaned = [{k: v for k, v in val.items() if k != "anchor"} for val in dedup.values()]
-        return adapter_name, cleaned, triggered
+        scan_meta: dict[str, Any] = {
+            "scanned_files": list(dict.fromkeys(all_changed_files)),
+            "scanned_hunks": scanned_hunks,
+            "skipped_reason": None if all_changed_files else "当前目标仓库无有效变更文件或设计 SQL",
+        }
+        return adapter_name, cleaned, triggered, scan_meta
 
 
 def enforce_spec_admission_gate(

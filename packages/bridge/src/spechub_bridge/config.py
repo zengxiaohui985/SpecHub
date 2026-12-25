@@ -33,6 +33,7 @@ class LocalBridgeConfig(BaseModel):
 
     # Pluggable SPI adapter selections (credentials live safely in 0600 config, NOT global env!)
     opencode_server_url: str = ""
+    extra_noise_patterns: list[str] = Field(default_factory=list)
     requirement_sources: dict[str, dict[str, Any]] = Field(default_factory=dict)
     api_platform: AdapterConfig = Field(default_factory=lambda: AdapterConfig(adapter="apifox", options={}))
     git_host: AdapterConfig = Field(default_factory=lambda: AdapterConfig(adapter="github", options={}))

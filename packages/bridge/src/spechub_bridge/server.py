@@ -26,7 +26,7 @@ class ArtifactFileInput(BaseModel):
 
     rel_path: str = Field(
         ...,
-        description="相对工作区根目录的路径，例如 '01-requirement/req.md'、'02-design/design.md' 或 '.receipts/<execution_id>.json'",
+        description="相对工作区根目录的路径，例如 '01-requirement/req.md'、'tracks/<track_key>/02-design/design.md' 或 'tracks/<track_key>/.receipts/<execution_id>.json'",
     )
     kind: str = Field(
         default="doc",
@@ -62,9 +62,11 @@ from spechub_bridge.executors.knowledge_exec import read_knowledge_file
 from spechub_bridge.executors.review_report_exec import render_review_html_report
 from spechub_bridge.local_store import BridgeError, LocalBridgeStore
 from spechub_bridge.opencode_wake import (
+    BRIDGE_CODE_VERSION,
     GateWakeWatcher,
     discover_opencode_url,
-    resolve_opencode_session,
+    get_opencode_session_info,
+    resolve_opencode_session_detailed,
 )
 from spechub_bridge.remote_client import ServerApiClient
 
@@ -74,7 +76,7 @@ WORKER_TOOL_ROLES: dict[str, set[str]] = {
     "spec_lint_files": {"design", "development", "code-review"},
     "knowledge_read": {"requirement", "design", "development", "code-review", "delivery"},
     "git_prepare_branch": {"development"},
-    "git_review_snapshot": {"code-review", "delivery"},
+    "git_review_snapshot": {"development", "code-review", "delivery"},
     "git_commit_push": {"delivery", "orchestrator"},
     "git_create_mr": {"delivery", "orchestrator"},
     "requirement_fetch": {"requirement"},
@@ -320,6 +322,39 @@ class SpecHubBridgeRuntime:
                 written.append(it["rel_path"])
         return written
 
+    def _check_and_bind_orchestrator_session(
+        self,
+        track_id: str,
+        orchestrator_session_id: str | None,
+        *,
+        enforce_agent: bool,
+    ) -> tuple[str | None, str]:
+        """Verify `orchestrator_session_id` runs under `spechub` agent (O1) and persist binding in `track_sessions`."""
+        explicit = (orchestrator_session_id or "").strip()
+        if not self._cfg_from_disk:
+            return (explicit or None), ""
+        bound_row = self.store.get_track_session(track_id)
+        sid = explicit or (bound_row["session_id"] if bound_row else "") or self._orch_sessions.get(track_id) or ""
+        if not sid:
+            return None, ""
+        oc_url = discover_opencode_url(self.cfg.opencode_server_url)
+        title = bound_row["session_title"] if bound_row else ""
+        if oc_url:
+            info = get_opencode_session_info(oc_url, sid)
+            if info:
+                title = str(info.get("title") or sid)
+                agent = str(info.get("agent") or "").strip()
+                if enforce_agent and explicit and agent and agent != "spechub":
+                    raise BridgeError(
+                        "ORCHESTRATOR_AGENT_MISMATCH",
+                        f"当前 OpenCode 会话 '{title}' 使用的是 '{agent}' 角色，而非 SpecHub 总指挥 'spechub'！"
+                        "请先在终端把会话切换为 `spechub` agent 后再继续编排派发。",
+                        details={"session_id": sid, "actual_agent": agent, "expected_agent": "spechub"},
+                    )
+        self._orch_sessions[track_id] = sid
+        self.store.bind_track_session(track_id, sid, title)
+        return sid, title
+
     def task_dispatch(
         self,
         *,
@@ -328,13 +363,19 @@ class SpecHubBridgeRuntime:
         expected_version: int,
         engine: str = "opencode2",
         engine_session_id: str | None = None,
+        orchestrator_session_id: str | None = None,
         scope: dict[str, Any] | None = None,
         run_token: str | None = None,
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             self._forbid_worker_token_on_master(run_token, "task_dispatch")
+            orch_sid, orch_title = self._check_and_bind_orchestrator_session(
+                track_id, orchestrator_session_id, enforce_agent=True
+            )
             inspected = self.api.request("GET", f"/api/v1/tracks/{track_id}")
-            stack_prof = inspected["track"]["stack_profile"]
+            tr = inspected["track"]
+            st = inspected["story"]
+            stack_prof = tr["stack_profile"]
             prof_cfg = self.pack_mgr.load_profile(stack_prof)
             req_packs = ((prof_cfg.get("roles") or {}).get(role) or {}).get("required") or []
             bundle_id = f"bundle_{stack_prof}_{role}_" + hashlib.sha256(",".join(req_packs).encode()).hexdigest()[:8]
@@ -352,7 +393,47 @@ class SpecHubBridgeRuntime:
                 },
                 is_write=True,
             )
+            ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), st["story_key"], tr["track_key"])
+            receipt_rel = f"tracks/{tr['track_key']}/.receipts/{data['execution_id']}.json"
             data["required_packs"] = req_packs
+            data["workspace_dir"] = str(ws_dir)
+            data["track_key"] = tr["track_key"]
+            data["receipt_rel_path"] = receipt_rel
+            data["change_repos"] = tr.get("change_repos") or []
+            data["req_status"] = st.get("req_status") or "draft"
+            data["target_branch"] = tr.get("target_branch") or ""
+            data["bridge_code_version"] = BRIDGE_CODE_VERSION
+            # Provide prior run summary so cross-parent-session cold restarts don't re-read everything from scratch
+            last_done = inspected.get("last_completed_run") or inspected.get("latest_run")
+            if isinstance(last_done, dict) and last_done.get("execution_id") != data["execution_id"]:
+                data["previous_run_summary"] = {
+                    "role": last_done.get("role"),
+                    "status": last_done.get("status"),
+                    "summary": str(((last_done.get("output_json") or {}) if isinstance(last_done.get("output_json"), dict) else {}).get("summary") or "")[:300],
+                }
+
+            # Start O3 receipt auto-backfill daemon in real disk mode (recovers from orchestrator crashes!)
+            if self._cfg_from_disk:
+                oc_url = discover_opencode_url(self.cfg.opencode_server_url) or ""
+                if not orch_sid and oc_url:
+                    resolved = resolve_opencode_session_detailed(
+                        oc_url,
+                        story_key=st["story_key"],
+                        exclude_session_ids=self.store.list_bound_session_ids(exclude_track_id=track_id),
+                    )
+                    if resolved:
+                        orch_sid = resolved[0]
+                self.wake_watcher.start_receipt_backfill(
+                    track_id=track_id,
+                    run_id=data["run_id"],
+                    execution_id=data["execution_id"],
+                    story_key=st["story_key"],
+                    role=role,
+                    receipt_path=ws_dir / receipt_rel,
+                    session_id=orch_sid or "",
+                    opencode_url=oc_url,
+                    record_callback=self.task_record,
+                )
             return "orchestrator", track_id, data["run_id"], data
 
         return self._execute_audited("task_dispatch", _run)
@@ -476,6 +557,7 @@ class SpecHubBridgeRuntime:
                 },
                 is_write=True,
             )
+            self.wake_watcher.stop_receipt_watch(execution_id)
             self._sync_orchestrator_usage_best_effort(track_id, engine)
             return "orchestrator", track_id, run_id, data
 
@@ -520,10 +602,56 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             self._forbid_worker_token_on_master(run_token, "gate_request")
+            bound_orch_sid, _ = self._check_and_bind_orchestrator_session(
+                track_id, orchestrator_session_id, enforce_agent=True
+            )
+            effective_payload = dict(payload or {})
+            tr_info_prefetched: dict[str, Any] | None = None
+
+            # O4: For confirm_code / git_authorize, force-snapshot real local `code_tree_sha` into the frozen gate payload!
+            injected_sha = False
+            if gate_type in ("confirm_code", "git_authorize") and self.cfg.code_roots:
+                try:
+                    tr_info_prefetched = self.api.request("GET", f"/api/v1/tracks/{track_id}", timeout=4.0)
+                    ch_repos = (tr_info_prefetched.get("track") or {}).get("change_repos") or []
+                    if ch_repos:
+                        live_snap = build_review_snapshot(
+                            repos=ch_repos,
+                            code_roots=self.cfg.code_roots,
+                            extra_noise=self.cfg.extra_noise_patterns,
+                        )
+                        if gate_type == "git_authorize":
+                            locked_sha = (tr_info_prefetched.get("track") or {}).get("code_tree_sha") or {}
+                            if isinstance(locked_sha, dict) and locked_sha:
+                                for rn, exp in locked_sha.items():
+                                    act = live_snap["code_tree_sha"].get(rn) or {}
+                                    if exp.get("diff_sha256") and act.get("diff_sha256") != exp.get("diff_sha256"):
+                                        raise BridgeError(
+                                            "CODE_TREE_MISMATCH",
+                                            f"仓库 {rn} 的本地代码指纹在确认点③之后发生变化（期望 {str(exp.get('diff_sha256'))[:10]}，实际 {str(act.get('diff_sha256'))[:10]}），请退回重新确认代码！",
+                                            details={"repo": rn, "expected": exp, "actual": act},
+                                        )
+                        if effective_payload.get("code_tree_sha") != live_snap["code_tree_sha"]:
+                            effective_payload["code_tree_sha"] = live_snap["code_tree_sha"]
+                            injected_sha = True
+                        all_cf = [
+                            f"{s_item['repo']}/{cf}"
+                            for s_item in live_snap["snapshots"]
+                            for cf in s_item["changed_files"]
+                        ]
+                        if all_cf and not effective_payload.get("changed_files"):
+                            effective_payload["changed_files"] = all_cf
+                except BridgeError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to inject live code_tree_sha on gate_request(%s): %s", gate_type, exc)
+
             sha = (payload_sha256 or "").strip()
-            if not sha:
-                canonical = json.dumps(payload or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            if not sha or injected_sha:
+                # Recompute canonical SHA when caller omitted it or Bridge injected authoritative code_tree_sha
+                canonical = json.dumps(effective_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
             data = self.api.request(
                 "POST",
                 "/api/v1/gates",
@@ -532,35 +660,54 @@ class SpecHubBridgeRuntime:
                     "gate_type": gate_type,
                     "expected_version": expected_version,
                     "summary": summary,
-                    "payload": payload,
+                    "payload": effective_payload,
                     "payload_sha256": sha,
                 },
                 is_write=True,
             )
             data["payload_sha256"] = sha
             data["web_gate_url"] = f"{self.cfg.server_url.rstrip('/')}/board"
-            resolved_sess_id: str | None = (orchestrator_session_id or "").strip() or None
+            data["bridge_code_version"] = BRIDGE_CODE_VERSION
+            resolved_sess_id: str | None = (orchestrator_session_id or bound_orch_sid or "").strip() or None
             if self._cfg_from_disk:
                 auto_wake_info: dict[str, Any] = {"enabled": False, "reason": "未检测到本地 OpenCode 后台服务"}
                 oc_url = discover_opencode_url(self.cfg.opencode_server_url)
                 if oc_url:
                     story_key = ""
+                    expected_dirs: list[str] = []
                     try:
-                        tr_info = self.api.request("GET", f"/api/v1/tracks/{track_id}", timeout=3.0)
+                        tr_info = tr_info_prefetched or self.api.request("GET", f"/api/v1/tracks/{track_id}", timeout=3.0)
                         story_key = str((tr_info.get("story") or {}).get("story_key") or "")
+                        ch_repos = (tr_info.get("track") or {}).get("change_repos") or []
+                        for cr in self.cfg.code_roots or []:
+                            expected_dirs.append(str(Path(cr).expanduser().resolve()))
+                            for rn in ch_repos:
+                                p_repo = (Path(cr).expanduser() / str(rn)).resolve()
+                                if p_repo.is_dir():
+                                    expected_dirs.append(str(p_repo))
                     except Exception:  # noqa: BLE001
                         story_key = ""
-                    other_bound = {sid for tid, sid in self._orch_sessions.items() if tid != track_id}
-                    resolved = resolve_opencode_session(
+                    if story_key:
+                        ws_row = self.store.find_workspace_dir(story_key) if hasattr(self.store, "find_workspace_dir") else None
+                        if ws_row:
+                            expected_dirs.append(str(Path(ws_row).resolve()))
+                    other_bound = self.store.list_bound_session_ids(exclude_track_id=track_id) | {
+                        sid for tid, sid in self._orch_sessions.items() if tid != track_id
+                    }
+                    resolved = resolve_opencode_session_detailed(
                         oc_url,
                         story_key=story_key,
                         preferred_session_id=resolved_sess_id or self._orch_sessions.get(track_id),
                         exclude_session_ids=other_bound,
+                        expected_dirs=expected_dirs,
                     )
                     if resolved:
-                        sid, stitle = resolved
-                        resolved_sess_id = sid
-                        self._orch_sessions[track_id] = sid
+                        sid, stitle, verified_for_billing = resolved
+                        # N3: Only bind orchestrator token billing when session identity is verified.
+                        if verified_for_billing:
+                            resolved_sess_id = sid
+                            self._orch_sessions[track_id] = sid
+                            self.store.bind_track_session(track_id, sid, stitle)
                         self.wake_watcher.start_watching(
                             gate_id=str(data["gate_id"]),
                             track_id=track_id,
@@ -576,9 +723,11 @@ class SpecHubBridgeRuntime:
                             "opencode_url": oc_url,
                             "session_id": sid,
                             "session_title": stitle,
+                            "verified_for_billing": verified_for_billing,
+                            "bridge_code_version": BRIDGE_CODE_VERSION,
                         }
                     else:
-                        auto_wake_info = {"enabled": False, "reason": "未匹配到当前 OpenCode 会话"}
+                        auto_wake_info = {"enabled": False, "reason": "未匹配到与当前需求单号/工作区匹配的 OpenCode 会话"}
                 data["auto_wake"] = auto_wake_info
             self._sync_orchestrator_usage_best_effort(track_id, orchestrator_session_id=resolved_sess_id)
             return "orchestrator", track_id, None, data
@@ -686,12 +835,13 @@ class SpecHubBridgeRuntime:
             design_dir = ws_dir / "tracks" / ctx["track_key"] / "02-design"
             target_repos = repos if repos is not None else (ctx["change_repos"] if ctx["role"] != "design" else [])
 
-            adapter_name, findings, triggered_codes = self.pack_mgr.run_diff_scoped_linters(
+            adapter_name, findings, triggered_codes, scan_meta = self.pack_mgr.run_diff_scoped_linters(
                 stack_profile=ctx["stack_profile"],
                 repos=target_repos,
                 code_roots=self.cfg.code_roots,
                 run_context=ctx,
                 extra_sql_dir=design_dir if design_dir.exists() else None,
+                extra_noise=self.cfg.extra_noise_patterns,
             )
             synced = self.api.request(
                 "POST",
@@ -703,7 +853,7 @@ class SpecHubBridgeRuntime:
                 },
                 is_write=True,
             )
-            return ctx["role"], ctx["track_id"], ctx["run_id"], {"linter_adapter": adapter_name, **synced}
+            return ctx["role"], ctx["track_id"], ctx["run_id"], {"linter_adapter": adapter_name, **scan_meta, **synced}
 
         return self._execute_audited("spec_lint_files", _run)
 
@@ -738,6 +888,7 @@ class SpecHubBridgeRuntime:
                 workspace_root=self.cfg.workspace_root,
                 store=self.store,
                 repo_names=repo_names,
+                extra_noise=self.cfg.extra_noise_patterns,
             )
             return "orchestrator", track_id, None, res
 
@@ -750,6 +901,7 @@ class SpecHubBridgeRuntime:
         branch_name: str,
         base_ref: str | None = None,
         ack_spec_bundle_id: str | None = None,
+        allow_rename: bool = False,
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "git_prepare_branch")
@@ -768,6 +920,8 @@ class SpecHubBridgeRuntime:
                 track_id=ctx["track_id"],
                 existing_target_branch=ctx.get("target_branch"),
                 store=self.store,
+                extra_noise=self.cfg.extra_noise_patterns,
+                allow_rename=allow_rename,
             )
             self.api.request(
                 "PATCH",
@@ -788,7 +942,11 @@ class SpecHubBridgeRuntime:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "git_review_snapshot")
             targets = repos or ctx["change_repos"]
-            res = build_review_snapshot(repos=targets, code_roots=self.cfg.code_roots)
+            res = build_review_snapshot(
+                repos=targets,
+                code_roots=self.cfg.code_roots,
+                extra_noise=self.cfg.extra_noise_patterns,
+            )
             return ctx["role"], ctx["track_id"], ctx["run_id"], res
 
         return self._execute_audited("git_review_snapshot", _run)
@@ -829,7 +987,7 @@ class SpecHubBridgeRuntime:
         push_remote: bool = True,
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
-            role, t_id, r_id, _, inspected = self._resolve_gate_authorized_context(
+            role, t_id, r_id, gate_data, inspected = self._resolve_gate_authorized_context(
                 tool_name="git_commit_push",
                 gate_id=gate_id,
                 expected_gate_types={"git_authorize"},
@@ -837,11 +995,13 @@ class SpecHubBridgeRuntime:
                 track_id=track_id,
             )
             tr = inspected["track"]
+            gate_sha = ((gate_data.get("payload") or {}).get("code_tree_sha")) if isinstance(gate_data.get("payload"), dict) else None
+            approved_sha = gate_sha if isinstance(gate_sha, dict) and gate_sha else (tr["code_tree_sha"] or {})
             res = commit_and_push_repos(
                 change_repos=tr["change_repos"],
                 code_roots=self.cfg.code_roots,
                 expected_branch=tr["target_branch"] or "",
-                approved_code_tree_sha=tr["code_tree_sha"] or {},
+                approved_code_tree_sha=approved_sha,
                 commit_message=commit_message,
                 track_id=t_id,
                 store=self.store,
@@ -929,12 +1089,26 @@ class SpecHubBridgeRuntime:
             ctx = self._verify_worker_token(run_token, "artifact_commit")
             role = ctx["role"]
             track_key = ctx["track_key"]
+            effective_title = story_title if role == "requirement" else None
             ws_dir = self.store.ensure_workspace_dir(
                 Path(self.cfg.workspace_root),
                 ctx["story_key"],
                 track_key,
-                final_title=story_title if role == "requirement" else None,
+                final_title=effective_title,
             )
+            if ws_dir.name.startswith(".pending-") and not effective_title:
+                try:
+                    tr_info = self.api.request("GET", f"/api/v1/tracks/{ctx['track_id']}", timeout=3.0)
+                    srv_title = str((tr_info.get("story") or {}).get("title") or "").strip()
+                    if srv_title and not srv_title.startswith("需求-"):
+                        ws_dir = self.store.ensure_workspace_dir(
+                            Path(self.cfg.workspace_root),
+                            ctx["story_key"],
+                            track_key,
+                            final_title=srv_title,
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
 
             shared_uploads: list[dict[str, Any]] = []
             track_uploads: list[dict[str, Any]] = []
@@ -1031,6 +1205,7 @@ class SpecHubBridgeRuntime:
                 ctx["run_id"],
                 {
                     "workspace_dir": str(ws_dir),
+                    "written_paths": [b["rel_path"] for b in (*shared_uploads, *track_uploads)],
                     "committed": committed_list,
                     "directory_manifest_sha256": manifest_sha,
                     "sync_status": sync_status,
@@ -1237,9 +1412,10 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         expected_version: int,
         engine: Literal["opencode2", "codex"] = "opencode2",
         engine_session_id: str | None = None,
+        orchestrator_session_id: str | None = None,
         scope: dict[str, Any] | None = None,
     ) -> str:
-        """Dispatch a sub-agent role with CAS version check and receive an `execution_id` and `run_token` (`rt_xxx`)."""
+        """Dispatch a sub-agent role with CAS version check and receive `execution_id`, `run_token`, `workspace_dir`, and `receipt_rel_path`."""
         return _wrap(
             rt.task_dispatch(
                 track_id=track_id,
@@ -1247,6 +1423,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
                 expected_version=expected_version,
                 engine=engine,
                 engine_session_id=engine_session_id,
+                orchestrator_session_id=orchestrator_session_id,
                 scope=scope,
             )
         )
@@ -1469,10 +1646,10 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         files: list[ArtifactFileInput],
         story_title: str | None = None,
     ) -> str:
-        """Write workspace artifacts (and `.receipts/<execution_id>.json`), compute manifest SHA256, and sync replica.
+        """Write workspace artifacts (and `tracks/<track_key>/.receipts/<execution_id>.json`), compute manifest SHA256, and sync replica.
 
-        Each item in `files` MUST have `rel_path` (e.g. '01-requirement/req.md' or '.receipts/<execution_id>.json'),
-        `kind` (e.g. 'requirement_doc' / 'handoff_json'), and `content` (UTF-8 text).
+        Each item in `files` MUST have `rel_path`, `kind` (e.g. 'requirement_doc' / 'handoff_json'), and `content` (UTF-8 text).
+        Returns `written_paths` with canonical `tracks/<track_key>/` prefixes.
         """
         return _wrap(
             rt.artifact_commit(

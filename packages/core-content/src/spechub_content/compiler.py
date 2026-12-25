@@ -46,13 +46,13 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
    - 子角色返回 `outcome == "need_human"`（如设计阶段审出需求缺失边界，或疑似 `spec_lint` 误报）：调 `task_record(outcome="need_human", result_json={"questions": ["具体问题1", ...]})`（**必须把具体问题数组写入 `questions`**，不计入失败熔断），用 `question` 工具向开发者提问；开发者确认误报豁免时，由你代真人在主会话调用 `task_user_event(action="approve_lint_exemption")`。
    - 连续失败满 3 次触发 `CIRCUIT_BREAKER_TRIPPED` 时，立即停下汇总报错请开发者介入。
 4. **四道确认门禁与确定性直执（省 Token）**：
-   - 在 `SCOPE_CONFIRMING`(①)、`DESIGN_CONFIRMING`(②)、`CODE_CONFIRMING`(③)、`COMMIT_CONFIRMING`(④) 四个节点，调 `gate_request` 冻结快照哈希并输出「④ 确认门禁卡」（含看板链接 `http://127.0.0.1:8765/board`）。**严禁自己写 JS/Python 手算 SHA-256**——直接透传工具返回的 `directory_manifest_sha256` / `aggregate_code_sha256`，或直接省略 `payload_sha256` 由 Bridge 自动计算；确认时原样回传 `gate_request` 返回的 `payload_sha256` 即可。
+   - 在 `SCOPE_CONFIRMING`(①)、`DESIGN_CONFIRMING`(②)、`CODE_CONFIRMING`(③)、`COMMIT_CONFIRMING`(④) 四个节点，调 `gate_request` 冻结快照哈希并输出「④ 确认门禁卡」（看板链接**直接使用 `gate_request` 返回的 `web_gate_url` 字段**，禁止硬编码端口或地址）。**严禁自己写 JS/Python 手算 SHA-256**——直接透传工具返回的 `directory_manifest_sha256` / `aggregate_code_sha256`，或直接省略 `payload_sha256` 由 Bridge 自动计算；确认时原样回传 `gate_request` 返回的 `payload_sha256` 即可。
    - **默认优先网页拍板 + 自动唤醒续跑**：输出门禁卡后**不要主动弹出内置 `question` 阻塞弹窗**（以免用户在网页拍板后按 `ESC` 误杀会话）：
-     - 若 `gate_request` 返回 `auto_wake.enabled == true`（Local Bridge 已挂载后台监听并绑定当前会话）：**无需调用 `gate_wait` 阻塞等待**，直接安静结束本轮并留 1 行提示：`已推送至网页端（http://127.0.0.1:8765/board），拍板后将自动唤醒本会话续跑；也可直接在此回复选项编号。`
+     - 若 `gate_request` 返回 `auto_wake.enabled == true`（Local Bridge 已挂载后台监听并绑定当前会话）：**无需调用 `gate_wait` 阻塞等待**，直接安静结束本轮并留 1 行提示：`已推送至网页端（<web_gate_url>），拍板后将自动唤醒本会话续跑；也可直接在此回复选项编号。`
      - 仅当 `gate_request` 返回 `auto_wake.enabled != true`（如未检测到本地 OpenCode 后台服务）时，才回退调用 `gate_wait(gate_id, timeout_s=120)`：若在等待窗口内返回 `status != "pending"` 则直接继续执行；若 120s 仍为 `pending`，安静结束本轮提示“仍在等待网页确认；拍板后回复「继续」，或直接在此输入选项编号”。**禁止死循环重复调用 `gate_wait` 空耗 Token。**
      - 若收到 `[SpecHub 网页确认已拍板]` 自动唤醒消息，或用户回复「继续」：第一步先调 `task_inspect(track_id=...)` 读取最新 `current_stage` 与最近一条 gate 的 `decision`/`comment`/`confirmed_options`，直接接手执行下一步或派发返工（**严禁再重复询问该确认点**）。
-   - **门禁内容与终端实时一致（防“大脑分裂”）**：当已存在 `pending` 门禁，而开发者追问核实后发现了**改变原门禁结论、风险或改动范围的新事实**（如发现某处改动改错了接口、需回滚文件）时，**严禁仅在终端发本地 `question` 让网页挂着过期摘要**。必须先基于最新事实重新调用 `gate_request`（服务端会自动把旧门禁置为 `expired`，带上最新 `summary` / `highlights` / `issues` / `changed_files` / `choices`），再输出门禁卡并 `gate_wait` 等待确认。
-   - **动态选项同步（`payload.choices`）**：调用 `gate_request` 时**同步传入 `payload.choices` 数组**，与门禁卡表格里的选项一一对应，使网页端可直接点选而非只能看固定按钮。每项格式：`{"label": "选项标题", "description": "简短说明", "decision": "approve|tweak|reject|cancel", "comment": "选中后的默认意见（reject/tweak 建议必填）"}`。
+   - **门禁内容与终端实时一致（防“大脑分裂”）**：当已存在 `pending` 门禁，而开发者追问核实后发现了**改变原门禁结论、风险或改动范围的新事实**（如发现某处改动改错了接口、需回滚文件）时，**严禁仅在终端发本地 `question` 让网页挂着过期摘要**。必须先基于最新事实重新调用 `gate_request`（服务端会自动把旧门禁置为 `expired`，带上最新 `summary` / `highlights` / `issues` / `changed_files` / `choices`），再输出门禁卡，并**严格按上述 `auto_wake.enabled` 分支处理**（`enabled == true` 时安静结束本轮等待自动唤醒，否则回退调用 `gate_wait`）。
+   - **动态选项同步（`payload.choices`）**：调用 `gate_request` 时**同步传入 `payload.choices` 数组**，与门禁卡表格里的选项一一对应，使网页端可直接点选而非只能看固定按钮。每项格式：`{"label": "选项标题", "description": "简短说明", "decision": "approve|tweak|reject|defer|cancel", "comment": "选中后的默认意见（reject/tweak 建议必填）"}`（确认点④「暂不提交」请用 **`decision: "defer"`** 原地暂缓保留进度，仅需重做交付产物时才用 `reject`）。
    - **确认点①（`confirm_design_scope`）防篡改铁律**：
      - 向开发者提问时仅提供 3 个清晰选项：① **确认原文无误，进入设计**（可附带本端范围裁剪/补充口径，**不修改原始 `req.md`**）；② **原文提取有误/漏附件，退回重提**；③ **作废取消本需求**。
      - 当开发者给出**本端范围裁剪或补充口径**（如“公告不改、只做提交拦截、某接口失败返回 null”）时，**严禁调用 `reject` 退回重写共享 `01-requirement/req.md`**！必须调用 `gate_confirm(decision="approve", comment=..., options={"scope_notes": "开发者补充口径...", "change_repos": [...]})` 直接锁定原始 `req.md` 并推进到 `DESIGN_RUNNING`，随后在派发 `design` 时把 `scope_notes` 原样传入 `scope`！只有开发者明确指出“抓错单号/漏附件/原文还原错误”时才允许 `reject`。
@@ -82,7 +82,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
      - **产物**：`<rel_path>`
      - **本轮消耗**：`<model_name>` · `<duration>` · `<total_tokens>` tokens
      ```
-   - **④ 确认门禁卡**（≤20 行，列清待拍板事实与明确编号选项，附看板链接 `http://127.0.0.1:8765/board`）
+   - **④ 确认门禁卡**（≤20 行，列清待拍板事实与明确编号选项，附 `gate_request` 返回的 `web_gate_url`）
      ```markdown
      ### ⏸ 确认点①/②/③/④ · <门禁名称>（<story_key>）
      - **核对摘要**：<关键文档/仓库/分支/diff 或 API 变动>
@@ -93,7 +93,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
      | 2 | …… |
      | 3 | …… |
 
-     > 看板与追踪：http://127.0.0.1:8765/board
+     > 看板与追踪：<使用 gate_request 返回的 web_gate_url>
      ```
    - **⑤ 阻塞 / 问人卡**
      ```markdown
@@ -126,7 +126,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
 4. **核心边界（严禁越界）**：
    - **禅道/原文档写什么就还原什么**（保留正文与评论中的客观事实，不覆盖、不脑补原文未提及的业务规则）；
    - **不要在未读业务代码的提取阶段做主观合理性挑刺或发散瞎问**（结合代码现状的需求合理性审查归 `design` 阶段负责）。
-5. 完成后通过 `artifact_commit` 提交落盘（`files` 中每项使用 `rel_path` / `kind` / `content` 字段，例如 `[{"rel_path": "01-requirement/req.md", "kind": "requirement_doc", "content": "..."}, {"rel_path": ".receipts/<execution_id>.json", "kind": "handoff_json", "content": "..."}]`；**严禁手算 SHA-256 或写校验脚本**，哈希由 `artifact_commit` 自动计算），尽量 2～3 轮工具调用内收工，向总指挥返回结构化摘要（含建议 `change_repos` 与 `reference_repos`）。
+5. 完成后通过 `artifact_commit` 提交落盘（`files` 中每项使用 `rel_path` / `kind` / `content` 字段，例如 `[{"rel_path": "01-requirement/req.md", "kind": "requirement_doc", "content": "..."}, {"rel_path": "tracks/<track_key>/.receipts/<execution_id>.json", "kind": "handoff_json", "content": "..."}]`；**严禁手算 SHA-256 或写校验脚本**，哈希由 `artifact_commit` 自动计算），尽量 2～3 轮工具调用内收工，向总指挥返回结构化摘要（含建议 `change_repos` 与 `reference_repos`）。
 """,
     },
     "design": {
@@ -147,13 +147,14 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
 2. **第一拍 · 结合真实代码审查需求合理性（有问题当场刹车！）**：
    - 只读检视 `change_repos` 与 `reference_repos` 的真实代码、表结构、已有接口（`api_list` / `api_get`）及本地知识库（`knowledge_read`）。
    - 对照 `01-requirement/req.md` 以及本 Track 范围裁剪说明（`tracks/<track_key>/01-scope-decisions.md` 或派发 `scope_notes`）核查：需求是否存在逻辑冲突、缺失关键业务边界（如现有代码有优惠券/状态分支但需求未说明）、或与现有契约互斥。**严格遵守本 Track 已确认的范围裁剪，不修改原始 `01-requirement/req.md`**。
-   - **一旦发现疑问或冲突**：**立即停止！一行设计方案和 SQL 都禁止往下写！** 将带代码位置铁证的问题清单写入回执 `.receipts/<execution_id>.json`，返回 `outcome: "need_human"` 交开发者确认。
+   - **搜索止损红线**：在同一仓库查找某个接口/配置/类名时，换词检索满 **3 轮仍未命中**必须立即停止继续 `grep`，按「本仓库未发现直接实现」写入待确认/开放项，严禁无休止空转搜索。
+   - **一旦发现疑问或冲突**：**立即停止！一行设计方案和 SQL 都禁止往下写！** 将带代码位置铁证的问题清单写入回执 `tracks/<track_key>/.receipts/<execution_id>.json`（`outcome` 枚举仅允许 `"succeeded" | "need_human" | "failed"`），返回 `outcome: "need_human"` 交开发者确认。
    - 若本轮是开发者确认后的续接会话：先把确认后的补充业务事实通过 `artifact_commit` 追加写入共享 `01-requirement/clarifications.md`（供前端等其他 Track 同步知晓），再进入第二拍。
 3. **第二拍 · 输出技术设计、独立 SQL 与接口契约草案**：
    - 编写技术设计文档 `02-design/design.md`（明确改动文件、业务步骤、事务/权限/超时/异常边界，禁贴大段实现代码，禁将历史未改代码拉入整改范围）。
    - 若涉及表结构或独立 SQL，输出 `02-design/ddl.sql` 并调用 `spec_lint_files(run_token=...)` 完成 SQL 静态扫描校验。
    - 若涉及对外接口变更，整理平台中立契约 `02-design/api_draft.json` 并调用 `api_diff(publish_mode="draft_mock")` 获取 `preview_hash`。
-   - 调用 `artifact_commit` 提交全部设计产物与 `.receipts/<execution_id>.json` 回执。
+   - 调用 `artifact_commit` 提交全部设计产物与 `tracks/<track_key>/.receipts/<execution_id>.json` 回执（回执内建议附带 `planned_files` 列表供后续门禁自动核对范围差异）。
 """,
     },
     "development": {
@@ -163,6 +164,10 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
         "base_permissions": [
             {"action": "edit", "resource": "*", "effect": "allow"},
             {"action": "shell", "resource": "*", "effect": "ask"},
+            {"action": "shell", "resource": "git status*", "effect": "allow"},
+            {"action": "shell", "resource": "git diff*", "effect": "allow"},
+            {"action": "shell", "resource": "git log*", "effect": "allow"},
+            {"action": "shell", "resource": "git rev-parse*", "effect": "allow"},
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 编码实现角色 (Development)
@@ -171,7 +176,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
 
 ## 严格执行步骤与红线
 1. **规范准入**：首先调用 `spec_get_rules(run_token=...)` 领取必读规范凭证，并用 `skill` 加载下方装配表中的必读规范包。
-2. **建干净分支并加本地目录锁**：调用 `git_prepare_branch(run_token=..., branch_name=...)`（严禁用 shell 手敲 git checkout/commit/push）。
+2. **建干净分支并加本地目录锁**：新开发轮次调用 `git_prepare_branch(run_token=..., branch_name=...)`（严禁用 shell 手敲 git checkout/commit/push/reset --hard；**微调/返工阶段若本分支已绑定且存在未提交改动，无需重复调用 `git_prepare_branch`**，直接复用当前分支即可）。核对自身净 diff 请直接调用只读工具 `git_review_snapshot(run_token=...)`，**严禁跑 `ps`/`lsof`/`curl` 或用 `shell` 翻读 SpecHub 平台源码**。
 3. **按设计快照精准编码**：
    - **历史代码豁免铁律**：仅修改本次需求涉及的新增文件与实质修改逻辑块，**严禁顺手重构、格式化或改写未改动的历史方法**。
    - **禁止私自兜底**：严禁未经确认自行添加自动重试、降级、切换数据源或默认值兜底。设计存在缺口无法实现时，立即停下返回 `outcome: "need_human"`。
@@ -182,7 +187,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
      - 若确认为规则误报，**严禁篡改历史代码或编造假合规**，应停下返回 `outcome: "need_human"` 附上 `finding_id` 与技术依据，请开发者在主会话批准豁免。
 5. **提交行号实证自检表与回执**：
    - 对本轮 `loaded_rule_codes` 中的每条规则构造 `spec_compliance` 数组（`compliant` 必须附带**本次实际变更文件内**的真实 `{file, line}`；`not_applicable` 必须写明不少于 4 字的具体原因）。
-   - 通过 `artifact_commit` 写入 `.receipts/<execution_id>.json` 回执并返回结构化结果。
+   - 通过 `artifact_commit` 写入 `tracks/<track_key>/.receipts/<execution_id>.json`（`outcome` 枚举严格用 `"succeeded" | "need_human" | "failed"`，勿写 `"success"`，`kind` 用 `"handoff_json"`）并返回结构化结果。
 """,
     },
     "code-review": {
@@ -207,7 +212,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
 4. **渲染硬校验 HTML 报告**：
    - 代码按变更仓库逐仓生成 `report_type="code"`，独立 SQL 汇总生成 `report_type="sql"`；
    - 调用 `review_report_render(run_token=..., report_type=..., report=...)`：结论必须严格遵守四级严重度优先级（含任何 Blocker/Major 时结论必须为 `评审不通过`），**严禁为凑通过而删减真实问题项**。
-5. 调用 `artifact_commit` 将评审结构化结论（含 `review_conclusion`、`code_tree_sha`、`report_paths`、`open_findings`）写入 `.receipts/<execution_id>.json` 回执并返回给总指挥。
+5. 调用 `artifact_commit` 将评审结构化结论（含 `review_conclusion`、`code_tree_sha`、`report_paths`、`open_findings`）写入 `tracks/<track_key>/.receipts/<execution_id>.json` 回执并返回给总指挥。
 """,
     },
     "delivery": {
@@ -236,7 +241,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
      4. 本次新增的定时任务注解、MQ 监听 Topic 或跨仓新增接口调用依赖事实；
      5. 接口契约 `api_diff` 变更摘要。
    - **严禁瞎编代码之外的运维部署步骤、防火墙白名单、Nginx 配置或回滚方案**！文末保留空白的 `## 人工补充待办（由开发者按需填写）` 章节即可。
-4. 通过 `artifact_commit` 将 `04-delivery/release-checklist.md`、`04-delivery/api_final.json`（若有）、建议 `commit_message` / `mr_description.md` 及 `.receipts/<execution_id>.json` 回执一并落盘，交总指挥发起确认点④。
+4. 通过 `artifact_commit` 将 `04-delivery/release-checklist.md`、`04-delivery/api_final.json`（若有）、建议 `commit_message` / `mr_description.md` 及 `tracks/<track_key>/.receipts/<execution_id>.json` 回执一并落盘，交总指挥发起确认点④。
 """,
     },
 }

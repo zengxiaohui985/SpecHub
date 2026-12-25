@@ -98,6 +98,7 @@ class GitMetaPatchReq(StrictModel):
     target_branch: str | None = None
     code_tree_sha: dict[str, Any] | None = None
     mr_links: list[dict[str, Any]] | None = None
+    expected_version: int | None = None
 
 
 class GateRequestReq(StrictModel):
@@ -110,7 +111,7 @@ class GateRequestReq(StrictModel):
 
 
 class GateConfirmReq(StrictModel):
-    decision: str  # "approve" | "reject" | "tweak"
+    decision: str  # "approve" | "reject" | "tweak" | "defer"
     payload_sha256: str
     comment: str | None = None
     channel: str = "terminal"

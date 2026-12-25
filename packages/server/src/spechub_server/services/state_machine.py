@@ -156,8 +156,11 @@ def resolve_gate_decision(
 ) -> GateTransitionResult:
     check_can_request_gate(current_stage, gate_type)
 
-    if decision not in ("approve", "reject", "tweak"):
+    if decision not in ("approve", "reject", "tweak", "defer"):
         raise DomainError("INVALID_DECISION", f"不支持的决策值: {decision}")
+
+    if decision == "defer" and gate_type != "git_authorize":
+        raise DomainError("DEFER_NOT_ALLOWED", "defer 暂缓提交仅适用于确认点④ (git_authorize)。")
 
     if decision == "tweak" and gate_type != "confirm_code":
         raise DomainError("TWEAK_NOT_ALLOWED", "tweak 微调快路径仅适用于确认点③ (confirm_code)。")
@@ -197,6 +200,9 @@ def resolve_gate_decision(
         if decision == "approve":
             # Stays in COMMIT_CONFIRMING with approved gate so deterministic push/publish/MR can execute,
             # or moves to COMPLETED once push is recorded.
+            return GateTransitionResult(next_stage="COMMIT_CONFIRMING")
+        if decision == "defer":
+            # Hold in COMMIT_CONFIRMING without re-running delivery so user can commit later in 1 click.
             return GateTransitionResult(next_stage="COMMIT_CONFIRMING")
         return GateTransitionResult(next_stage="DELIVERY_RUNNING")
 

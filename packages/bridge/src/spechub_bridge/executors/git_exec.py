@@ -24,7 +24,10 @@ _GENERATED_NOISE_PREFIXES = (
     "node_modules/",
     "dist/",
     "__pycache__/",
+    ".workbuddy/",
+    ".workbuddy-ai/",
 )
+_GENERATED_NOISE_BASENAMES = (".flattened-pom.xml",)
 
 
 def _run_git(repo_dir: Path, args: list[str], timeout: float = 30.0) -> str:
@@ -54,9 +57,84 @@ def _run_git(repo_dir: Path, args: list[str], timeout: float = 30.0) -> str:
     return out
 
 
-def _is_noise_path(rel: str) -> bool:
-    norm = rel.replace("\\", "/").lstrip("./")
-    return any(norm == p.rstrip("/") or norm.startswith(p) for p in _GENERATED_NOISE_PREFIXES)
+def _strip_dot_slash(raw: str) -> str:
+    norm = raw.strip().strip('"').replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_noise_path(rel: str, extra_patterns: list[str] | None = None) -> bool:
+    norm = _strip_dot_slash(rel)
+    if not norm:
+        return False
+    parts = norm.split("/")
+    base = parts[-1]
+    if base in _GENERATED_NOISE_BASENAMES:
+        return True
+    for p in _GENERATED_NOISE_PREFIXES:
+        seg = p.rstrip("/")
+        if norm == seg or norm.startswith(p) or seg in parts[:-1]:
+            return True
+    for ep in extra_patterns or ():
+        clean = _strip_dot_slash(ep)
+        if not clean:
+            continue
+        if clean.endswith("/") and (norm.startswith(clean) or clean.rstrip("/") in parts[:-1]):
+            return True
+        if base == clean or norm == clean or norm.startswith(clean):
+            return True
+    return False
+
+
+def _filter_unified_diff(diff_text: str, extra_patterns: list[str] | None = None) -> str:
+    """Drop `diff --git` sections whose target path matches `_is_noise_path`."""
+    if not diff_text:
+        return ""
+    out: list[str] = []
+    skip = False
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            tokens = line.strip().split()
+            b_path = tokens[-1][2:] if len(tokens) >= 4 and tokens[-1].startswith("b/") else ""
+            skip = bool(b_path and _is_noise_path(b_path, extra_patterns))
+        if not skip:
+            out.append(line)
+    return "".join(out)
+
+
+def _default_base_ref(repo_dir: Path) -> str | None:
+    for cand in ("origin/master", "origin/main", "master", "main"):
+        try:
+            _run_git(repo_dir, ["rev-parse", "--verify", "--quiet", cand])
+            return cand
+        except BridgeError:
+            continue
+    return None
+
+
+def _ahead_behind(repo_dir: Path, base_ref: str) -> tuple[int, int]:
+    try:
+        out = _run_git(repo_dir, ["rev-list", "--left-right", "--count", f"{base_ref}...HEAD"]).strip()
+        parts = out.split()
+        if len(parts) == 2:
+            return int(parts[1]), int(parts[0])  # (ahead, behind)
+    except (BridgeError, ValueError):
+        pass
+    return 0, 0
+
+
+def _porcelain_dirty_lines(repo_dir: Path, extra_patterns: list[str] | None = None) -> list[str]:
+    out: list[str] = []
+    for ln in _run_git(repo_dir, ["status", "--porcelain"]).splitlines():
+        if len(ln) < 4:
+            continue
+        path_part = ln[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        if not _is_noise_path(path_part, extra_patterns):
+            out.append(ln)
+    return out
 
 
 def resolve_repo_path(
@@ -104,6 +182,7 @@ def inspect_repos_root(
     store: LocalBridgeStore,
     repo_names: list[str] | None = None,
     repos_registry: dict[str, str] | None = None,
+    extra_noise: list[str] | None = None,
 ) -> dict[str, Any]:
     resolved: dict[str, Any] = {}
     targets = repo_names or []
@@ -121,17 +200,28 @@ def inspect_repos_root(
         try:
             path, remote = resolve_repo_path(name, code_roots, (repos_registry or {}).get(name))
             branch = _run_git(path, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
-            status_lines = [
-                ln for ln in _run_git(path, ["status", "--porcelain"]).splitlines() if not _is_noise_path(ln[3:])
-            ]
+            head_commit = _run_git(path, ["rev-parse", "--short=8", "HEAD"]).strip()
+            status_lines = _porcelain_dirty_lines(path, extra_noise)
+            default_base = _default_base_ref(path)
+            ahead, behind = _ahead_behind(path, default_base) if default_base else (0, 0)
             lock = store.get_repo_lock(path)
-            resolved[name] = {
+            entry: dict[str, Any] = {
                 "path": str(path),
                 "remote_url": remote,
                 "current_branch": branch,
+                "head_commit": head_commit,
+                "default_base": default_base,
+                "ahead_of_base": ahead,
+                "behind_base": behind,
                 "clean": len(status_lines) == 0,
+                "dirty_files": status_lines[:10],
                 "local_locked_by": lock,
             }
+            if default_base and ahead > 0 and branch not in _PROTECTED_BRANCHES:
+                entry["base_warning"] = (
+                    f"当前分支 {branch} 相对 {default_base} 领先 {ahead} 个提交；新起需求切分支请确认是否从 {default_base} 切出以防混入其他需求提交。"
+                )
+            resolved[name] = entry
         except BridgeError as exc:
             resolved[name] = {"error": exc.code, "message": exc.message}
 
@@ -152,30 +242,57 @@ def prepare_clean_branches(
     track_id: str,
     existing_target_branch: str | None,
     store: LocalBridgeStore,
+    extra_noise: list[str] | None = None,
+    allow_rename: bool = False,
 ) -> dict[str, Any]:
     branch_name = branch_name.strip()
     if not branch_name or branch_name in _PROTECTED_BRANCHES:
         raise BridgeError("INVALID_BRANCH_NAME", f"禁止直接使用保护分支作为开发分支: {branch_name}")
     if not change_repos:
         raise BridgeError("EMPTY_CHANGE_REPOS", "当前 Track 尚未确认可修改仓库范围 (change_repos)。")
+    if existing_target_branch and branch_name != existing_target_branch and not allow_rename:
+        raise BridgeError(
+            "BRANCH_NAME_MISMATCH",
+            f"当前 Track 已绑定分支 '{existing_target_branch}'，禁止擅自改用新分支名 '{branch_name}'。"
+            "请复用原分支名；微调阶段若本分支已有未提交改动，无需重复调用 git_prepare_branch。",
+            details={"existing_target_branch": existing_target_branch, "requested_branch": branch_name},
+        )
 
     repo_paths = [resolve_repo_path(r, code_roots)[0] for r in change_repos]
-    # 1. Acquire local directory lock BEFORE touching any working tree
-    store.acquire_repo_locks(repo_paths, story_key, track_id, branch_name)
 
-    results = []
+    # 1. Perform ALL read-only validations BEFORE acquiring/updating local locks (never leak or clobber locks!)
+    plan: list[dict[str, Any]] = []
     for r_name, r_path in zip(change_repos, repo_paths):
         cur_branch = _run_git(r_path, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+        explicit_base = (base_ref or "").strip() or None
+        resolved_base = explicit_base or _default_base_ref(r_path)
+
         if cur_branch == branch_name and existing_target_branch == branch_name:
-            base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
-            results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": True})
+            if explicit_base:
+                try:
+                    base_sha = _run_git(r_path, ["rev-parse", explicit_base]).strip()
+                    mb_sha = _run_git(r_path, ["merge-base", "HEAD", explicit_base]).strip()
+                except BridgeError:
+                    raise BridgeError(
+                        "INVALID_BASE_REF",
+                        f"指定的基线引用 '{explicit_base}' 在仓库 {r_name} 中不存在。",
+                    ) from None
+                if mb_sha != base_sha:
+                    raise BridgeError(
+                        "BRANCH_BASE_MISMATCH",
+                        f"仓库 {r_name} 当前分支 {branch_name} 的基线 ({mb_sha[:8]}) 与指定基线 {explicit_base} ({base_sha[:8]}) 不一致，"
+                        "拒绝静默忽略 base_ref。请先由人工处理基线差异后再继续（严禁自动 reset --hard）。",
+                        details={"repo": r_name, "branch": branch_name, "merge_base": mb_sha, "expected_base": base_sha},
+                    )
+            plan.append({"repo": r_name, "path": r_path, "action": "reuse", "start_pt": resolved_base})
             continue
 
-        dirty = [ln for ln in _run_git(r_path, ["status", "--porcelain"]).splitlines() if not _is_noise_path(ln[3:])]
+        dirty = _porcelain_dirty_lines(r_path, extra_noise)
         if dirty:
             raise BridgeError(
                 "DIRTY_WORKING_TREE",
                 f"仓库 {r_name} 存在未提交的本地改动，拒绝自动切分支以防丢失代码: {dirty[:5]}",
+                details={"repo": r_name, "dirty_files": dirty[:10]},
             )
 
         if _has_origin(r_path) and existing_target_branch != branch_name:
@@ -185,15 +302,41 @@ def prepare_clean_branches(
 
         local_branches = [b.strip() for b in _run_git(r_path, ["branch", "--format=%(refname:short)"]).splitlines()]
         if branch_name in local_branches:
-            _run_git(r_path, ["checkout", branch_name])
+            plan.append({"repo": r_name, "path": r_path, "action": "checkout", "start_pt": resolved_base})
         else:
-            start_pt = base_ref or "HEAD"
-            _run_git(r_path, ["checkout", "-b", branch_name, start_pt])
+            start_pt = resolved_base or "HEAD"
+            warn = None
+            if not resolved_base:
+                warn = f"仓库 {r_name} 未找到 origin/master、origin/main、master 或 main，已回退从 HEAD 切分支。"
+            plan.append({"repo": r_name, "path": r_path, "action": "create", "start_pt": start_pt, "warning": warn})
 
-        base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
-        results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": False})
+    # 2. Only acquire/update local lock once every repo passed pre-flight checks
+    store.acquire_repo_locks(repo_paths, story_key, track_id, branch_name)
 
-    return {"target_branch": branch_name, "repos": results}
+    results = []
+    warnings: list[str] = []
+    for item in plan:
+        r_name = item["repo"]
+        r_path = item["path"]
+        action = item["action"]
+        if action == "reuse":
+            base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
+            results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": True, "base_ref": item["start_pt"]})
+        elif action == "checkout":
+            _run_git(r_path, ["checkout", branch_name])
+            base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
+            results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": False, "base_ref": item["start_pt"]})
+        else:
+            _run_git(r_path, ["checkout", "-b", branch_name, item["start_pt"]])
+            base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
+            if item.get("warning"):
+                warnings.append(item["warning"])
+            results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": False, "base_ref": item["start_pt"]})
+
+    res_out: dict[str, Any] = {"target_branch": branch_name, "repos": results}
+    if warnings:
+        res_out["warnings"] = warnings
+    return res_out
 
 
 def build_review_snapshot(
@@ -201,6 +344,7 @@ def build_review_snapshot(
     repos: list[str],
     code_roots: list[str],
     base_branch_hint: str = "HEAD",
+    extra_noise: list[str] | None = None,
 ) -> dict[str, Any]:
     """Read-only snapshot + cryptographic `code_tree_sha` fingerprint (raw diff NEVER leaves local machine!)."""
     code_tree_sha: dict[str, dict[str, str]] = {}
@@ -211,13 +355,14 @@ def build_review_snapshot(
         branch = _run_git(r_path, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
         merge_base = _resolve_merge_base(r_path, base_branch_hint)
 
-        diff_committed_and_work = _run_git(r_path, ["diff", "--unified=3", merge_base])
+        raw_diff = _run_git(r_path, ["diff", "--unified=3", merge_base])
+        diff_committed_and_work = _filter_unified_diff(raw_diff, extra_noise)
         raw_untracked = _run_git(r_path, ["ls-files", "--others", "--exclude-standard"]).splitlines()
         untracked: list[str] = []
         untracked_blobs: list[str] = []
         for raw_rel in raw_untracked:
             f_rel = raw_rel.strip().strip('"')
-            if f_rel and not _is_noise_path(f_rel):
+            if f_rel and not _is_noise_path(f_rel, extra_noise):
                 untracked.append(f_rel)
                 fp = r_path / f_rel
                 if fp.is_file():
@@ -227,7 +372,7 @@ def build_review_snapshot(
         changed_files = [
             f.strip()
             for f in _run_git(r_path, ["diff", "--name-only", merge_base]).splitlines()
-            if f.strip() and not _is_noise_path(f.strip())
+            if f.strip() and not _is_noise_path(f.strip(), extra_noise)
         ]
         all_changed = list(dict.fromkeys([*changed_files, *untracked]))
 

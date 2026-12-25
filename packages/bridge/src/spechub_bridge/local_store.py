@@ -88,13 +88,23 @@ class LocalBridgeStore:
                     session_id TEXT NOT NULL,
                     session_title TEXT NOT NULL DEFAULT '',
                     opencode_url TEXT NOT NULL,
+                    owner_instance_id TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'watching',
                     last_error TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS track_sessions (
+                    track_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    session_title TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(gate_watches)").fetchall()}
+            if "owner_instance_id" not in cols:
+                conn.execute("ALTER TABLE gate_watches ADD COLUMN owner_instance_id TEXT NOT NULL DEFAULT ''")
 
     # ---------- Workspace directory lifecycle (.pending-<key> -> <key>-<title>) ----------
 
@@ -137,6 +147,11 @@ class LocalBridgeStore:
                 (story_key, str(ws_dir), now),
             )
             return ws_dir
+
+    def find_workspace_dir(self, story_key: str) -> Path | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT workspace_dir FROM workspace_map WHERE story_key = ?", (story_key,)).fetchone()
+            return Path(row["workspace_dir"]) if row and row["workspace_dir"] else None
 
     def get_workspace_dir(self, workspace_root: Path, story_key: str, track_key: str = "backend") -> Path:
         with self._connect() as conn:
@@ -214,18 +229,60 @@ class LocalBridgeStore:
         session_id: str,
         session_title: str,
         opencode_url: str,
+        owner_instance_id: str = "",
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO gate_watches("
-                "gate_id, track_id, story_key, gate_type, engine, session_id, session_title, opencode_url, status, last_error, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'watching', NULL, ?, ?) "
+                "gate_id, track_id, story_key, gate_type, engine, session_id, session_title, opencode_url, owner_instance_id, status, last_error, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'watching', NULL, ?, ?) "
                 "ON CONFLICT(gate_id) DO UPDATE SET "
                 "session_id=excluded.session_id, session_title=excluded.session_title, "
-                "opencode_url=excluded.opencode_url, status='watching', last_error=NULL, updated_at=excluded.updated_at",
-                (gate_id, track_id, story_key, gate_type, engine, session_id, session_title, opencode_url, now, now),
+                "opencode_url=excluded.opencode_url, owner_instance_id=excluded.owner_instance_id, "
+                "status='watching', last_error=NULL, updated_at=excluded.updated_at",
+                (gate_id, track_id, story_key, gate_type, engine, session_id, session_title, opencode_url, owner_instance_id, now, now),
             )
+
+    def claim_gate_watch(self, gate_id: str, owner_instance_id: str, *, stale_after_s: int = 120) -> bool:
+        """Atomically take ownership of a watch row only if unowned or its heartbeat expired."""
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        with self._connect() as conn:
+            row = conn.execute("SELECT status, owner_instance_id, updated_at FROM gate_watches WHERE gate_id = ?", (gate_id,)).fetchone()
+            if not row or str(row["status"]) != "watching":
+                return False
+            cur_owner = str(row["owner_instance_id"] or "")
+            if cur_owner and cur_owner != owner_instance_id:
+                try:
+                    ts = datetime.fromisoformat(str(row["updated_at"]))
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    if (now_dt - ts).total_seconds() <= stale_after_s:
+                        return False
+                except ValueError:
+                    return False
+            conn.execute(
+                "UPDATE gate_watches SET owner_instance_id = ?, updated_at = ? WHERE gate_id = ? AND status = 'watching'",
+                (owner_instance_id, now, gate_id),
+            )
+            return True
+
+    def touch_gate_watch(self, gate_id: str, owner_instance_id: str) -> bool:
+        """Refresh heartbeat while still owned & watching; returns False if superseded or taken over."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            row = conn.execute("SELECT status, owner_instance_id FROM gate_watches WHERE gate_id = ?", (gate_id,)).fetchone()
+            if not row or str(row["status"]) != "watching":
+                return False
+            cur_owner = str(row["owner_instance_id"] or "")
+            if cur_owner and owner_instance_id and cur_owner != owner_instance_id:
+                return False
+            conn.execute(
+                "UPDATE gate_watches SET owner_instance_id = ?, updated_at = ? WHERE gate_id = ? AND status = 'watching'",
+                (owner_instance_id or cur_owner, now, gate_id),
+            )
+            return True
 
     def supersede_track_watches(self, track_id: str, keep_gate_id: str) -> list[str]:
         now = datetime.now(timezone.utc).isoformat()
@@ -251,7 +308,7 @@ class LocalBridgeStore:
                 (status, (last_error or None), now, gate_id),
             )
 
-    def list_active_gate_watches(self, max_age_hours: int = 24) -> list[dict[str, Any]]:
+    def list_active_gate_watches(self, max_age_hours: int = 24, *, stale_after_s: int | None = None) -> list[dict[str, Any]]:
         now = datetime.now(timezone.utc)
         out: list[dict[str, Any]] = []
         with self._connect() as conn:
@@ -264,9 +321,43 @@ class LocalBridgeStore:
                     ts = datetime.fromisoformat(d["updated_at"])
                     if ts.tzinfo is None:
                         ts = ts.replace(tzinfo=timezone.utc)
-                    if (now - ts).total_seconds() > max_age_hours * 3600:
+                    age_s = (now - ts).total_seconds()
+                    if age_s > max_age_hours * 3600:
+                        continue
+                    cur_owner = str(d.get("owner_instance_id") or "")
+                    if stale_after_s is not None and cur_owner and age_s <= stale_after_s:
+                        # Still actively heartbeated by a live sibling Bridge process — do not steal.
                         continue
                 except ValueError:
                     pass
                 out.append(d)
         return out
+
+    # ---------- Persistent Track <-> orchestrator session bindings ----------
+
+    def bind_track_session(self, track_id: str, session_id: str, session_title: str = "") -> None:
+        if not track_id or not session_id:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO track_sessions(track_id, session_id, session_title, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(track_id) DO UPDATE SET session_id=excluded.session_id, "
+                "session_title=excluded.session_title, updated_at=excluded.updated_at",
+                (track_id, session_id, (session_title or "").strip()[:160], now),
+            )
+
+    def get_track_session(self, track_id: str) -> dict[str, str] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM track_sessions WHERE track_id = ?", (track_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_bound_session_ids(self, *, exclude_track_id: str | None = None) -> set[str]:
+        with self._connect() as conn:
+            if exclude_track_id:
+                rows = conn.execute(
+                    "SELECT session_id FROM track_sessions WHERE track_id != ?", (exclude_track_id,)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT session_id FROM track_sessions").fetchall()
+            return {str(r["session_id"]) for r in rows if r["session_id"]}

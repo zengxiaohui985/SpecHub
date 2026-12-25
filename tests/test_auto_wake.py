@@ -22,6 +22,7 @@ from spechub_bridge.local_store import LocalBridgeStore
 from spechub_bridge.opencode_wake import (
     GateWakeWatcher,
     resolve_opencode_session,
+    resolve_opencode_session_detailed,
     wake_opencode_session,
 )
 from spechub_bridge.remote_client import ServerApiClient
@@ -109,27 +110,46 @@ def test_local_store_gate_watches_and_session_resolution(tmp_path: Path) -> None
     )
     active = store.list_active_gate_watches()
     assert [r["gate_id"] for r in active] == ["g2"]
+    # N6: cross-process ownership & heartbeat protection
+    store.upsert_gate_watch(
+        gate_id="g_live",
+        track_id="t_live",
+        story_key="SH-LIVE",
+        gate_type="confirm_code",
+        engine="opencode2",
+        session_id="ses_live",
+        session_title="SH-LIVE",
+        opencode_url="http://127.0.0.1:49999",
+        owner_instance_id="proc_a",
+    )
+    assert store.list_active_gate_watches(stale_after_s=120) == [r for r in active if r["gate_id"] != "g_live"]
+    assert store.claim_gate_watch("g_live", "proc_b", stale_after_s=120) is False
+    assert store.touch_gate_watch("g_live", "proc_b") is False
+    assert store.touch_gate_watch("g_live", "proc_a") is True
+    store.update_gate_watch_status("g_live", "superseded")
+    assert store.touch_gate_watch("g_live", "proc_a") is False
     store.update_gate_watch_status("g2", "woken")
     assert store.list_active_gate_watches() == []
 
-    # OpenCode session priority tests
+    # OpenCode session priority tests (N3: NO Pass 3 guessing + directory guard + billing verification flag)
     oc = _MockOpenCodeState()
     oc.sessions = [
         {"id": "ses_sub", "parentID": "ses_build", "agent": "spechub-development", "title": "SH-100 sub", "time": {"updated": 999}},
-        {"id": "ses_other", "agent": "spechub", "title": "其他需求", "time": {"updated": 500}},
-        {"id": "ses_build", "agent": "build", "title": "继续 SH-100", "time": {"updated": 400}},
-        {"id": "ses_main", "agent": "spechub", "title": "继续 SH-100", "time": {"updated": 300}},
+        {"id": "ses_other", "agent": "spechub", "title": "其他需求", "directory": "/ws/other", "time": {"updated": 500}},
+        {"id": "ses_build", "agent": "build", "title": "继续 SH-100", "directory": "/ws/sh100", "time": {"updated": 400}},
+        {"id": "ses_main", "agent": "spechub", "title": "继续 SH-100", "directory": "/ws/sh100", "time": {"updated": 300}},
     ]
     srv, url = _start_mock_opencode(oc)
     try:
-        # Prefers title matching story_key AND agent == 'spechub'
-        assert resolve_opencode_session(url, story_key="SH-100") == ("ses_main", "继续 SH-100")
-        # Falls back to title match even if agent accidentally switched to build
+        # Prefers title matching story_key AND agent == 'spechub' AND directory match -> verified_for_billing=True
+        assert resolve_opencode_session_detailed(url, story_key="SH-100", expected_dirs=["/ws/sh100"]) == ("ses_main", "继续 SH-100", True)
+        # Wrong directory must NOT match even with matching title
+        assert resolve_opencode_session_detailed(url, story_key="SH-100", expected_dirs=["/ws/different"]) is None
+        # Falls back to title match on build tab -> verified_for_billing=False (wake only, NOT billing!)
         oc.sessions = [s for s in oc.sessions if s["id"] != "ses_main"]
-        assert resolve_opencode_session(url, story_key="SH-100") == ("ses_build", "继续 SH-100")
-        # Falls back to newest spechub excluding already bound sessions
-        assert resolve_opencode_session(url, story_key="SH-999") == ("ses_other", "其他需求")
-        assert resolve_opencode_session(url, story_key="SH-999", exclude_session_ids={"ses_other"}) is None
+        assert resolve_opencode_session_detailed(url, story_key="SH-100", expected_dirs=["/ws/sh100"]) == ("ses_build", "继续 SH-100", False)
+        # N3: Non-matching story_key MUST return None (never guess newest unrelated spechub session!)
+        assert resolve_opencode_session(url, story_key="SH-999") is None
 
         ok, _ = wake_opencode_session(url, "ses_build", "1111-2222-3333", "hello wake")
         assert ok is True

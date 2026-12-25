@@ -601,7 +601,8 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
         payload_sha256=agg_hex,
     )
     g4_id = g4["data"]["gate_id"]
-    rt.gate_confirm(gate_id=g4_id, decision="approve", payload_sha256=agg_hex)
+    g4_sha = g4["data"]["payload_sha256"]
+    rt.gate_confirm(gate_id=g4_id, decision="approve", payload_sha256=g4_sha)
 
     # Sneaky edit AFTER review confirmation MUST be blocked by `CODE_TREE_MISMATCH`!
     original_content = order_java.read_text(encoding="utf-8")
@@ -1269,4 +1270,231 @@ def test_artifact_preview_lazy_versions_and_sandbox(live_pg_server: str, tmp_pat
     assert nf.status_code == 404 and nf.json()["code"] == "ARTIFACT_NOT_FOUND"
     bad = _httpx.get(f"{live_pg_server}/api/v1/artifacts/not-a-uuid")
     assert bad.status_code == 400 and bad.json()["code"] == "INVALID_UUID"
+
+
+def test_review_18_n1_to_n8_regressions(live_pg_server: str) -> None:
+    """Regressions for independent review 18 findings N1–N8."""
+    import asyncio
+    import hashlib
+    import re
+    import subprocess
+    import tempfile
+    import httpx as _httpx
+    from pathlib import Path as _Path
+    from spechub_content import compiler as _compiler
+    from spechub_server import web_ui
+    from spechub_server.services.gate_waiter import GateWaiterRegistry
+
+    # --- Setup Alice (cookie + Bearer) and project ---
+    _httpx.post(
+        f"{live_pg_server}/api/v1/admin/projects",
+        json={"project_key": "rev18", "name": "Rev18", "repos_registry": ["repo-x"]},
+    )
+    u_alice = _httpx.post(
+        f"{live_pg_server}/api/v1/admin/users",
+        json={
+            "username": "rev18-alice",
+            "display_name": "Alice18",
+            "allowed_gates": ["confirm_design_scope", "confirm_design", "confirm_code", "git_authorize"],
+            "is_admin": False,
+        },
+    ).json()["data"]
+    u_scope = _httpx.post(
+        f"{live_pg_server}/api/v1/admin/users",
+        json={
+            "username": "rev18-scope",
+            "display_name": "ScopeOnly",
+            "allowed_gates": ["confirm_design_scope"],
+            "is_admin": False,
+        },
+    ).json()["data"]
+
+    alice_web = _httpx.Client(base_url=live_pg_server)
+    alice_web.post("/api/v1/auth/login", json={"personal_key": u_alice["issued_key"]})
+    alice_bearer = _httpx.Client(base_url=live_pg_server, headers={"Authorization": f"Bearer {u_alice['issued_key']}"})
+    scope_web = _httpx.Client(base_url=live_pg_server)
+    scope_web.post("/api/v1/auth/login", json={"personal_key": u_scope["issued_key"]})
+
+    # --- N8.1: approve with ordinary comment (no options.scope_notes) must NOT create 01-scope-decisions.md ---
+    ta = alice_web.post(
+        "/api/v1/tasks/init",
+        json={"project_key": "rev18", "track_type": "backend", "external_source": "inline", "title": "N1/N8 test"},
+    ).json()["data"]
+    sid, skey, tid_a, ver_a = ta["story_id"], ta["story_key"], ta["track_id"], ta["version"]
+    d_req = alice_web.post(f"/api/v1/tracks/{tid_a}/dispatch", json={"role": "requirement", "expected_version": ver_a, "engine": "opencode2"}).json()["data"]
+    req_txt = "# Original req\n"
+    alice_web.post(
+        f"/api/v1/stories/{sid}/artifacts",
+        json={"track_id": None, "files": [{"rel_path": "01-requirement/req.md", "kind": "requirement_doc", "sha256": hashlib.sha256(req_txt.encode()).hexdigest(), "content_text": req_txt}]},
+    )
+    r_req = alice_web.post(
+        f"/api/v1/tracks/{tid_a}/record",
+        json={"run_id": d_req["run_id"], "execution_id": d_req["execution_id"], "expected_version": d_req["track_version"], "outcome": "succeeded", "result_json": {}},
+    ).json()["data"]
+    g_sha = hashlib.sha256(b"g1").hexdigest()
+    g1_a = alice_web.post(
+        "/api/v1/gates",
+        json={"track_id": tid_a, "gate_type": "confirm_design_scope", "expected_version": r_req["version"], "summary": "scope", "payload": {"change_repos": ["repo-x"]}, "payload_sha256": g_sha},
+    ).json()["data"]
+    ok_a = alice_web.post(
+        f"/api/v1/gates/{g1_a['gate_id']}/confirm",
+        json={"decision": "approve", "payload_sha256": g_sha, "comment": "同意", "channel": "web"},
+    )
+    assert ok_a.status_code == 200, ok_a.text
+    arts_a = alice_web.get(f"/api/v1/stories/{sid}/artifacts/latest", params={"track_id": tid_a, "include_content": "false"}).json()["data"]
+    assert not any("01-scope-decisions.md" in a["rel_path"] for a in arts_a), arts_a
+
+    # --- N1: Bearer key MUST be blocked from unlock_shared_req=True; Web cookie succeeds & clears req_snapshot_sha ---
+    tb = alice_web.post("/api/v1/tasks/init", json={"story_key": skey, "project_key": "rev18", "track_type": "frontend"}).json()["data"]
+    tid_b, ver_b = tb["track_id"], tb["version"]
+    g1_b = alice_web.post(
+        "/api/v1/gates",
+        json={"track_id": tid_b, "gate_type": "confirm_design_scope", "expected_version": ver_b, "summary": "fe scope", "payload": {"change_repos": ["repo-x"]}, "payload_sha256": g_sha},
+    ).json()["data"]
+    blk_bearer = alice_bearer.post(
+        f"/api/v1/gates/{g1_b['gate_id']}/confirm",
+        json={"decision": "reject", "payload_sha256": g_sha, "comment": "尝试越权解锁", "options": {"unlock_shared_req": True}},
+    )
+    assert blk_bearer.status_code == 403 and blk_bearer.json()["code"] == "WEB_SESSION_REQUIRED", blk_bearer.text
+    raw_no_cookie = _httpx.post(
+        f"{live_pg_server}/api/v1/gates/{g1_b['gate_id']}/confirm",
+        json={"decision": "reject", "payload_sha256": g_sha, "comment": "无Cookie", "options": {"unlock_shared_req": True}},
+    )
+    assert raw_no_cookie.status_code == 403 and raw_no_cookie.json()["code"] == "WEB_SESSION_REQUIRED", raw_no_cookie.text
+    tr_b_chk = alice_web.get(f"/api/v1/tracks/{tid_b}").json()["data"]
+    assert tr_b_chk["story"]["req_status"] == "confirmed"
+    ok_unlock = alice_web.post(
+        f"/api/v1/gates/{g1_b['gate_id']}/confirm",
+        json={"decision": "reject", "payload_sha256": g_sha, "comment": "人工解锁重提", "channel": "web", "options": {"unlock_shared_req": True}},
+    )
+    assert ok_unlock.status_code == 200 and ok_unlock.json()["data"].get("warnings")
+    assert "warnings" in web_ui._APP_HTML and "lastWarningsByTrack" in web_ui._APP_HTML
+
+    # --- N4: wake-receipt transitions delivering -> delivered / failed & 15s timeout degrades ---
+    reg = GateWaiterRegistry()
+    reg.mark_wake_triggered("t1", "ses-t1", "g1")
+    assert reg.get_wake_state("t1", None)["wake_status"] == "delivering"
+    reg.report_wake_result("t1", "g1", delivered=True)
+    assert reg.get_wake_state("t1", None)["wake_status"] == "delivered"
+    reg.report_wake_result("t1", "g1", delivered=False, error="HTTP 500")
+    st_fail = reg.get_wake_state("t1", None)
+    assert st_fail["wake_status"] == "failed" and st_fail["just_triggered"] is False and "HTTP 500" in st_fail["wake_error"]
+    # API endpoint roundtrip
+    wr = alice_web.post(f"/api/v1/gates/{g1_b['gate_id']}/wake-receipt", json={"delivered": True, "session_title": "继续"})
+    assert wr.status_code == 200 and wr.json()["data"]["delivered"] is True
+
+    # --- N5: subscribe BEFORE notify guarantees zero missed wakeup ---
+    async def _test_n5() -> bool:
+        ev = reg.subscribe("g_race")
+        reg.notify("g_race")
+        res = await reg.wait_event(ev, 0.5)
+        reg.unsubscribe("g_race", ev)
+        return res and ("g_race" not in reg._events)
+
+    assert asyncio.run(_test_n5()) is True
+
+    # --- N8.4: user with only confirm_design_scope CANNOT reset_circuit_breaker ---
+    scope_tr = scope_web.post(
+        "/api/v1/tasks/init",
+        json={"project_key": "rev18", "track_type": "backend", "external_source": "inline", "title": "ScopeOnly"},
+    ).json()["data"]
+    rst_deny = scope_web.post(
+        f"/api/v1/tracks/{scope_tr['track_id']}/user-events",
+        json={"expected_version": scope_tr["version"], "action": "reset_circuit_breaker", "payload": {}},
+    )
+    assert rst_deny.status_code == 403, rst_deny.text
+
+    # --- N8.2: open blocker SpecFinding blocks confirm_code `tweak` even if payload says 评审通过 ---
+    d_des = alice_web.post(f"/api/v1/tracks/{tid_a}/dispatch", json={"role": "design", "expected_version": ok_a.json()["data"]["track_version"], "engine": "opencode2"}).json()["data"]
+    r_des = alice_web.post(
+        f"/api/v1/tracks/{tid_a}/record",
+        json={"run_id": d_des["run_id"], "execution_id": d_des["execution_id"], "expected_version": d_des["track_version"], "outcome": "succeeded", "result_json": {}},
+    ).json()["data"]
+    g2_a = alice_web.post(
+        "/api/v1/gates",
+        json={"track_id": tid_a, "gate_type": "confirm_design", "expected_version": r_des["version"], "summary": "d", "payload": {}, "payload_sha256": g_sha},
+    ).json()["data"]
+    ok_g2 = alice_web.post(f"/api/v1/gates/{g2_a['gate_id']}/confirm", json={"decision": "approve", "payload_sha256": g_sha}).json()["data"]
+    d_dev = alice_web.post(f"/api/v1/tracks/{tid_a}/dispatch", json={"role": "development", "expected_version": ok_g2["track_version"], "engine": "opencode2"}).json()["data"]
+    sa_res = alice_web.post(f"/api/v1/runs/{d_dev['run_id']}/spec-ack", json={"rule_codes": ["SQL_OK"]})
+    assert sa_res.status_code == 200, sa_res.text
+    r_dev = alice_web.post(
+        f"/api/v1/tracks/{tid_a}/record",
+        json={
+            "run_id": d_dev["run_id"],
+            "execution_id": d_dev["execution_id"],
+            "expected_version": d_dev["track_version"],
+            "outcome": "succeeded",
+            "changed_files": ["Demo.java"],
+            "result_json": {"spec_compliance": [{"rule_code": "SQL_OK", "status": "compliant", "evidence": [{"file": "Demo.java", "line": 1}]}]},
+        },
+    )
+    assert r_dev.status_code == 200, r_dev.text
+    # Advance to CODE_CONFIRMING via code-review with an open major finding in DB
+    d_rev = alice_web.post(f"/api/v1/tracks/{tid_a}/dispatch", json={"role": "code-review", "expected_version": r_dev.json()["data"]["version"], "engine": "opencode2"}).json()["data"]
+    ls_res = alice_web.post(
+        f"/api/v1/tracks/{tid_a}/lint-sync",
+        json={
+            "run_id": d_rev["run_id"],
+            "triggered_rule_codes": ["SQL_MAJ"],
+            "findings": [
+                {
+                    "finding_fingerprint": "fp-open-maj",
+                    "pack_name": "p",
+                    "rule_code": "SQL_MAJ",
+                    "rule_title": "SQL Major Rule",
+                    "severity": "major",
+                    "file_path": "02-design/ddl.sql",
+                    "line_no": 1,
+                    "message": "major open",
+                }
+            ],
+        },
+    )
+    assert ls_res.status_code == 200, ls_res.text
+    r_rev = alice_web.post(
+        f"/api/v1/tracks/{tid_a}/record",
+        json={"run_id": d_rev["run_id"], "execution_id": d_rev["execution_id"], "expected_version": d_rev["track_version"], "outcome": "succeeded", "result_json": {}},
+    ).json()["data"]
+    g3_a = alice_web.post(
+        "/api/v1/gates",
+        json={"track_id": tid_a, "gate_type": "confirm_code", "expected_version": r_rev["version"], "summary": "fake pass", "payload": {"review_conclusion": "评审通过"}, "payload_sha256": g_sha},
+    ).json()["data"]
+    bad_tweak = alice_web.post(
+        f"/api/v1/gates/{g3_a['gate_id']}/confirm",
+        json={"decision": "tweak", "payload_sha256": g_sha, "comment": "强行微调"},
+    )
+    assert bad_tweak.status_code == 400 and bad_tweak.json()["code"] == "TWEAK_NOT_ALLOWED", bad_tweak.text
+
+    # --- N7: compiler prompt has no hardcoded 127.0.0.1:8765/board and no contradictory gate_wait tail ---
+    prompt = _Path(_compiler.__file__).read_text(encoding="utf-8")
+    assert "127.0.0.1:8765/board" not in prompt
+    assert "并 `gate_wait` 等待确认" not in prompt
+    assert "web_gate_url" in prompt
+
+    # --- N2: real compliance_engine format `02-design/ddl.sql` matches `tracks/backend/02-design/ddl.sql` ---
+    scripts = re.findall(r"<script(?:\s[^>]*)?>([\s\S]*?)</script>", web_ui._APP_HTML)
+    js = "\n;\n".join(s for s in scripts if s.strip()).replace("__INITIAL_VIEW__", "my")
+    fn_start = js.index("function findingsForArtifact(")
+    fn_end = js.index("function buildCodeDocHtml(")
+    fn_code = js[fn_start:fn_end]
+    node_test = fn_code + """
+const fs = [
+  { file_path: "02-design/ddl.sql", rule_code: "SQL_REAL" },
+  { file_path: "02-design/ddl.sql.bak", rule_code: "BAK_NO" },
+  { file_path: "02-design/other_ddl.sql", rule_code: "OTHER_NO" }
+];
+const hit = findingsForArtifact("tracks/backend/02-design/ddl.sql", fs);
+if (hit.length !== 1 || hit[0].rule_code !== "SQL_REAL") {
+  console.error("N2 FAIL:", JSON.stringify(hit));
+  process.exit(1);
+}
+console.log("N2_OK");
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+        tf.write(node_test)
+        p_js = tf.name
+    rc = subprocess.run(["node", p_js], capture_output=True, text=True)
+    assert rc.returncode == 0 and "N2_OK" in rc.stdout, rc.stdout + rc.stderr
+
 

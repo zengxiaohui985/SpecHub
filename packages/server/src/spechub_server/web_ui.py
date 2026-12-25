@@ -753,7 +753,7 @@ const STATUS_LABELS = {
   cancelled: "已取消",
   in_flight: "进行中"
 };
-const DECISION_LABELS = { approve: "通过", reject: "退回", tweak: "微调" };
+const DECISION_LABELS = { approve: "通过", reject: "退回", tweak: "微调", defer: "暂缓提交" };
 const VIEW_META = {
   my:         ["我的需求", "只把需要你拍板的放最上面，其余安静追踪"],
   team:       ["团队看板", "一眼看清全队前后端进展、谁在等谁"],
@@ -791,6 +791,7 @@ const state = {
   showFixedFindingsOnCode: false,
   artifactBodyCache: {},
   artifactVersionsCache: {},
+  lastWarningsByTrack: {},
   _artLatestByKey: {},
   _artFetchInflight: {},
   _artVerInflight: {},
@@ -905,18 +906,29 @@ function findTrack(trackId){
   return null;
 }
 function isRunningStage(stage){ return String(stage || "").endsWith("_RUNNING"); }
+function wakeStatusOf(t){
+  const w = t && t.auto_wake;
+  if(!w) return "idle";
+  if(w.wake_status) return String(w.wake_status);
+  return w.just_triggered ? "delivered" : "idle";
+}
 function isAutoWaking(t){
-  return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run && !!(t.auto_wake && t.auto_wake.just_triggered);
+  const ws = wakeStatusOf(t);
+  return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run && (ws === "delivering" || ws === "delivered");
+}
+function isWakeFailed(t){
+  return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run && wakeStatusOf(t) === "failed";
 }
 function isWaitingResume(t){
-  return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run && !isAutoWaking(t);
+  return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run && !isAutoWaking(t) && !isWakeFailed(t);
 }
 function statusMeta(t){
   if(t.status === "cancelled") return { label: "已作废", cls: "", dot: "var(--sub)" };
   if(t.status === "blocked")   return { label: "已暂停·待排查", cls: "b-err", dot: "var(--err)" };
   if(t.status === "completed") return { label: "已完成", cls: "b-ok", dot: "var(--ok)" };
   if(t.pending_gate)           return { label: STAGE_TEXT[t.current_stage] || "等你确认", cls: "b-warn", dot: "var(--warn)" };
-  if(isAutoWaking(t))          return { label: "正在唤醒续跑…", cls: "b-pri", dot: "var(--pri)" };
+  if(isAutoWaking(t))          return { label: wakeStatusOf(t) === "delivering" ? "唤醒指令投递中…" : "已唤醒续跑中", cls: "b-pri", dot: "var(--pri)" };
+  if(isWakeFailed(t))          return { label: "自动唤醒未送达", cls: "b-err", dot: "var(--err)" };
   if(isWaitingResume(t))       return { label: `待终端接手 · ${STEPS[STAGE_TO_STEP[t.current_stage]??0]?.label || ""}`, cls: "b-warn", dot: "var(--warn)" };
   return { label: STAGE_TEXT[t.current_stage] || "进行中", cls: "b-pri", dot: "var(--pri)" };
 }
@@ -1127,8 +1139,8 @@ function findingsForArtifact(relPath, findings){
   const normRel = String(relPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
   if(!normRel || !Array.isArray(findings)) return [];
   return findings.filter(f => {
-    const fp = String(f.file_path || "").replace(/\\/g, "/");
-    return !!fp && (fp === normRel || fp.endsWith("/" + normRel));
+    const fp = String(f.file_path || "").replace(/\\/g, "/").replace(/^\/+/, "");
+    return !!fp && (fp === normRel || fp.endsWith("/" + normRel) || normRel.endsWith("/" + fp));
   });
 }
 function buildCodeDocHtml(text, lang, fileFindings, showFindings, showFixed){
@@ -2143,12 +2155,23 @@ function renderDetailView(){
   } else if(isAutoWaking(t)){
     const resumeCmd = `继续 ${s.story_key}`;
     const wt = (t.auto_wake && t.auto_wake.session_title) ? `「${esc(t.auto_wake.session_title)}」` : "";
+    const delivering = wakeStatusOf(t) === "delivering";
     callout = `<div class="callout ok" style="background:var(--pri-soft);border-color:color-mix(in srgb,var(--pri) 28%,transparent)">
       <div style="min-width:0;flex:1">
-        <div class="callout-title" style="color:var(--pri)">已自动唤醒 OpenCode 会话${wt}</div>
-        <div class="callout-desc">已将你的拍板意见推送回本地终端，通常 2～5 秒内自动接手继续执行，无需切回终端操作。</div>
+        <div class="callout-title" style="color:var(--pri)">${delivering ? `唤醒指令投递中${wt}…` : `已自动唤醒 OpenCode 会话${wt}`}</div>
+        <div class="callout-desc">${delivering ? "正在等待本地 Bridge 确认投递结果（超过 15 秒未回执将自动转为手动续跑提示）。" : "本地 Bridge 已确认送达拍板意见，终端通常 2～5 秒内自动接手继续执行。"}</div>
       </div>
       <button class="btn btn-sm" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">备用指令</button>
+    </div>`;
+  } else if(isWakeFailed(t)){
+    const resumeCmd = `继续 ${s.story_key}`;
+    const reason = (t.auto_wake && t.auto_wake.wake_error) ? String(t.auto_wake.wake_error) : "未能确认 OpenCode 会话收到唤醒指令";
+    callout = `<div class="callout warn" style="border-color:var(--err-bd);background:var(--err-soft)">
+      <div style="min-width:0;flex:1">
+        <div class="callout-title" style="color:var(--err)">自动唤醒未送达</div>
+        <div class="callout-desc">${esc(reason)}。请在 OpenCode 窗口手动发送 <code>${esc(resumeCmd)}</code> 即可拉取最新拍板并继续。</div>
+      </div>
+      <button class="btn btn-err" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">复制指令</button>
     </div>`;
   } else if(isWaitingResume(t)){
     const resumeCmd = `继续 ${s.story_key}`;
@@ -2159,6 +2182,17 @@ function renderDetailView(){
       </div>
       <button class="btn" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">复制指令</button>
     </div>`;
+  }
+
+  const lastWarns = state.lastWarningsByTrack[t.track_id] || [];
+  if(lastWarns.length){
+    callout = `<div class="callout warn" style="margin-bottom:10px">
+      <div style="min-width:0;flex:1">
+        <div class="callout-title">操作提示与跨端影响提醒</div>
+        <div class="callout-desc" style="display:flex;flex-direction:column;gap:3px">${lastWarns.map(w => `<span>• ${esc(w)}</span>`).join("")}</div>
+      </div>
+      <button class="btn btn-sm" data-act="dismiss-warns" data-tid="${esc(t.track_id)}">知道了</button>
+    </div>` + callout;
   }
 
   // Left Tabs Body
@@ -2324,7 +2358,8 @@ function renderDetailView(){
           "phase","story_key","external_source","external_ref","directory_manifest_sha256","payload_sha256",
           "code_tree_sha","artifacts","change_repos","reference_repos","scope_notes","requirement_summary",
           "revision_note","open_questions","review_conclusion","review_verdict","lint","compile","commit_push",
-          "highlights","issues","changed_files","design_doc","review_report","target_branch","confirmed_options","figma_url","choices"
+          "highlights","issues","changed_files","design_doc","review_report","target_branch","confirmed_options","figma_url","choices",
+          "is_review_stale","reviewed_diff_sha256","current_diff_sha256","scope_gaps"
         ]);
         const extraRows = Object.entries(payload).filter(([k,v]) => !handledKeys.has(k) && v !== null && v !== undefined && v !== "");
         if(extraRows.length){
@@ -2340,7 +2375,7 @@ function renderDetailView(){
           : (pg.gate_type === "git_authorize" ? "确认通过后将执行最终提交、推送及创建 PR/MR。" : "确认通过后将自动推进至下一阶段。"));
 
         const choices = Array.isArray(payload.choices)
-          ? payload.choices.filter(c => c && typeof c === "object" && c.label && ["approve","tweak","reject","cancel"].includes(String(c.decision||"").toLowerCase()))
+          ? payload.choices.filter(c => c && typeof c === "object" && c.label && ["approve","tweak","reject","defer","cancel"].includes(String(c.decision||"").toLowerCase()))
           : [];
         const choicesHtml = choices.length ? `
           <div style="display:flex;flex-direction:column;gap:8px">
@@ -2348,8 +2383,8 @@ function renderDetailView(){
             <div style="display:flex;flex-direction:column;gap:8px" id="cf-choices">
               ${choices.map((c, ci) => {
                 const dec = String(c.decision).toLowerCase();
-                const decLbl = dec==="approve"?"通过":(dec==="tweak"?"微调":(dec==="reject"?"退回":"作废"));
-                const decCls = dec==="approve"?"b-ok":(dec==="reject"?"b-err":(dec==="cancel"?"":"b-warn"));
+                const decLbl = dec==="approve"?"通过":(dec==="tweak"?"微调":(dec==="defer"?"暂缓":(dec==="reject"?"退回":"作废")));
+                const decCls = dec==="approve"?"b-ok":(dec==="reject"?"b-err":(dec==="cancel"||dec==="defer"?"":"b-warn"));
                 return `<button type="button" class="art-item" style="flex-direction:row;align-items:flex-start;justify-content:space-between;gap:10px" data-act="apply-choice" data-idx="${ci}">
                   <div style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1">
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -2364,10 +2399,17 @@ function renderDetailView(){
             </div>
           </div>` : "";
 
+        const staleWarnHtml = payload.is_review_stale === true
+          ? `<div class="callout warn" style="padding:10px 12px;margin:0"><div class="callout-desc" style="margin:0;color:var(--warn)"><b>⚠ 当前代码为微调后版本，尚未重新独立评审</b>（旧评审指纹：<code>${esc(String(payload.reviewed_diff_sha256||"").slice(0,18))}</code> ≠ 当前：<code>${esc(String(payload.current_diff_sha256||"").slice(0,18))}</code>）。</div></div>`
+          : "";
+        const scopeGaps = Array.isArray(payload.scope_gaps) ? payload.scope_gaps : [];
+        const scopeGapsHtml = scopeGaps.length
+          ? `<div class="callout err" style="padding:10px 12px;margin:0"><div class="callout-desc" style="margin:0;color:var(--err)"><b>⚠ 较原设计文件清单缺少以下变更文件：</b>${scopeGaps.map(f => `<code>${esc(f)}</code>`).join("、")}</div></div>`
+          : "";
         const wakeInfo = t.auto_wake || {};
         const wakeChipHtml = wakeInfo.active
           ? `<div style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--ok)"><span class="badge b-ok">自动唤醒已连接</span><span>${wakeInfo.session_title ? `会话「${esc(wakeInfo.session_title)}」· ` : ""}拍板后将自动在终端续跑，无需切回输入</span></div>`
-          : `<div style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--sub)"><span class="badge">未连自动唤醒</span><span>未检测到本地 Bridge 监听；拍板后如终端未动，可复制「继续」指令恢复</span></div>`;
+          : `<div style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--sub)"><span class="badge">未连自动唤醒</span><span>未检测到新版 Bridge 监听（如刚更新请执行 <code>opencode reload</code>）；拍板后如终端未动，可复制「继续」指令恢复</span></div>`;
         leftHtml = `<div style="display:flex;flex-direction:column;gap:16px">
           <div class="callout warn" style="padding:14px 16px;flex-direction:column;align-items:flex-start;gap:4px">
             <div class="callout-title">${esc(GATE_LABELS[pg.gate_type] || "待确认")}</div>
@@ -2375,6 +2417,8 @@ function renderDetailView(){
             <div class="callout-desc" style="margin:0">${gateHint}</div>
             ${wakeChipHtml}
           </div>
+          ${staleWarnHtml}
+          ${scopeGapsHtml}
 
           ${ctxBlocks.length ? `<div style="display:flex;flex-direction:column;gap:14px;padding:14px 16px;border:1px solid var(--bd);border-radius:12px;background:var(--card)">${ctxBlocks.join("")}</div>` : ""}
 
@@ -2403,7 +2447,8 @@ function renderDetailView(){
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button class="btn btn-pri" onclick="submitGateDecision('approve')">✓ ${isScope ? "确认通过，进入方案设计" : (isCode ? "确认通过，进入提交与交付" : "确认通过")}</button>
               ${isCode && reviewPassed ? `<button class="btn" onclick="submitGateDecision('tweak')">轻量微调（免重评）</button>` : ""}
-              <button class="btn" onclick="submitGateDecision('reject')">${isScope ? "退回重新提取" : "退回修改"}</button>
+              ${pg.gate_type === "git_authorize" ? `<button class="btn" onclick="submitGateDecision('defer')">暂缓提交（保留进度）</button>` : ""}
+              <button class="btn" onclick="submitGateDecision('reject')">${isScope ? "退回重新提取" : (pg.gate_type === "git_authorize" ? "退回重出交付" : "退回修改")}</button>
             </div>
             <button class="btn btn-err-ghost" onclick="submitCancelStory()">作废该需求</button>
           </div>
@@ -2574,7 +2619,7 @@ async function applyGateChoice(idx){
   const found = findTrack(state.selectedTrackId);
   if(!found || !found.track.pending_gate) return;
   const raw = (found.track.pending_gate.payload || {}).choices;
-  const list = Array.isArray(raw) ? raw.filter(c => c && typeof c === "object" && c.label && ["approve","tweak","reject","cancel"].includes(String(c.decision||"").toLowerCase())) : [];
+  const list = Array.isArray(raw) ? raw.filter(c => c && typeof c === "object" && c.label && ["approve","tweak","reject","defer","cancel"].includes(String(c.decision||"").toLowerCase())) : [];
   const ch = list[idx]; if(!ch) return;
   const dec = String(ch.decision).toLowerCase();
   if(dec === "cancel"){ await submitCancelStory(); return; }
@@ -2628,11 +2673,18 @@ async function submitGateDecision(decision){
     }
     toast("操作失败：" + r.message, "err"); return;
   }
+  if(Array.isArray(r.data.warnings) && r.data.warnings.length){
+    state.lastWarningsByTrack[found.track.track_id] = r.data.warnings.map(String);
+    toast(r.data.warnings.join("；"), "err");
+  } else {
+    delete state.lastWarningsByTrack[found.track.track_id];
+  }
   if(r.data.auto_wake_active){
     const wt = r.data.auto_wake_session_title ? `「${r.data.auto_wake_session_title}」` : "";
-    toast(`已确认，正在自动唤醒 OpenCode 会话${wt}续跑…`, "ok");
+    toast(`已确认，正在向 OpenCode 会话${wt}投递唤醒指令…`, "ok");
     setTimeout(() => { if(state.view === "detail"){ refreshAll(false); reloadDetail(); } }, 3500);
-  } else {
+    setTimeout(() => { if(state.view === "detail"){ refreshAll(false); reloadDetail(); } }, 16500);
+  } else if(!(Array.isArray(r.data.warnings) && r.data.warnings.length)) {
     toast(`已推进至 ${STAGE_TEXT[r.data.next_stage] || r.data.next_stage}`, "ok");
   }
   state.detailTab = "overview";
@@ -2941,6 +2993,10 @@ document.addEventListener("click", ev => {
     state.detailTab = "artifacts";
     const hit = (state.artifactsData || []).find(a => a.artifact_id === state.selectedArtifactId);
     if(hit && isReceiptArtifact(hit)) state.receiptsOpen = true;
+    renderDetailView();
+  }
+  else if(act === "dismiss-warns"){
+    delete state.lastWarningsByTrack[el.dataset.tid || ""];
     renderDetailView();
   }
   else if(act === "apply-choice"){ applyGateChoice(Number(el.dataset.idx || 0)); }

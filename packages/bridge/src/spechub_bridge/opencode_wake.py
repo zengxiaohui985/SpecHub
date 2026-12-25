@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -30,6 +31,8 @@ from spechub_bridge.local_store import BridgeError, LocalBridgeStore
 from spechub_bridge.remote_client import ServerApiClient
 
 logger = logging.getLogger(__name__)
+
+BRIDGE_CODE_VERSION = "2026-12-26.1"
 
 _GATE_LABELS: dict[str, str] = {
     "confirm_design_scope": "确认点① · 需求与范围确认",
@@ -42,6 +45,7 @@ _DECISION_LABELS: dict[str, str] = {
     "approve": "确认通过",
     "tweak": "轻量微调",
     "reject": "退回修改",
+    "defer": "暂缓提交",
 }
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -172,29 +176,64 @@ def _opencode_get_json(opencode_url: str, path: str, *, timeout: float = 4.0) ->
         return None
 
 
-def resolve_opencode_session(
+def _norm_dir(raw: str | Path | None) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        return str(Path(s).expanduser().resolve())
+    except OSError:
+        return s.rstrip("/")
+
+
+def get_opencode_session_info(opencode_url: str, session_id: str) -> dict[str, Any] | None:
+    """Read metadata for a single OpenCode session (used for O1 agent guard and O3 idle detection)."""
+    sid = (session_id or "").strip()
+    if not sid or not opencode_url:
+        return None
+    body = _opencode_get_json(opencode_url, f"/api/session/{sid}", timeout=3.0)
+    data = (body or {}).get("data")
+    return data if isinstance(data, dict) else None
+
+
+def _dir_matches(s: dict[str, Any], norm_expected: set[str]) -> bool:
+    if not norm_expected:
+        return True
+    sdir = _norm_dir(s.get("directory") or (s.get("location") or {}).get("directory"))
+    if not sdir:
+        return True
+    return sdir in norm_expected
+
+
+def resolve_opencode_session_detailed(
     opencode_url: str,
     *,
     story_key: str,
     preferred_session_id: str | None = None,
     exclude_session_ids: set[str] | None = None,
-) -> tuple[str, str] | None:
-    """Pick the best live top-level OpenCode session `(session_id, title)` for a Story."""
+    expected_dirs: list[str] | set[str] | None = None,
+) -> tuple[str, str, bool] | None:
+    """Resolve `(session_id, title, verified_for_billing)` without ever guessing unrelated sessions (N3)."""
     pref = (preferred_session_id or os.environ.get("OPENCODE_SESSION_ID") or "").strip()
-    excluded = {s for s in (exclude_session_ids or set()) if s}
     if pref:
         body = _opencode_get_json(opencode_url, f"/api/session/{pref}")
         if body:
             data = body.get("data") or {}
             sid = str(data.get("id") or pref)
-            return sid, str(data.get("title") or sid)
+            return sid, str(data.get("title") or sid), True
 
     body = _opencode_get_json(opencode_url, "/api/session")
     items = (body or {}).get("data") or []
     if not isinstance(items, list):
         return None
 
-    top_level = [s for s in items if isinstance(s, dict) and s.get("id") and not s.get("parentID")]
+    norm_expected = {_norm_dir(d) for d in (expected_dirs or []) if _norm_dir(d)}
+    excluded = {s for s in (exclude_session_ids or set()) if s}
+    top_level = [
+        s
+        for s in items
+        if isinstance(s, dict) and s.get("id") and not s.get("parentID") and str(s["id"]) not in excluded
+    ]
 
     def _updated_ts(s: dict[str, Any]) -> int:
         t = s.get("time") or {}
@@ -203,25 +242,45 @@ def resolve_opencode_session(
         except (TypeError, ValueError):
             return 0
 
+    def _dir_ok(s: dict[str, Any]) -> bool:
+        return _dir_matches(s, norm_expected)
+
     top_level.sort(key=_updated_ts, reverse=True)
     key_lc = (story_key or "").strip().lower()
+    if not key_lc:
+        return None
 
-    # Pass 1: title explicitly mentions story_key AND agent == spechub
-    if key_lc:
-        for s in top_level:
-            if key_lc in str(s.get("title") or "").lower() and str(s.get("agent") or "") == "spechub":
-                return str(s["id"]), str(s.get("title") or s["id"])
-        # Pass 2: title mentions story_key (even if tab accidentally switched to Build)
-        for s in top_level:
-            if key_lc in str(s.get("title") or "").lower():
-                return str(s["id"]), str(s.get("title") or s["id"])
-
-    # Pass 3: newest `spechub` session not bound to another Track
+    # Pass 1 (verified): title explicitly mentions story_key AND agent == spechub AND directory matches
     for s in top_level:
-        sid = str(s["id"])
-        if str(s.get("agent") or "") == "spechub" and sid not in excluded:
-            return sid, str(s.get("title") or sid)
+        if _dir_ok(s) and key_lc in str(s.get("title") or "").lower() and str(s.get("agent") or "") == "spechub":
+            return str(s["id"]), str(s.get("title") or s["id"]), True
+
+    # Pass 2 (wake-only, NOT trusted for billing): title explicitly mentions story_key AND directory matches
+    for s in top_level:
+        if _dir_ok(s) and key_lc in str(s.get("title") or "").lower():
+            return str(s["id"]), str(s.get("title") or s["id"]), False
+
+    # Pass 3 intentionally removed (N3): never guess newest unrelated `spechub` session.
     return None
+
+
+def resolve_opencode_session(
+    opencode_url: str,
+    *,
+    story_key: str,
+    preferred_session_id: str | None = None,
+    exclude_session_ids: set[str] | None = None,
+    expected_dirs: list[str] | set[str] | None = None,
+) -> tuple[str, str] | None:
+    """Backward-compatible wrapper returning `(session_id, title)` or `None`."""
+    res = resolve_opencode_session_detailed(
+        opencode_url,
+        story_key=story_key,
+        preferred_session_id=preferred_session_id,
+        exclude_session_ids=exclude_session_ids,
+        expected_dirs=expected_dirs,
+    )
+    return (res[0], res[1]) if res else None
 
 
 def format_web_gate_wake_message(story_key: str, track_id: str, gate_data: dict[str, Any]) -> str:
@@ -279,11 +338,120 @@ def wake_opencode_session(opencode_url: str, session_id: str, gate_id: str, text
 class GateWakeWatcher:
     """Manages daemon threads watching pending gates and waking OpenCode on web confirmation."""
 
-    def __init__(self, store: LocalBridgeStore, api: ServerApiClient) -> None:
+    def __init__(self, store: LocalBridgeStore, api: ServerApiClient, *, instance_id: str | None = None) -> None:
         self.store = store
         self.api = api
+        self.instance_id = instance_id or uuid.uuid4().hex[:16]
         self._lock = threading.Lock()
         self._stops: dict[str, threading.Event] = {}
+        self._receipt_stops: dict[str, threading.Event] = {}
+
+    def stop_receipt_watch(self, execution_id: str) -> None:
+        with self._lock:
+            ev = self._receipt_stops.pop(execution_id, None)
+        if ev is not None:
+            ev.set()
+
+    def start_receipt_backfill(
+        self,
+        *,
+        track_id: str,
+        run_id: str,
+        execution_id: str,
+        story_key: str,
+        role: str,
+        receipt_path: Path,
+        session_id: str,
+        opencode_url: str,
+        record_callback: Any,
+        grace_s: float = 45.0,
+        poll_interval_s: float = 10.0,
+        max_wait_s: float = 4 * 3600,
+    ) -> None:
+        """Watch `.receipts/<execution_id>.json`; if orchestrator crashed after subagent finished, backfill `task_record` and wake."""
+        if not execution_id or not receipt_path:
+            return
+        with self._lock:
+            if execution_id in self._receipt_stops and not self._receipt_stops[execution_id].is_set():
+                return
+            stop_ev = threading.Event()
+            self._receipt_stops[execution_id] = stop_ev
+
+        def _loop() -> None:
+            deadline = time.monotonic() + max_wait_s
+            try:
+                while not stop_ev.is_set() and time.monotonic() < deadline:
+                    if stop_ev.wait(poll_interval_s):
+                        return
+                    if not receipt_path.is_file():
+                        continue
+                    try:
+                        age_s = time.time() - receipt_path.stat().st_mtime
+                    except OSError:
+                        continue
+                    if age_s < grace_s:
+                        continue
+
+                    try:
+                        tr_info = self.api.request("GET", f"/api/v1/tracks/{track_id}", timeout=5.0)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    active = tr_info.get("active_run")
+                    if not active or str(active.get("execution_id") or "") != execution_id:
+                        return  # Already recorded or superseded!
+
+                    try:
+                        parsed = json.loads(receipt_path.read_text(encoding="utf-8"))
+                        if not isinstance(parsed, dict):
+                            return
+                    except (OSError, ValueError):
+                        continue
+
+                    raw_out = str(parsed.get("outcome") or "").strip().lower()
+                    if raw_out in ("succeeded", "success"):
+                        outcome = "succeeded"
+                        parsed["outcome"] = "succeeded"
+                    elif raw_out == "need_human":
+                        outcome = "need_human"
+                    elif raw_out == "failed":
+                        outcome = "failed"
+                    elif parsed.get("questions"):
+                        outcome = "need_human"
+                    else:
+                        outcome = "succeeded"
+
+                    expected_ver = int((tr_info.get("track") or {}).get("version") or 0)
+                    try:
+                        res = record_callback(
+                            track_id=track_id,
+                            run_id=run_id,
+                            execution_id=execution_id,
+                            expected_version=expected_ver,
+                            outcome=outcome,
+                            result_json=parsed,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Receipt auto-backfill failed for %s: %s", execution_id, exc)
+                        return
+
+                    if isinstance(res, dict) and res.get("ok") and session_id and opencode_url:
+                        msg_text = (
+                            f"[SpecHub 自动补记回执] 子角色 `{role}` 已完成并落盘回执 `{execution_id}`，"
+                            f"检测到主控未及时记账，Bridge 已自动补调 `task_record(outcome={outcome})`。"
+                            f"请立即调用 `task_inspect(track_id=\"{track_id}\")` 查看最新阶段并继续推进 {story_key}。"
+                        )
+                        wake_opencode_session(opencode_url, session_id, f"rcpt_{execution_id}", msg_text)
+                    return
+            finally:
+                with self._lock:
+                    if self._receipt_stops.get(execution_id) is stop_ev:
+                        self._receipt_stops.pop(execution_id, None)
+
+        threading.Thread(
+            target=_loop,
+            name=f"spechub-rcpt-backfill-{execution_id[:12]}",
+            daemon=True,
+        ).start()
 
     def start_watching(
         self,
@@ -311,6 +479,7 @@ class GateWakeWatcher:
                 session_id=session_id,
                 session_title=session_title,
                 opencode_url=opencode_url,
+                owner_instance_id=self.instance_id,
             )
 
         with self._lock:
@@ -341,10 +510,12 @@ class GateWakeWatcher:
         except Exception:  # noqa: BLE001
             pass
 
-    def resume_persisted_watches(self) -> int:
-        rows = self.store.list_active_gate_watches(max_age_hours=24)
+    def resume_persisted_watches(self, *, stale_after_s: int = 120) -> int:
+        rows = self.store.list_active_gate_watches(max_age_hours=24, stale_after_s=stale_after_s)
         count = 0
         for row in rows:
+            if not self.store.claim_gate_watch(row["gate_id"], self.instance_id, stale_after_s=stale_after_s):
+                continue
             self.start_watching(
                 gate_id=row["gate_id"],
                 track_id=row["track_id"],
@@ -359,6 +530,17 @@ class GateWakeWatcher:
             count += 1
         return count
 
+    def _report_wake_receipt(self, gate_id: str, *, delivered: bool, error: str = "", session_title: str = "") -> None:
+        try:
+            self.api.request(
+                "POST",
+                f"/api/v1/gates/{gate_id}/wake-receipt",
+                json_body={"delivered": delivered, "error": error or None, "session_title": session_title or None},
+                timeout=5.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Wake receipt report skipped for %s: %s", gate_id, exc)
+
     def _deliver_wake(
         self,
         *,
@@ -366,6 +548,7 @@ class GateWakeWatcher:
         track_id: str,
         story_key: str,
         session_id: str,
+        session_title: str = "",
         opencode_url: str,
         gate_data: dict[str, Any],
         stop_ev: threading.Event,
@@ -379,6 +562,7 @@ class GateWakeWatcher:
             ok, detail = wake_opencode_session(opencode_url, session_id, decided_gate_id, text)
             if ok:
                 self.store.update_gate_watch_status(watch_gate_id, "woken")
+                self._report_wake_receipt(decided_gate_id, delivered=True, session_title=session_title)
                 logger.info("Auto-woke OpenCode session %s for gate %s (%s)", session_id, decided_gate_id, detail)
                 return
             last_err = detail
@@ -390,6 +574,7 @@ class GateWakeWatcher:
             if stop_ev.wait(min(2.0 * (attempt + 1), 10.0)):
                 return
         self.store.update_gate_watch_status(watch_gate_id, "failed", last_error=last_err)
+        self._report_wake_receipt(decided_gate_id, delivered=False, error=last_err, session_title=session_title)
 
     def _watch_loop(
         self,
@@ -408,6 +593,9 @@ class GateWakeWatcher:
         backoff_s = 3.0
         try:
             while not stop_ev.is_set() and time.monotonic() < deadline:
+                # Cross-process guard + heartbeat (N6): exit cleanly if superseded or claimed elsewhere.
+                if not self.store.touch_gate_watch(cur_gate_id, self.instance_id):
+                    return
                 try:
                     data = self.api.request(
                         "GET",
@@ -416,6 +604,7 @@ class GateWakeWatcher:
                             "wait": 55,
                             "watcher_session": session_id,
                             "watcher_title": session_title[:120],
+                            "watcher_ver": BRIDGE_CODE_VERSION,
                         },
                         timeout=65.0,
                     )
@@ -440,6 +629,10 @@ class GateWakeWatcher:
                 if status == "pending":
                     continue
 
+                if status == "deferred":
+                    self.store.update_gate_watch_status(cur_gate_id, "done")
+                    return
+
                 if status in ("approved", "rejected", "tweak"):
                     if channel == "web":
                         self._deliver_wake(
@@ -447,6 +640,7 @@ class GateWakeWatcher:
                             track_id=track_id,
                             story_key=story_key,
                             session_id=session_id,
+                            session_title=session_title,
                             opencode_url=opencode_url,
                             gate_data=data,
                             stop_ev=stop_ev,
@@ -462,7 +656,9 @@ class GateWakeWatcher:
                         new_status = str(latest.get("status") or "")
                         new_channel = str(latest.get("channel") or "")
                         if new_gid and new_gid != cur_gate_id and new_status == "pending":
-                            # Seamless handoff after `update-scope` replaced Gate ①
+                            # Only hand off if this instance still owns `cur_gate_id` (N6).
+                            if not self.store.touch_gate_watch(cur_gate_id, self.instance_id):
+                                return
                             self.store.update_gate_watch_status(cur_gate_id, "superseded")
                             cur_gate_id = new_gid
                             self.store.upsert_gate_watch(
@@ -474,6 +670,7 @@ class GateWakeWatcher:
                                 session_id=session_id,
                                 session_title=session_title,
                                 opencode_url=opencode_url,
+                                owner_instance_id=self.instance_id,
                             )
                             with self._lock:
                                 self._stops[cur_gate_id] = stop_ev
@@ -489,6 +686,7 @@ class GateWakeWatcher:
                                 track_id=track_id,
                                 story_key=story_key,
                                 session_id=session_id,
+                                session_title=session_title,
                                 opencode_url=opencode_url,
                                 gate_data=latest,
                                 stop_ev=stop_ev,

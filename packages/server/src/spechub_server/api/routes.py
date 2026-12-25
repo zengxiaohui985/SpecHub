@@ -8,7 +8,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
+from pydantic import BaseModel
 from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -984,6 +985,14 @@ async def record_run(
         run.duration_ms = max(0, int((now_ts - started).total_seconds() * 1000))
     else:
         run.duration_ms = None
+    if isinstance(req.result_json, dict) and "outcome" in req.result_json and req.result_json.get("outcome") is not None:
+        raw_r_out = str(req.result_json["outcome"]).strip()
+        if raw_r_out not in ("succeeded", "need_human", "failed"):
+            raise DomainError(
+                "INVALID_OUTCOME",
+                f"回执 result_json.outcome 取值非法: '{raw_r_out}'（仅允许 'succeeded' | 'need_human' | 'failed'，请勿写 'success'）。",
+            )
+
     run.output_json = req.result_json
     await _touch_story(db, track.story_id)
 
@@ -1090,6 +1099,26 @@ async def record_run(
     if "synced_contract_version" in req.result_json:
         track.synced_contract_version = int(req.result_json["synced_contract_version"])
 
+    dev_warnings: list[str] = []
+    if run.role == "development":
+        last_gp = (
+            await db.execute(
+                select(ToolCall)
+                .where(ToolCall.run_id == run.id, ToolCall.tool_name == "git_prepare_branch")
+                .order_by(ToolCall.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if (
+            last_gp is not None
+            and last_gp.status != "ok"
+            and not str((req.result_json or {}).get("branch_prepare_skipped_reason") or "").strip()
+        ):
+            dev_warnings.append(
+                f"本轮最后一次 git_prepare_branch 失败 ({last_gp.error_code or last_gp.status}) 且无后续成功记录；"
+                "若为微调复用当前工作区改动，请忽略或在回执中注明 branch_prepare_skipped_reason。"
+            )
+
     next_stage = resolve_record_next_stage(track.current_stage, run.role, "succeeded")
     run.status = "succeeded"
     track.current_stage = next_stage
@@ -1109,22 +1138,22 @@ async def record_run(
     )
     await db.commit()
 
-    return {
-        "ok": True,
-        "data": {
-            "accepted": True,
-            "previous_stage": prev_stage,
-            "next_stage": next_stage,
-            "track_status": track.status,
-            "version": track.version,
-            "consecutive_fail_count": 0,
-            "usage_recorded": {
-                "model_name": run.model_name,
-                "total_tokens": run.total_tokens,
-                "source": run.usage_source,
-            },
+    rec_data: dict[str, Any] = {
+        "accepted": True,
+        "previous_stage": prev_stage,
+        "next_stage": next_stage,
+        "track_status": track.status,
+        "version": track.version,
+        "consecutive_fail_count": 0,
+        "usage_recorded": {
+            "model_name": run.model_name,
+            "total_tokens": run.total_tokens,
+            "source": run.usage_source,
         },
     }
+    if dev_warnings:
+        rec_data["warnings"] = dev_warnings
+    return {"ok": True, "data": rec_data}
 
 
 @router.post("/tracks/{track_id}/orchestrator-usage")
@@ -1197,16 +1226,23 @@ async def upsert_orchestrator_usage(
 async def patch_git_meta(
     track_id: str,
     req: GitMetaPatchReq,
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
     if not track:
         raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    _ensure_track_owner_or_admin(user, track)
+    if req.expected_version is not None:
+        _check_cas(track, req.expected_version)
+    if req.code_tree_sha is not None:
+        raise DomainError(
+            "FIELD_READONLY",
+            "禁止通过 PATCH /git-meta 直接改写 code_tree_sha（仅允许通过开发记账或确认点③快照锁定）。",
+            status_code=403,
+        )
     if req.target_branch is not None:
         track.target_branch = req.target_branch
-    if req.code_tree_sha is not None:
-        track.code_tree_sha = req.code_tree_sha
     if req.mr_links is not None:
         track.mr_links = req.mr_links
     await db.commit()
@@ -1296,8 +1332,9 @@ async def handle_user_event(
         return {"ok": True, "data": {"exempted_rules": exempted_codes, "version": track.version}}
 
     if req.action == "reset_circuit_breaker":
-        if not user.is_admin and not (user.allowed_gates or []):
-            raise DomainError("ROLE_FORBIDDEN", "当前账号无任何门禁确认权限，无法解除熔断。", status_code=403)
+        allowed_g = set(user.allowed_gates or [])
+        if not user.is_admin and not (allowed_g & {"confirm_code", "git_authorize"}):
+            raise DomainError("ROLE_FORBIDDEN", "当前账号无代码确认或授权提交权限，无法解除熔断。", status_code=403)
         track.status = "active"
         track.consecutive_fail_count = 0
         track.blocked_reason = None
@@ -1379,33 +1416,95 @@ async def request_gate(
 
     # Expire any prior pending gate on this track
     expired_gids: list[str] = []
-    for old_g in (await db.execute(select(Gate).where(Gate.track_id == track.id, Gate.status == "pending"))).scalars():
-        old_g.status = "expired"
-        expired_gids.append(str(old_g.id))
-    await db.flush()
+    try:
+        for old_g in (await db.execute(select(Gate).where(Gate.track_id == track.id, Gate.status == "pending"))).scalars():
+            old_g.status = "expired"
+            expired_gids.append(str(old_g.id))
+        await db.flush()
 
-    gate = Gate(
-        story_id=track.story_id,
-        track_id=track.id,
-        gate_type=req.gate_type,
-        status="pending",
-        summary=req.summary,
-        payload=req.payload,
-        payload_sha256=req.payload_sha256,
-    )
-    track.version += 1
-    db.add(gate)
-    await _touch_story(db, track.story_id)
-    await db.flush()
-    await append_event(
-        db,
-        story_id=track.story_id,
-        track_id=track.id,
-        event_type="gate_requested",
-        actor=user.username,
-        payload={"gate_id": str(gate.id), "gate_type": req.gate_type, "payload_sha256": req.payload_sha256},
-    )
-    await db.commit()
+        enriched_payload = dict(req.payload or {})
+        if req.gate_type in ("confirm_code", "git_authorize"):
+            cur_sha_map = enriched_payload.get("code_tree_sha")
+            cur_sha_vals = sorted(
+                f"{rk}:{str((rv or {}).get('diff_sha256') or '')}"
+                for rk, rv in (cur_sha_map.items() if isinstance(cur_sha_map, dict) else [])
+            )
+            cur_fp = ",".join(cur_sha_vals)
+            latest_rev = (
+                await db.execute(
+                    select(Run)
+                    .where(Run.track_id == track.id, Run.role == "code-review", Run.status == "succeeded")
+                    .order_by(Run.started_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            rev_out = (latest_rev.output_json or {}) if latest_rev else {}
+            rev_sha_map = rev_out.get("code_tree_sha") if isinstance(rev_out, dict) else None
+            rev_fp = ""
+            if isinstance(rev_sha_map, dict) and rev_sha_map:
+                rev_fp = ",".join(
+                    f"{rk}:{str((rv or {}).get('diff_sha256') or '')}" for rk, rv in sorted(rev_sha_map.items())
+                )
+            if cur_fp:
+                enriched_payload["current_diff_sha256"] = cur_fp
+            if rev_fp:
+                enriched_payload["reviewed_diff_sha256"] = rev_fp
+                if cur_fp:
+                    enriched_payload["is_review_stale"] = rev_fp != cur_fp
+
+            # Detect planned design files missing from current changed_files (`scope_gaps`)
+            latest_des = (
+                await db.execute(
+                    select(Run)
+                    .where(Run.track_id == track.id, Run.role == "design", Run.status == "succeeded")
+                    .order_by(Run.started_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            des_out = (latest_des.output_json or {}) if latest_des else {}
+            planned_raw = (
+                des_out.get("planned_files")
+                or des_out.get("change_files")
+                or []
+                if isinstance(des_out, dict)
+                else []
+            )
+            changed_raw = enriched_payload.get("changed_files") or []
+            if isinstance(planned_raw, list) and planned_raw and isinstance(changed_raw, list):
+                changed_bases = {str(p).replace("\\", "/").split("/")[-1] for p in changed_raw if p}
+                gaps = [
+                    str(pf)
+                    for pf in planned_raw
+                    if pf and str(pf).replace("\\", "/").split("/")[-1] not in changed_bases
+                ]
+                if gaps:
+                    enriched_payload["scope_gaps"] = gaps[:12]
+
+        gate = Gate(
+            story_id=track.story_id,
+            track_id=track.id,
+            gate_type=req.gate_type,
+            status="pending",
+            summary=req.summary,
+            payload=enriched_payload,
+            payload_sha256=req.payload_sha256,
+        )
+        track.version += 1
+        db.add(gate)
+        await _touch_story(db, track.story_id)
+        await db.flush()
+        await append_event(
+            db,
+            story_id=track.story_id,
+            track_id=track.id,
+            event_type="gate_requested",
+            actor=user.username,
+            payload={"gate_id": str(gate.id), "gate_type": req.gate_type, "payload_sha256": req.payload_sha256},
+        )
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise DomainError("GATE_CONFLICT", "该 Track 刚刚已并发发起待确认门禁，请刷新重试。", status_code=409) from None
     for egid in expired_gids:
         gate_waiter.notify(egid)
     warnings: list[str] = []
@@ -1495,6 +1594,7 @@ async def update_gate_scope(
 async def confirm_gate(
     gate_id: str,
     req: GateConfirmReq,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1548,8 +1648,55 @@ async def confirm_gate(
 
     opts = req.options or {}
     unlock_shared_req = bool(opts.get("unlock_shared_req"))
+    if gate.gate_type == "confirm_design_scope" and req.decision == "reject" and unlock_shared_req:
+        auth_hdr = (request.headers.get("authorization") or "").strip().lower()
+        has_cookie = bool(request.cookies.get("spechub_key"))
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").lower()
+        if auth_hdr.startswith("bearer "):
+            raise DomainError(
+                "WEB_SESSION_REQUIRED",
+                "解锁共享需求原文 (unlock_shared_req) 仅限网页端人工操作，禁止通过 Bridge Bearer Key 调用。",
+                status_code=403,
+            )
+        if settings.auth_mode.lower() != "off" and not has_cookie:
+            raise DomainError(
+                "WEB_SESSION_REQUIRED",
+                "解锁共享需求原文 (unlock_shared_req) 需要有效的网页登录会话 Cookie。",
+                status_code=403,
+            )
+        if not has_cookie and sec_fetch_site != "same-origin":
+            raise DomainError(
+                "WEB_SESSION_REQUIRED",
+                "解锁共享需求原文 (unlock_shared_req) 仅限网页同源人工操作。",
+                status_code=403,
+            )
     raw_verdict = str(gate.payload.get("review_conclusion") or gate.payload.get("review_verdict") or "").strip().lower()
     review_passed = raw_verdict in ("评审通过", "approved", "passed")
+    if gate.gate_type == "confirm_code":
+        latest_rev = (
+            await db.execute(
+                select(Run)
+                .where(Run.track_id == track.id, Run.role == "code-review", Run.status == "succeeded")
+                .order_by(Run.started_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if latest_rev and isinstance(latest_rev.output_json, dict):
+            db_verdict = str(
+                latest_rev.output_json.get("review_conclusion")
+                or latest_rev.output_json.get("review_verdict")
+                or ""
+            ).strip().lower()
+            if db_verdict:
+                review_passed = db_verdict in ("评审通过", "approved", "passed")
+    if gate.gate_type == "confirm_code" and req.decision == "tweak" and review_passed:
+        open_findings = (
+            await db.execute(
+                select(SpecFinding).where(SpecFinding.track_id == track.id, SpecFinding.status == "open")
+            )
+        ).scalars().all()
+        if any(str(f.severity or "").lower() in ("blocker", "major", "critical") for f in open_findings):
+            review_passed = False
     transition = resolve_gate_decision(
         gate.gate_type,
         track.current_stage,
@@ -1563,6 +1710,7 @@ async def confirm_gate(
     # Handle explicit unlock of shared requirement doc on reject (multi-track safe)
     if gate.gate_type == "confirm_design_scope" and req.decision == "reject" and unlock_shared_req and story.req_status == "confirmed":
         story.req_status = "draft"
+        story.req_snapshot_sha = None
         siblings = (
             await db.execute(select(Track).where(Track.story_id == story.id, Track.id != track.id))
         ).scalars().all()
@@ -1602,8 +1750,8 @@ async def confirm_gate(
             story.req_status = "confirmed"
             story.req_snapshot_sha = gate.payload_sha256
 
-        # Persist Track-level scope tailoring notes WITHOUT modifying shared `01-requirement/req.md`
-        scope_notes = str(opts.get("scope_notes") or req.comment or "").strip()
+        # Persist Track-level scope tailoring notes ONLY when explicitly provided via `options.scope_notes`
+        scope_notes = str(opts.get("scope_notes") or "").strip()
         if scope_notes:
             gate.payload = {**(gate.payload or {}), "scope_notes": scope_notes}
             note_rel = f"tracks/{track.track_key}/01-scope-decisions.md"
@@ -1635,6 +1783,11 @@ async def confirm_gate(
 
     if transition.lock_design_sha:
         track.design_snapshot_sha = gate.payload_sha256
+        ref_repos_opt = opts.get("reference_repos") if isinstance(opts.get("reference_repos"), list) else None
+        ref_repos_pl = gate.payload.get("reference_repos") if isinstance(gate.payload.get("reference_repos"), list) else None
+        merged_refs = _normalize_repo_list(ref_repos_opt if ref_repos_opt is not None else (ref_repos_pl or []))
+        if merged_refs:
+            track.reference_repos = merged_refs
     if transition.lock_code_sha and isinstance(gate.payload.get("code_tree_sha"), dict):
         track.code_tree_sha = gate.payload["code_tree_sha"]
     if transition.increment_rework:
@@ -1643,7 +1796,7 @@ async def confirm_gate(
     if req.options:
         gate.payload = {**(gate.payload or {}), "confirmed_options": req.options}
 
-    status_map = {"approve": "approved", "reject": "rejected", "tweak": "tweak"}
+    status_map = {"approve": "approved", "reject": "rejected", "tweak": "tweak", "defer": "deferred"}
     gate.status = status_map[req.decision]
     gate.decision = req.decision
     gate.comment = req.comment
@@ -1672,7 +1825,7 @@ async def confirm_gate(
     # Commit DB FIRST, then wake long-polling clients!
     await db.commit()
     watcher = gate_waiter.get_watcher_for_gate(str(gate.id))
-    if req.channel == "web" and watcher:
+    if req.channel == "web" and watcher and req.decision != "defer":
         gate_waiter.mark_wake_triggered(str(track.id), str(watcher.get("session_title") or ""), str(gate.id))
     gate_waiter.notify(str(gate.id))
 
@@ -1693,12 +1846,43 @@ async def confirm_gate(
     return {"ok": True, "data": res_payload}
 
 
+class _WakeReceiptReq(BaseModel):
+    delivered: bool
+    error: str | None = None
+    session_title: str | None = None
+
+
+@router.post("/gates/{gate_id}/wake-receipt")
+async def report_gate_wake_receipt(
+    gate_id: str,
+    req: _WakeReceiptReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Report actual Bridge -> OpenCode wakeup delivery status so Web UI never fakes success (N4)."""
+    g_uuid = _uuid(gate_id, "gate_id")
+    gate = (await db.execute(select(Gate).where(Gate.id == g_uuid))).scalar_one_or_none()
+    if not gate:
+        raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
+    track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
+    _ensure_track_owner_or_admin(user, track)
+    gate_waiter.report_wake_result(
+        str(track.id),
+        str(gate.id),
+        delivered=bool(req.delivered),
+        error=(req.error or ""),
+        session_title=(req.session_title or ""),
+    )
+    return {"ok": True, "data": {"gate_id": str(gate.id), "delivered": bool(req.delivered)}}
+
+
 @router.get("/gates/{gate_id}")
 async def get_or_wait_gate(
     gate_id: str,
     wait: int = Query(default=0, ge=0, le=120),
     watcher_session: str = Query(default=""),
     watcher_title: str = Query(default=""),
+    watcher_ver: str = Query(default=""),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1710,15 +1894,23 @@ async def get_or_wait_gate(
     _ensure_track_owner_or_admin(user, track)
 
     if gate.status == "pending" and watcher_session.strip():
-        gate_waiter.record_watcher(str(gate.id), str(track.id), watcher_session, watcher_title)
+        gate_waiter.record_watcher(str(gate.id), str(track.id), watcher_session, watcher_title, watcher_ver)
 
     if gate.status == "pending" and wait > 0:
         gid_str = str(gate.id)
-        # Release the DB connection & read transaction back to the pool while long-polling!
-        await db.rollback()
-        await gate_waiter.wait_for_decision(gid_str, float(wait))
-        gate = (await db.execute(select(Gate).where(Gate.id == g_uuid))).scalar_one()
-        track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
+        # N5: Subscribe BEFORE releasing the DB transaction, then double-check status once.
+        ev = gate_waiter.subscribe(gid_str)
+        try:
+            await db.rollback()
+            gate = (await db.execute(select(Gate).where(Gate.id == g_uuid))).scalar_one()
+            track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
+            if gate.status == "pending":
+                await db.rollback()
+                await gate_waiter.wait_event(ev, float(wait))
+                gate = (await db.execute(select(Gate).where(Gate.id == g_uuid))).scalar_one()
+                track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
+        finally:
+            gate_waiter.unsubscribe(gid_str, ev)
 
     data: dict[str, Any] = {
         "gate_id": str(gate.id),
