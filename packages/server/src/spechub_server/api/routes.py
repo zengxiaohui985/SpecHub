@@ -1489,41 +1489,112 @@ async def record_tool_calls(
 # ==================== BOARD & METRICS ====================
 
 
+@router.get("/system/info")
+async def system_info(
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    story_cnt = int((await db.execute(select(func.count(Story.id)))).scalar_one())
+    track_cnt = int((await db.execute(select(func.count(Track.id)))).scalar_one())
+    user_cnt = int((await db.execute(select(func.count(User.id)))).scalar_one())
+    db_scheme = settings.database_url.split("://", 1)[0].split("+", 1)[0]
+    return {
+        "ok": True,
+        "data": {
+            "service": "spechub-server",
+            "auth_mode": settings.auth_mode,
+            "max_consecutive_failures": settings.max_consecutive_failures,
+            "db_engine": "PostgreSQL" if "postgres" in db_scheme else db_scheme,
+            "story_count": story_cnt,
+            "track_count": track_cnt,
+            "user_count": user_cnt,
+        },
+    }
+
+
 @router.get("/board/stories")
 async def board_stories(
     _: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     stories = (await db.execute(select(Story).order_by(desc(Story.updated_at)).limit(100))).scalars().all()
+    all_users = {u.id: u for u in (await db.execute(select(User))).scalars().all()}
+    pending_gates_rows = (
+        await db.execute(select(Gate).where(Gate.status == "pending"))
+    ).scalars().all()
+    pending_by_track = {g.track_id: g for g in pending_gates_rows}
+
+    run_rows = (
+        await db.execute(
+            select(
+                Run.track_id,
+                func.coalesce(func.sum(Run.total_tokens), 0),
+                func.max(Run.model_name),
+            ).group_by(Run.track_id)
+        )
+    ).all()
+    run_stats_by_track = {tid: (int(tok or 0), model or "") for tid, tok, model in run_rows}
+
     cards = []
     for s in stories:
         tracks = (await db.execute(select(Track).where(Track.story_id == s.id).order_by(Track.created_at))).scalars().all()
+        track_items = []
+        for t in tracks:
+            owner = all_users.get(t.owner_id) if t.owner_id else None
+            pg = pending_by_track.get(t.id)
+            tot_tok, last_model = run_stats_by_track.get(t.id, (0, ""))
+            track_items.append(
+                {
+                    "track_id": str(t.id),
+                    "track_key": t.track_key,
+                    "track_type": t.track_type,
+                    "stack_profile": t.stack_profile,
+                    "owner_username": owner.username if owner else "",
+                    "owner_display_name": owner.display_name if owner else "未分配",
+                    "current_stage": t.current_stage,
+                    "status": t.status,
+                    "version": t.version,
+                    "change_repos": t.change_repos or [],
+                    "reference_repos": t.reference_repos or [],
+                    "target_branch": t.target_branch or "",
+                    "rework_count": t.rework_count,
+                    "consecutive_fail_count": t.consecutive_fail_count,
+                    "blocked_reason": t.blocked_reason,
+                    "total_tokens": tot_tok,
+                    "last_model": last_model,
+                    "mr_links": t.mr_links or [],
+                    "contract_drift_pending": (
+                        t.track_type == "frontend"
+                        and t.synced_contract_version < s.api_contract_version
+                        and bool(s.api_drift_summary)
+                    ),
+                    "pending_gate": (
+                        {
+                            "gate_id": str(pg.id),
+                            "gate_type": pg.gate_type,
+                            "summary": pg.summary,
+                            "payload": pg.payload or {},
+                            "payload_sha256": pg.payload_sha256,
+                            "created_at": pg.created_at.isoformat() if pg.created_at else None,
+                        }
+                        if pg
+                        else None
+                    ),
+                }
+            )
         cards.append(
             {
                 "story_id": str(s.id),
                 "story_key": s.story_key,
                 "title": s.title,
+                "external_source": s.external_source,
+                "external_ref": s.external_ref,
                 "status": s.status,
                 "req_status": s.req_status,
                 "api_contract_status": s.api_contract_status,
                 "api_contract_version": s.api_contract_version,
-                "tracks": [
-                    {
-                        "track_id": str(t.id),
-                        "track_key": t.track_key,
-                        "track_type": t.track_type,
-                        "current_stage": t.current_stage,
-                        "status": t.status,
-                        "rework_count": t.rework_count,
-                        "mr_links": t.mr_links,
-                        "contract_drift_pending": (
-                            t.track_type == "frontend"
-                            and t.synced_contract_version < s.api_contract_version
-                            and bool(s.api_drift_summary)
-                        ),
-                    }
-                    for t in tracks
-                ],
+                "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+                "tracks": track_items,
             }
         )
     return {"ok": True, "data": cards}
