@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from spechub_bridge import opencode1
 from spechub_bridge.adapters.base import (
     ApiPlatformAdapter,
     GitHostAdapter,
@@ -63,18 +64,44 @@ def cmd_sync(args: argparse.Namespace) -> int:
     proj_dir = Path(args.project_dir).expanduser().resolve() if args.project_dir else Path.cwd()
     results: list[dict[str, Any]] = []
 
-    if args.client in ("opencode", "both"):
-        oc_dir = Path(args.opencode_dir).expanduser().resolve() if args.opencode_dir else (Path.home() / ".config" / "opencode")
+    if args.client in ("opencode1", "opencode", "both"):
+        v1 = args.client == "opencode1"
+        oc_dir = opencode1.config_dir(args.opencode_dir) if v1 else (
+            Path(args.opencode_dir).expanduser().resolve() if args.opencode_dir else Path.home() / ".config" / "opencode"
+        )
+        version = opencode1.detect_version()
+        if not v1 and version and version.startswith("1."):
+            print("检测到 OpenCode 1.x，请改用 --client opencode1 并使用独立配置目录。", file=sys.stderr)
+            return 2
+        conflicting_key = "permissions" if v1 else "permission"
+        if any(f"\n{conflicting_key}:" in f.read_text(encoding="utf-8").split("\n---", 1)[0]
+               for f in (oc_dir / "agents").glob("spechub*.md")):
+            print("检测到另一主版本的 SpecHub 角色，拒绝覆盖。请使用独立配置目录。", file=sys.stderr)
+            return 2
+        registration = {}
+        if v1:
+            if not args.opencode_dir and not opencode1.supported(version):
+                print("默认目录需要 PATH 中的 OpenCode >=1.18 且 <2。离线生成请指定 --opencode-dir。", file=sys.stderr)
+                return 2
+            if not args.skip_mcp_register:
+                try:
+                    registration = opencode1.register(oc_dir)
+                except (ValueError, OSError) as exc:
+                    print(f"OpenCode 1.x 注册失败 {exc}", file=sys.stderr)
+                    return 2
         res_oc = compile_opencode_target(
             target_opencode_dir=oc_dir,
+            version=1 if v1 else 2,
             stack_profile=stack_prof,
             pack_paths=cfg.pack_paths,
             project_dir=proj_dir,
             personal_override=cfg.role_skills_override,
         )
+        if v1:
+            res_oc.update(registration, restart="请从相同环境新开 OpenCode 1.x 会话以加载配置")
         results.append(res_oc)
 
-        if not args.skip_mcp_register and shutil.which("opencode"):
+        if not v1 and not args.skip_mcp_register and shutil.which("opencode"):
             # Mount via official `opencode mcp add --global` CLI & reload config
             add_cmd = [
                 "opencode",
@@ -108,7 +135,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_doctor(_: argparse.Namespace) -> int:
+def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = load_local_config()
     rt = SpecHubBridgeRuntime(cfg)
     rt.pack_mgr.ensure_linter_plugins_loaded()
@@ -146,6 +173,9 @@ def cmd_doctor(_: argparse.Namespace) -> int:
         checks["server"] = {"reachable": False, "url": cfg.server_url, "error": str(exc)}
 
     ok = checks["mcp_tools_expected_25"] and checks["server"]["reachable"]
+    if args.client == "opencode1":
+        checks["opencode1"] = opencode1.diagnose(opencode1.config_dir(args.opencode_dir), opencode1.detect_version())
+        ok = ok and checks["opencode1"]["ok"]
     print(json.dumps({"ok": ok, "checks": checks}, ensure_ascii=False, indent=2))
     return 0 if ok else 1
 
@@ -198,8 +228,8 @@ def main() -> None:
     p_init.add_argument("--git-adapter", choices=["github", "gitlab"])
     p_init.set_defaults(func=cmd_init)
 
-    p_sync = sub.add_parser("sync", help="Compile 3-tier Profile & mount agents/skills/MCP to OpenCode 2.x or Codex")
-    p_sync.add_argument("--client", choices=["opencode", "codex", "both"], default="opencode")
+    p_sync = sub.add_parser("sync", help="Compile 3-tier Profile & mount agents/skills/MCP to OpenCode 1.x/2.x or Codex")
+    p_sync.add_argument("--client", choices=["opencode", "opencode1", "codex", "both"], default="opencode")
     p_sync.add_argument("--stack-profile")
     p_sync.add_argument("--project-dir")
     p_sync.add_argument("--opencode-dir")
@@ -208,6 +238,8 @@ def main() -> None:
     p_sync.set_defaults(func=cmd_sync)
 
     p_doc = sub.add_parser("doctor", help="Run 30-second health check across Server, PG, 23 MCP tools & SPI plugins")
+    p_doc.add_argument("--client", choices=["opencode1"])
+    p_doc.add_argument("--opencode-dir")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_test = sub.add_parser("test-adapter", help="Verify custom SPI adapter registration and interface")

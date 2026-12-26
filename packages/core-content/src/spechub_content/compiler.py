@@ -1,4 +1,4 @@
-"""3-tier `profile.yaml` merger and client adapter compiler for OpenCode 2.x & Codex.
+"""3-tier `profile.yaml` merger and client adapter compiler for OpenCode 1.x/2.x & Codex.
 
 Core design: the 6 role skeletons are 100% stack-agnostic and company-agnostic;
 all language/company skills, triggers, and compile policies are dynamically injected from Profile configs.
@@ -10,6 +10,29 @@ import shutil
 from pathlib import Path
 from typing import Any
 import yaml
+
+
+OC2_DISPATCH = """2. **派发子角色（异步唤醒协议）**：
+   - 调 `task_dispatch(track_id, role, expected_version, engine="opencode2")` 获取 `run_id`、`execution_id` 与一次性短令牌 `run_token` (`rt_xxx`)。
+   - 在 OpenCode 2.x 中调用内置 `subagent` 工具（目标 agent 为 `spechub-<role>`；若 `resume_engine_session_id` 存在且属同角色返工/追问，传 `sessionID` 续接会话），在 prompt 首行显式传入 `run_token`、`execution_id` 与工作区路径。
+   - **重要**：OpenCode 2.x 的 `subagent` 默认在后台异步运行，调用后立即结束本轮回复等待 `<background-result>` 唤醒，不要空转轮询。
+"""
+
+
+OC2_CARD = """   - **② 后台派发卡（严格 2 行）**
+     ```markdown
+     ▶ 已后台派发 **<中文角色名>**（`spechub-<role>`）· <一句话目标>
+     完成后自动唤醒，无需操作。
+     ```
+"""
+
+
+OC2_WAKE = """   - **默认优先网页拍板 + 自动唤醒续跑**：输出门禁卡后**不要主动弹出内置 `question` 阻塞弹窗**（以免用户在网页拍板后按 `ESC` 误杀会话）：
+     - 若 `gate_request` 返回 `auto_wake.enabled == true`（Local Bridge 已挂载后台监听并绑定当前会话）：**无需调用 `gate_wait` 阻塞等待**，直接安静结束本轮并留 1 行提示：`已推送至网页端（<web_gate_url>），拍板后将自动唤醒本会话续跑；也可直接在此回复选项编号。`
+     - 仅当 `gate_request` 返回 `auto_wake.enabled != true`（如未检测到本地 OpenCode 后台服务）时，才回退调用 `gate_wait(gate_id, timeout_s=120)`：若在等待窗口内返回 `status != "pending"` 则直接继续执行；若 120s 仍为 `pending`，安静结束本轮提示“仍在等待网页确认；拍板后回复「继续」，或直接在此输入选项编号”。**禁止死循环重复调用 `gate_wait` 空耗 Token。**
+     - 若收到 `[SpecHub 网页确认已拍板]` 自动唤醒消息，或用户回复「继续」：第一步先调 `task_inspect(track_id=...)` 读取最新 `current_stage` 与最近一条 gate 的 `decision`/`comment`/`confirmed_options`，直接接手执行下一步或派发返工（**严禁再重复询问该确认点**）。
+   - **门禁内容与终端实时一致（防“大脑分裂”）**：当已存在 `pending` 门禁，而开发者追问核实后发现了**改变原门禁结论、风险或改动范围的新事实**（如发现某处改动改错了接口、需回滚文件）时，**严禁仅在终端发本地 `question` 让网页挂着过期摘要**。必须先基于最新事实重新调用 `gate_request`（服务端会自动把旧门禁置为 `expired`，带上最新 `summary` / `highlights` / `issues` / `changed_files` / `choices`），再输出门禁卡，并**严格按上述 `auto_wake.enabled` 分支处理**（`enabled == true` 时安静结束本轮等待自动唤醒，否则回退调用 `gate_wait`）。
+"""
 
 
 UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
@@ -38,21 +61,12 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
    - 恢复/继续（如客户端重启或异步唤醒后）：**第一步永远先调 `task_inspect`**！
      - 若发现 `active_run` 处于 `in_flight` 且 `local_receipt_ready == true`（子代理回执已落盘），**直接读取 `local_receipt_path` 补调 `task_record`，严禁重派子代理浪费双倍 Token**！
      - 若子代理异常中断/失败，且 `task_inspect` 显示 `active_run` 仍为 `in_flight` 且 `local_receipt_ready == false`（无回执）：**严禁自己去翻读 `01-requirement/`、`02-design/` 等业务产物目录**！请直接执行标准 2 步恢复：① 调用 `task_record(track_id, run_id, execution_id, expected_version, outcome="failed", result_json={"error": "子代理异常中断且未落盘回执"})` 关闭该残留 `in_flight` run；② 若未触发 3 次熔断，立即用新 `version` 重新 `task_dispatch` 并派发全新子代理继续（已下载的原始文件在工作区会自动复用，无需担心）。
-2. **派发子角色（异步唤醒协议）**：
-   - 调 `task_dispatch(track_id, role, expected_version, engine="opencode2")` 获取 `run_id`、`execution_id` 与一次性短令牌 `run_token` (`rt_xxx`)。
-   - 在 OpenCode 2.x 中调用内置 `subagent` 工具（目标 agent 为 `spechub-<role>`；若 `resume_engine_session_id` 存在且属同角色返工/追问，传 `sessionID` 续接会话），在 prompt 首行显式传入 `run_token`、`execution_id` 与工作区路径。
-   - **重要**：OpenCode 2.x 的 `subagent` 默认在后台异步运行，调用后立即结束本轮回复等待 `<background-result>` 唤醒，不要空转轮询。
-3. **结果记账、歧义问人与熔断处理**：
+""" + OC2_DISPATCH + """3. **结果记账、歧义问人与熔断处理**：
    - 子角色返回 `outcome == "need_human"`（如设计阶段审出需求缺失边界，或疑似 `spec_lint` 误报）：调 `task_record(outcome="need_human", result_json={"questions": ["具体问题1", ...]})`（**必须把具体问题数组写入 `questions`**，不计入失败熔断），用 `question` 工具向开发者提问；开发者确认误报豁免时，由你代真人在主会话调用 `task_user_event(action="approve_lint_exemption")`。
    - 连续失败满 3 次触发 `CIRCUIT_BREAKER_TRIPPED` 时，立即停下汇总报错请开发者介入。
 4. **四道确认门禁与确定性直执（省 Token）**：
    - 在 `SCOPE_CONFIRMING`(①)、`DESIGN_CONFIRMING`(②)、`CODE_CONFIRMING`(③)、`COMMIT_CONFIRMING`(④) 四个节点，调 `gate_request` 冻结快照哈希并输出「④ 确认门禁卡」（看板链接**直接使用 `gate_request` 返回的 `web_gate_url` 字段**，禁止硬编码端口或地址）。**严禁自己写 JS/Python 手算 SHA-256**——直接透传工具返回的 `directory_manifest_sha256` / `aggregate_code_sha256`，或直接省略 `payload_sha256` 由 Bridge 自动计算；确认时原样回传 `gate_request` 返回的 `payload_sha256` 即可。
-   - **默认优先网页拍板 + 自动唤醒续跑**：输出门禁卡后**不要主动弹出内置 `question` 阻塞弹窗**（以免用户在网页拍板后按 `ESC` 误杀会话）：
-     - 若 `gate_request` 返回 `auto_wake.enabled == true`（Local Bridge 已挂载后台监听并绑定当前会话）：**无需调用 `gate_wait` 阻塞等待**，直接安静结束本轮并留 1 行提示：`已推送至网页端（<web_gate_url>），拍板后将自动唤醒本会话续跑；也可直接在此回复选项编号。`
-     - 仅当 `gate_request` 返回 `auto_wake.enabled != true`（如未检测到本地 OpenCode 后台服务）时，才回退调用 `gate_wait(gate_id, timeout_s=120)`：若在等待窗口内返回 `status != "pending"` 则直接继续执行；若 120s 仍为 `pending`，安静结束本轮提示“仍在等待网页确认；拍板后回复「继续」，或直接在此输入选项编号”。**禁止死循环重复调用 `gate_wait` 空耗 Token。**
-     - 若收到 `[SpecHub 网页确认已拍板]` 自动唤醒消息，或用户回复「继续」：第一步先调 `task_inspect(track_id=...)` 读取最新 `current_stage` 与最近一条 gate 的 `decision`/`comment`/`confirmed_options`，直接接手执行下一步或派发返工（**严禁再重复询问该确认点**）。
-   - **门禁内容与终端实时一致（防“大脑分裂”）**：当已存在 `pending` 门禁，而开发者追问核实后发现了**改变原门禁结论、风险或改动范围的新事实**（如发现某处改动改错了接口、需回滚文件）时，**严禁仅在终端发本地 `question` 让网页挂着过期摘要**。必须先基于最新事实重新调用 `gate_request`（服务端会自动把旧门禁置为 `expired`，带上最新 `summary` / `highlights` / `issues` / `changed_files` / `choices`），再输出门禁卡，并**严格按上述 `auto_wake.enabled` 分支处理**（`enabled == true` 时安静结束本轮等待自动唤醒，否则回退调用 `gate_wait`）。
-   - **动态选项同步（`payload.choices`）**：调用 `gate_request` 时**同步传入 `payload.choices` 数组**，与门禁卡表格里的选项一一对应，使网页端可直接点选而非只能看固定按钮。每项格式：`{"label": "选项标题", "description": "简短说明", "decision": "approve|tweak|reject|defer|cancel", "comment": "选中后的默认意见（reject/tweak 建议必填）"}`（确认点④「暂不提交」请用 **`decision: "defer"`** 原地暂缓保留进度，仅需重做交付产物时才用 `reject`）。
+""" + OC2_WAKE + """   - **动态选项同步（`payload.choices`）**：调用 `gate_request` 时**同步传入 `payload.choices` 数组**，与门禁卡表格里的选项一一对应，使网页端可直接点选而非只能看固定按钮。每项格式：`{"label": "选项标题", "description": "简短说明", "decision": "approve|tweak|reject|defer|cancel", "comment": "选中后的默认意见（reject/tweak 建议必填）"}`（确认点④「暂不提交」请用 **`decision: "defer"`** 原地暂缓保留进度，仅需重做交付产物时才用 `reject`）。
    - **确认点①（`confirm_design_scope`）防篡改铁律**：
      - 向开发者提问时仅提供 3 个清晰选项：① **确认原文无误，进入设计**（可附带本端范围裁剪/补充口径，**不修改原始 `req.md`**）；② **原文提取有误/漏附件，退回重提**；③ **作废取消本需求**。
      - 当开发者给出**本端范围裁剪或补充口径**（如“公告不改、只做提交拦截、某接口失败返回 null”）时，**严禁调用 `reject` 退回重写共享 `01-requirement/req.md`**！必须调用 `gate_confirm(decision="approve", comment=..., options={"scope_notes": "开发者补充口径...", "change_repos": [...]})` 直接锁定原始 `req.md` 并推进到 `DESIGN_RUNNING`，随后在派发 `design` 时把 `scope_notes` 原样传入 `scope`！只有开发者明确指出“抓错单号/漏附件/原文还原错误”时才允许 `reject`。
@@ -71,12 +85,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
      - **当前阶段**：<中文阶段名>（`<STAGE>`）
      - **下一步**：<一句话动作>
      ```
-   - **② 后台派发卡（严格 2 行）**
-     ```markdown
-     ▶ 已后台派发 **<中文角色名>**（`spechub-<role>`）· <一句话目标>
-     完成后自动唤醒，无需操作。
-     ```
-   - **③ 阶段完成卡**（要点 3～5 条 + 产物 + 实测耗时/Token，直接读取 `task_record` 返回的 `usage_recorded`）
+""" + OC2_CARD + """   - **③ 阶段完成卡**（要点 3～5 条 + 产物 + 实测耗时/Token，直接读取 `task_record` 返回的 `usage_recorded`）
      ```markdown
      ### ✅ <阶段名>完成 · <story_key>
      - **核心要点**：……（3～5 条短句）
@@ -333,6 +342,49 @@ def _deep_merge_profile(base: dict[str, Any], override: dict[str, Any]) -> dict[
     return res
 
 
+def _v1_permissions(rules: list[dict[str, str]]) -> dict[str, Any]:
+    """V1 uses last matching rule, with scalar-only actions and ordered resource maps."""
+    result: dict[str, Any] = {}
+    priority = {"allow": 0, "ask": 1, "deny": 2}
+    for rule in rules:
+        key = {"shell": "bash", "subagent": "task"}.get(rule["action"], rule["action"])
+        effect = rule["effect"]
+        if key in {"question", "todowrite", "webfetch", "websearch", "doom_loop"}:
+            result[key] = max(result.get(key, "allow"), effect, key=priority.get)
+        else:
+            group = result.setdefault(key, {})
+            target = rule["resource"]
+            group[target] = max(group.get(target, "allow"), effect, key=priority.get)
+    for key, group in result.items():
+        if isinstance(group, dict) and "*" in group:
+            result[key] = {"*": group["*"], **group}
+    return result
+
+
+OC1_DISPATCH = """2. **前台派发子角色（OpenCode 1.x）**
+   - 用 `task_dispatch(track_id, role, expected_version, engine="opencode1")` 获取本轮身份、工作区及 track_version。
+   - 调内置 `task`，传 description、subagent_type="spechub-<role>"、prompt。首行给出本轮 run_token、execution_id、workspace_dir、receipt_rel_path，附本端范围和已确认口径。省略 background。
+   - 同角色续接时，将 resume_engine_session_id 原样传给 task_id。首次调用不传 task_id。等待前台返回，禁止并发重派。
+   - 从 `<task id="..." state="completed">` 提取子会话 id，核对 task_result 及本轮回执。立即调用 `task_record`，带上 track_id、run_id、execution_id、expected_version=track_version、engine="opencode1"、engine_session_id=子会话 id、outcome 和 result_json。每轮只记一次，所有补录也指定该 engine。
+   - task_error、工具中断或记账超时先 task_inspect，核对本轮回执和在途状态。无法确认结果时不得报成功或重复派发。
+"""
+
+OC1_GATE = """   - 展示门禁卡后等待真人操作。可以调用一次 `gate_wait(gate_id, timeout_s=120)`，超时仍 pending 时停止，提示网页确认后回复“继续”。恢复先调用 task_inspect，按最新状态执行，不能自行批准。
+   - 若新事实使原摘要过期，重新 gate_request 更新网页门禁。仅在收到真人明确选择后代为 gate_confirm。
+"""
+
+
+def _v1_body(role: str, body: str) -> str:
+    if role == "orchestrator":
+        body = (body.replace(OC2_DISPATCH, OC1_DISPATCH)
+                .replace(OC2_WAKE, OC1_GATE)
+                .replace(OC2_CARD, "   - **② 前台派发** 等待 task 返回后再报告结果。\n")
+                .replace("异步唤醒后", "网页确认后"))
+    else:
+        body += "\n只处理总指挥本次 task，禁止嵌套派发或自行记账。按本轮 execution_id 写回执并返回 outcome。"
+    return body + "\nSpecHub 的审批、构建及交付纪律优先于业务仓 AGENTS.md 中的自动构建、直接提交等一般惯例。"
+
+
 def compile_opencode_target(
     *,
     target_opencode_dir: Path,
@@ -340,8 +392,11 @@ def compile_opencode_target(
     pack_paths: list[str],
     project_dir: Path | None = None,
     personal_override: dict[str, Any] | None = None,
+    version: int = 2,
 ) -> dict[str, Any]:
-    """Render OpenCode 2.x `agents/spechub*.md`, `plugins/spechub.ts` (Effect plugin), and sync `skills/*`."""
+    """Render version-specific OpenCode agents and sync skills."""
+    if version not in (1, 2):
+        raise ValueError("Unsupported OpenCode version")
     target_opencode_dir = target_opencode_dir.expanduser().resolve()
     agents_dir = target_opencode_dir / "agents"
     skills_dir = target_opencode_dir / "skills"
@@ -349,6 +404,7 @@ def compile_opencode_target(
     skills_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Sync skill packages from configured `pack_paths` into OpenCode native `skills/` directory (Plan A)
+    skill_names: dict[str, str] = {}
     synced_skills: list[str] = []
     for p_str in pack_paths:
         p_dir = Path(p_str).expanduser().resolve()
@@ -360,6 +416,13 @@ def compile_opencode_target(
                 shutil.rmtree(dst_pack)
             shutil.copytree(src_pack, dst_pack)
             synced_skills.append(src_pack.name)
+            if version == 1:
+                # OpenCode registers the frontmatter name, not necessarily the Pack directory.
+                raw = skill_md.read_text(encoding="utf-8")
+                if raw.startswith("---\n"):
+                    header = yaml.safe_load(raw[4:].split("\n---", 1)[0])
+                    if isinstance(header, dict) and header.get("name"):
+                        skill_names[src_pack.name] = str(header["name"])
 
     profile = merge_three_tier_profile(
         stack_profile=stack_profile,
@@ -392,6 +455,18 @@ def compile_opencode_target(
             "mode": meta["mode"],
             "permissions": perms,
         }
+        body = meta["body"]
+        if version == 1:
+            frontmatter["permission"] = _v1_permissions(frontmatter.pop("permissions"))
+            permission = frontmatter["permission"]
+            if role_key != "orchestrator":
+                for tool in ("task_init", "task_dispatch", "task_record", "task_user_event",
+                             "gate_request", "gate_confirm", "git_commit_push", "git_create_mr", "api_publish"):
+                    permission[f"spechub_{tool}"] = "deny"
+            for key, action in list(permission.get("skill", {}).items()):
+                if key in skill_names:
+                    permission["skill"][skill_names[key]] = action
+            body = _v1_body(role_key, body)
         fm_yaml = yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).strip()
 
         policy_lines = [
@@ -406,15 +481,19 @@ def compile_opencode_target(
             if triggers:
                 for t in triggers:
                     policy_lines.append(f"- **文件动态触发**：当改动匹配 `{t.get('when_files')}` 时，必须额外加载 `{t.get('require')}`")
+            if version == 1 and skill_names:
+                names = {k: v for k, v in skill_names.items() if k != v and k in req_skills + opt_skills + deny_skills}
+                if names:
+                    policy_lines.append(f"- 调用 skill 时使用对应的原生名称 {names}")
             policy_lines.append(SUBAGENT_RETURN_CONTRACT.strip())
 
-        full_md = f"---\n{fm_yaml}\n---\n\n{meta['body'].strip()}\n" + "\n".join(policy_lines) + "\n"
+        full_md = f"---\n{fm_yaml}\n---\n\n{body.strip()}\n" + "\n".join(policy_lines) + "\n"
         agent_file = agents_dir / f"{meta['agent_name']}.md"
         agent_file.write_text(full_md, encoding="utf-8")
         generated_agents.append(str(agent_file))
 
     return {
-        "client": "opencode2",
+        "client": f"opencode{version}",
         "target_dir": str(target_opencode_dir),
         "stack_profile": stack_profile,
         "synced_skills": synced_skills,

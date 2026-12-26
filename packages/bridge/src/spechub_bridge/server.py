@@ -41,7 +41,7 @@ class ArtifactFileInput(BaseModel):
 import spechub_bridge.adapters.api_platform_builtin  # noqa: F401
 import spechub_bridge.adapters.git_host_builtin  # noqa: F401
 import spechub_bridge.adapters.requirement_builtin  # noqa: F401
-import spechub_bridge.adapters.usage_builtin  # noqa: F401
+from spechub_bridge.adapters.usage_builtin import OpenCode1UsageCollector
 from spechub_bridge.adapters.base import (
     ApiPlatformAdapter,
     GitHostAdapter,
@@ -100,6 +100,7 @@ class SpecHubBridgeRuntime:
     """Core runtime backing all 23 MCP tools (directly testable in Python as well as over stdio JSON-RPC)."""
 
     def __init__(self, cfg: LocalBridgeConfig | None = None) -> None:
+        self._foreground_v1 = os.getenv("SPECHUB_CLIENT") == "opencode1"
         self._cfg_from_disk = cfg is None
         self._cfg_mtime: float = self._read_cfg_mtime() if self._cfg_from_disk else 0.0
         self.cfg = cfg or load_local_config()
@@ -340,6 +341,12 @@ class SpecHubBridgeRuntime:
         explicit = (orchestrator_session_id or "").strip()
         if not self._cfg_from_disk:
             return (explicit or None), ""
+        # Foreground 1.x must not reuse a 2.x watcher binding or discover a different server.
+        if self._foreground_v1:
+            sid = explicit or os.getenv("OPENCODE_SESSION_ID", "").strip()
+            if sid and enforce_agent and OpenCode1UsageCollector().session_agent(sid) != "spechub":
+                raise BridgeError("ORCHESTRATOR_AGENT_MISMATCH", "无法确认 OpenCode 1.x 会话为 spechub 总指挥。")
+            return (sid or None), ""
         bound_row = self.store.get_track_session(track_id)
         sid = (
             explicit
@@ -429,7 +436,7 @@ class SpecHubBridgeRuntime:
                 }
 
             # Start O3 receipt auto-backfill daemon in real disk mode (recovers from orchestrator crashes!)
-            if self._cfg_from_disk:
+            if self._cfg_from_disk and engine != "opencode1" and not self._foreground_v1:
                 oc_url = discover_opencode_url(self.cfg.opencode_server_url) or ""
                 if not orch_sid and oc_url:
                     resolved = resolve_opencode_session_detailed(
@@ -462,7 +469,9 @@ class SpecHubBridgeRuntime:
         orchestrator_session_id: str | None = None,
     ) -> None:
         """Best-effort sync of orchestrator (`spechub`) host session token usage, pinned per track_id."""
-        if not self._cfg_from_disk or not track_id or engine != "opencode2" or engine not in UsageCollectorAdapter.registered_names():
+        if self._foreground_v1 or not self._cfg_from_disk or not track_id:
+            return
+        if engine != "opencode2" or engine not in UsageCollectorAdapter.registered_names():
             return
         try:
             collector: UsageCollectorAdapter = UsageCollectorAdapter.create(engine)
@@ -530,9 +539,10 @@ class SpecHubBridgeRuntime:
             }
             resolved_session_id = engine_session_id
             resolved_duration_ms = duration_ms
-            if engine in UsageCollectorAdapter.registered_names():
+            # Never infer another Track's 1.x session from a coincidentally recent agent.
+            if engine in UsageCollectorAdapter.registered_names() and (engine != "opencode1" or engine_session_id):
                 collector: UsageCollectorAdapter = UsageCollectorAdapter.create(engine)
-                if engine == "opencode2":
+                if engine in ("opencode1", "opencode2"):
                     usage = collector.collect(engine_session_id, role=active_role)  # type: ignore[call-arg]
                 else:
                     usage = collector.collect(engine_session_id)
@@ -706,7 +716,9 @@ class SpecHubBridgeRuntime:
             data["web_gate_url"] = f"{self.cfg.server_url.rstrip('/')}/board"
             data["bridge_code_version"] = BRIDGE_CODE_VERSION
             resolved_sess_id: str | None = (orchestrator_session_id or bound_orch_sid or "").strip() or None
-            if self._cfg_from_disk:
+            if self._foreground_v1:
+                data["auto_wake"] = {"enabled": False, "reason": "OpenCode 1.x 使用前台 task 和 gate_wait"}
+            elif self._cfg_from_disk:
                 auto_wake_info: dict[str, Any] = {"enabled": False, "reason": "未检测到本地 OpenCode 后台服务"}
                 oc_url = discover_opencode_url(self.cfg.opencode_server_url)
                 if oc_url:
@@ -1568,10 +1580,11 @@ class SpecHubBridgeRuntime:
 def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     """Register all 23 tools onto an official MCPServer instance."""
     rt = runtime or SpecHubBridgeRuntime()
-    if rt._cfg_from_disk:
+    if rt._cfg_from_disk and not rt._foreground_v1:
         rt.wake_watcher.resume_persisted_watches()
         rt.wake_watcher.resume_persisted_receipt_watches(rt.task_record)
     mcp = MCPServer("spechub")
+    default_engine = "opencode1" if rt._foreground_v1 else "opencode2"
 
     def _wrap(res: dict[str, Any]) -> str:
         return json.dumps(res, ensure_ascii=False, indent=2)
@@ -1626,7 +1639,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         track_id: str,
         role: Literal["requirement", "design", "development", "code-review", "test-analysis", "delivery"],
         expected_version: int,
-        engine: Literal["opencode2", "codex"] = "opencode2",
+        engine: Literal["opencode1", "opencode2", "codex"] = default_engine,
         engine_session_id: str | None = None,
         orchestrator_session_id: str | None = None,
         scope: dict[str, Any] | None = None,
@@ -1652,7 +1665,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         expected_version: int,
         outcome: Literal["succeeded", "failed", "need_human"],
         result_json: dict[str, Any],
-        engine: Literal["opencode2", "codex"] = "opencode2",
+        engine: Literal["opencode1", "opencode2", "codex"] = default_engine,
         engine_session_id: str | None = None,
         duration_ms: int | None = None,
     ) -> str:

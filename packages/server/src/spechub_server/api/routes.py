@@ -327,7 +327,7 @@ async def _validate_repos_against_project(db: AsyncSession, project_id: uuid.UUI
         )
 
 
-_CUMULATIVE_USAGE_SOURCES = frozenset({"oc2_session_v2", "codex_jsonl"})
+_CUMULATIVE_USAGE_SOURCES = frozenset({"oc1_session", "oc2_session_v2", "codex_jsonl"})
 
 
 @router.get("/me")

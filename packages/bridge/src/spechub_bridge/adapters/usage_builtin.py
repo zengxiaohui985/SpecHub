@@ -1,4 +1,4 @@
-"""Built-in UsageCollectorAdapter plugins for OpenCode 2.x (`session_v2` SQLite) and Codex (`sessions/*.jsonl`).
+"""Built-in UsageCollectorAdapter plugins for OpenCode 1.x/2.x (SQLite) and Codex (`sessions/*.jsonl`).
 
 Fault-tolerant by design: any missing table/field gracefully returns `usage_source='unavailable'` without blocking.
 """
@@ -6,6 +6,8 @@ Fault-tolerant by design: any missing table/field gracefully returns `usage_sour
 from __future__ import annotations
 
 import json
+import os
+from contextlib import closing
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -220,6 +222,78 @@ def _parse_oc2_model(raw: Any) -> str | None:
             return f"{pid}/{mid}"
         return mid or None
     return None
+
+
+class OpenCode1UsageCollector(UsageCollectorAdapter):
+    """1.x uses session, including when a migrated database also contains session_v2."""
+
+    name = "opencode1"
+
+    def _connect(self) -> sqlite3.Connection:
+        data = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
+        db = self.options.get("db_path") or os.getenv("OPENCODE_DB") or data / "opencode/opencode.db"
+        uri = Path(db).expanduser().resolve().as_uri() + "?mode=ro"
+        return sqlite3.connect(uri, uri=True, timeout=2)
+
+    def session_agent(self, sid: str) -> str | None:
+        try:
+            with closing(self._connect()) as conn:
+                row = conn.execute("SELECT agent FROM session WHERE id=?", (sid,)).fetchone()
+                return row[0] if row else None
+        except (sqlite3.Error, ValueError, OSError):
+            return None
+
+    def collect(self, engine_session_id: str | None, *, role: str | None = None) -> dict[str, Any]:
+        try:
+            with closing(self._connect()) as conn:
+                conn.row_factory = sqlite3.Row
+                columns = {r["name"] for r in conn.execute("PRAGMA table_info(session)")}
+                agent = "spechub" if role == "orchestrator" else f"spechub-{role}"
+                row = None
+                if columns and engine_session_id:
+                    row = conn.execute("SELECT * FROM session WHERE id=?", (engine_session_id,)).fetchone()
+                elif role and {"agent", "time_updated"} <= columns:
+                    row = conn.execute(
+                        "SELECT * FROM session WHERE agent=? ORDER BY time_updated DESC LIMIT 1", (agent,)
+                    ).fetchone()
+                info = dict(row or {})
+                if role and info.get("agent") and info["agent"] != agent:
+                    return _unavailable()
+                sid = info.get("id") or engine_session_id
+                if not sid:
+                    return _unavailable()
+                model = _parse_oc2_model(info.get("model"))
+                inp, out, reasoning, read, write = (
+                    int(info.get("tokens_" + k) or 0) for k in ("input", "output", "reasoning", "cache_read", "cache_write")
+                )
+                source = "session"
+                if not (inp or out or reasoning or read or write):
+                    source = "message"
+                    for row in conn.execute("SELECT data FROM message WHERE session_id=?", (sid,)):
+                        msg = json.loads(row[0])
+                        if msg.get("role") not in (None, "assistant"):
+                            continue
+                        tokens = msg.get("tokens") or {}
+                        cache = tokens.get("cache") or {}
+                        inp += int(tokens.get("input") or 0)
+                        out += int(tokens.get("output") or 0)
+                        reasoning += int(tokens.get("reasoning") or 0)
+                        read += int(cache.get("read") or 0)
+                        write += int(cache.get("write") or 0)
+                        model = model or _parse_oc2_model(msg) or _parse_oc2_model(msg.get("model"))
+                total = inp + out + reasoning + read + write
+                if not total:
+                    return _unavailable()
+                return {
+                    "model_name": model, "input_tokens": inp, "output_tokens": out + reasoning,
+                    "cached_tokens": read + write, "total_tokens": total, "usage_source": "oc1_session",
+                    "usage_detail": {"session_id": sid, "agent": info.get("agent"), "table": source,
+                                     "cost": info.get("cost"), "reasoning_tokens": reasoning,
+                                     "cache_read": read, "cache_write": write},
+                    "_resolved_session_id": sid,
+                }
+        except (sqlite3.Error, ValueError, OSError, AttributeError, TypeError, OverflowError):
+            return _unavailable()
 
 
 class CodexUsageCollector(UsageCollectorAdapter):
