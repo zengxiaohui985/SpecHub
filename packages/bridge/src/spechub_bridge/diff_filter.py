@@ -15,6 +15,7 @@ class DiffScope:
 
     added_lines_by_file: dict[str, set[int]]
     new_files: set[str]
+    hunk_count: int = 0
 
     def includes(self, rel_path: str, line_no: int | None) -> bool:
         norm = rel_path.replace("\\", "/").lstrip("./")
@@ -33,6 +34,7 @@ def parse_unified_diff_hunks(diff_text: str, untracked_files: list[str] | None =
 
     current_file: str | None = None
     pending_new_file = False
+    hunk_count = 0
 
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
@@ -48,10 +50,11 @@ def parse_unified_diff_hunks(diff_text: str, untracked_files: list[str] | None =
         elif current_file and (m_hunk := _HUNK_HEADER_RE.match(line)):
             start = int(m_hunk.group(1))
             count = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+            hunk_count += 1
             if count > 0:
                 added_by_file[current_file].update(range(start, start + count))
 
     for nf in new_files:
         added_by_file.setdefault(nf, set())
 
-    return DiffScope(added_lines_by_file=added_by_file, new_files=new_files)
+    return DiffScope(added_lines_by_file=added_by_file, new_files=new_files, hunk_count=hunk_count)

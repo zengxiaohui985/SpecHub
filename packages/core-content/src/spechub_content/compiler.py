@@ -164,10 +164,6 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
         "base_permissions": [
             {"action": "edit", "resource": "*", "effect": "allow"},
             {"action": "shell", "resource": "*", "effect": "ask"},
-            {"action": "shell", "resource": "git status*", "effect": "allow"},
-            {"action": "shell", "resource": "git diff*", "effect": "allow"},
-            {"action": "shell", "resource": "git log*", "effect": "allow"},
-            {"action": "shell", "resource": "git rev-parse*", "effect": "allow"},
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 编码实现角色 (Development)

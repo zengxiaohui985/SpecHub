@@ -334,7 +334,13 @@ class SpecHubBridgeRuntime:
         if not self._cfg_from_disk:
             return (explicit or None), ""
         bound_row = self.store.get_track_session(track_id)
-        sid = explicit or (bound_row["session_id"] if bound_row else "") or self._orch_sessions.get(track_id) or ""
+        sid = (
+            explicit
+            or (os.environ.get("OPENCODE_SESSION_ID") or "").strip()
+            or (bound_row["session_id"] if bound_row else "")
+            or self._orch_sessions.get(track_id)
+            or ""
+        )
         if not sid:
             return None, ""
         oc_url = discover_opencode_url(self.cfg.opencode_server_url)
@@ -344,7 +350,7 @@ class SpecHubBridgeRuntime:
             if info:
                 title = str(info.get("title") or sid)
                 agent = str(info.get("agent") or "").strip()
-                if enforce_agent and explicit and agent and agent != "spechub":
+                if enforce_agent and agent and agent != "spechub":
                     raise BridgeError(
                         "ORCHESTRATOR_AGENT_MISMATCH",
                         f"当前 OpenCode 会话 '{title}' 使用的是 '{agent}' 角色，而非 SpecHub 总指挥 'spechub'！"
@@ -530,7 +536,11 @@ class SpecHubBridgeRuntime:
             change_repos = inspected["track"].get("change_repos") or []
             if outcome == "succeeded" and change_repos and self.cfg.code_roots:
                 try:
-                    snap = build_review_snapshot(repos=change_repos, code_roots=self.cfg.code_roots)
+                    snap = build_review_snapshot(
+                        repos=change_repos,
+                        code_roots=self.cfg.code_roots,
+                        extra_noise=self.cfg.extra_noise_patterns,
+                    )
                     flat_files: list[str] = []
                     for rs in snap["snapshots"]:
                         flat_files.extend(rs["changed_files"])
@@ -644,7 +654,10 @@ class SpecHubBridgeRuntime:
                 except BridgeError:
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed to inject live code_tree_sha on gate_request(%s): %s", gate_type, exc)
+                    raise BridgeError(
+                        "CODE_TREE_SNAPSHOT_FAILED",
+                        f"发起 {gate_type} 门禁时计算本地代码指纹失败，拒绝跳过校验：{exc}",
+                    ) from exc
 
             sha = (payload_sha256 or "").strip()
             if not sha or injected_sha:
@@ -1006,6 +1019,7 @@ class SpecHubBridgeRuntime:
                 track_id=t_id,
                 store=self.store,
                 push_remote=push_remote,
+                extra_noise=self.cfg.extra_noise_patterns,
             )
             return role, t_id, r_id, res
 
@@ -1355,6 +1369,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     rt = runtime or SpecHubBridgeRuntime()
     if rt._cfg_from_disk:
         rt.wake_watcher.resume_persisted_watches()
+        rt.wake_watcher.resume_persisted_receipt_watches(rt.task_record)
     mcp = MCPServer("spechub")
 
     def _wrap(res: dict[str, Any]) -> str:
@@ -1503,12 +1518,12 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     @mcp.tool()
     def gate_confirm(
         gate_id: str,
-        decision: Literal["approve", "reject", "tweak"],
+        decision: Literal["approve", "reject", "tweak", "defer"],
         payload_sha256: str,
         comment: str | None = None,
         options: dict[str, Any] | None = None,
     ) -> str:
-        """Submit human confirmation decision (`approve` | `reject` | `tweak`) with SHA256 snapshot verification.
+        """Submit human confirmation decision (`approve` | `reject` | `tweak` | `defer`) with SHA256 snapshot verification.
 
         For `confirm_design_scope` (Gate 1):
         - When original requirement facts are accurate and user adds Track scope tailoring / clarifications (e.g. "don't change X, only do Y"),
@@ -1566,6 +1581,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         branch_name: str,
         base_ref: str | None = None,
         ack_spec_bundle_id: str | None = None,
+        allow_rename: bool = False,
     ) -> str:
         """Create clean feature branches across `change_repos` and acquire single-machine local directory lock."""
         return _wrap(
@@ -1574,6 +1590,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
                 branch_name=branch_name,
                 base_ref=base_ref,
                 ack_spec_bundle_id=ack_spec_bundle_id,
+                allow_rename=allow_rename,
             )
         )
 

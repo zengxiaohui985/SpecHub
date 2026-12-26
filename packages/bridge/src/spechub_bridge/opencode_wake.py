@@ -32,7 +32,7 @@ from spechub_bridge.remote_client import ServerApiClient
 
 logger = logging.getLogger(__name__)
 
-BRIDGE_CODE_VERSION = "2026-12-26.1"
+BRIDGE_CODE_VERSION = "2026-12-26.2"
 
 _GATE_LABELS: dict[str, str] = {
     "confirm_design_scope": "确认点① · 需求与范围确认",
@@ -201,8 +201,30 @@ def _dir_matches(s: dict[str, Any], norm_expected: set[str]) -> bool:
         return True
     sdir = _norm_dir(s.get("directory") or (s.get("location") or {}).get("directory"))
     if not sdir:
-        return True
+        return False  # Fail-closed when expected_dirs is specified so unrelated sessions are never cross-bound
     return sdir in norm_expected
+
+
+def _is_opencode_session_busy(info: dict[str, Any] | None, *, grace_s: float) -> bool:
+    """Return True if OpenCode session metadata indicates the orchestrator is still active/running."""
+    if not isinstance(info, dict):
+        return False
+    status = str(info.get("status") or info.get("state") or "").strip().lower()
+    if status in ("running", "busy", "in_progress", "streaming", "pending"):
+        return True
+    t = info.get("time")
+    if isinstance(t, dict):
+        raw_upd = t.get("updated")
+        try:
+            upd_val = float(raw_upd) if raw_upd is not None else 0.0
+        except (TypeError, ValueError):
+            upd_val = 0.0
+        if upd_val > 0:
+            upd_s = upd_val / 1000.0 if upd_val > 1e12 else upd_val
+            age = time.time() - upd_s
+            if 0.0 <= age < grace_s:
+                return True
+    return False
 
 
 def resolve_opencode_session_detailed(
@@ -351,6 +373,30 @@ class GateWakeWatcher:
             ev = self._receipt_stops.pop(execution_id, None)
         if ev is not None:
             ev.set()
+        try:
+            self.store.update_receipt_watch_status(execution_id, "done")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def resume_persisted_receipt_watches(self, record_callback: Any, *, grace_s: float = 45.0) -> int:
+        rows = self.store.list_active_receipt_watches(max_age_hours=24)
+        count = 0
+        for row in rows:
+            self.start_receipt_backfill(
+                track_id=str(row["track_id"]),
+                run_id=str(row["run_id"]),
+                execution_id=str(row["execution_id"]),
+                story_key=str(row["story_key"]),
+                role=str(row["role"]),
+                receipt_path=Path(str(row["receipt_path"])),
+                session_id=str(row.get("session_id") or ""),
+                opencode_url=str(row.get("opencode_url") or ""),
+                record_callback=record_callback,
+                grace_s=grace_s,
+                persist=False,
+            )
+            count += 1
+        return count
 
     def start_receipt_backfill(
         self,
@@ -367,10 +413,25 @@ class GateWakeWatcher:
         grace_s: float = 45.0,
         poll_interval_s: float = 10.0,
         max_wait_s: float = 4 * 3600,
+        persist: bool = True,
     ) -> None:
         """Watch `.receipts/<execution_id>.json`; if orchestrator crashed after subagent finished, backfill `task_record` and wake."""
         if not execution_id or not receipt_path:
             return
+        if persist:
+            try:
+                self.store.upsert_receipt_watch(
+                    execution_id=execution_id,
+                    track_id=track_id,
+                    run_id=run_id,
+                    story_key=story_key,
+                    role=role,
+                    receipt_path=str(receipt_path),
+                    session_id=session_id or "",
+                    opencode_url=opencode_url or "",
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to persist receipt watch %s: %s", execution_id, exc)
         with self._lock:
             if execution_id in self._receipt_stops and not self._receipt_stops[execution_id].is_set():
                 return
@@ -392,12 +453,22 @@ class GateWakeWatcher:
                     if age_s < grace_s:
                         continue
 
+                    # Avoid racing with a still-running orchestrator session before backfilling
+                    if session_id and opencode_url:
+                        sess_info = get_opencode_session_info(opencode_url, session_id)
+                        if _is_opencode_session_busy(sess_info, grace_s=grace_s):
+                            continue
+
                     try:
                         tr_info = self.api.request("GET", f"/api/v1/tracks/{track_id}", timeout=5.0)
                     except Exception:  # noqa: BLE001
                         continue
                     active = tr_info.get("active_run")
                     if not active or str(active.get("execution_id") or "") != execution_id:
+                        try:
+                            self.store.update_receipt_watch_status(execution_id, "done")
+                        except Exception:  # noqa: BLE001
+                            pass
                         return  # Already recorded or superseded!
 
                     try:
@@ -434,13 +505,38 @@ class GateWakeWatcher:
                         logger.warning("Receipt auto-backfill failed for %s: %s", execution_id, exc)
                         return
 
+                    try:
+                        self.store.update_receipt_watch_status(execution_id, "backfilled")
+                    except Exception:  # noqa: BLE001
+                        pass
+
                     if isinstance(res, dict) and res.get("ok") and session_id and opencode_url:
                         msg_text = (
                             f"[SpecHub 自动补记回执] 子角色 `{role}` 已完成并落盘回执 `{execution_id}`，"
                             f"检测到主控未及时记账，Bridge 已自动补调 `task_record(outcome={outcome})`。"
                             f"请立即调用 `task_inspect(track_id=\"{track_id}\")` 查看最新阶段并继续推进 {story_key}。"
                         )
-                        wake_opencode_session(opencode_url, session_id, f"rcpt_{execution_id}", msg_text)
+                        last_detail = ""
+                        for attempt, backoff in enumerate((0.0, 2.0, 5.0)):
+                            if backoff > 0 and stop_ev.wait(backoff):
+                                return
+                            ok, detail = wake_opencode_session(opencode_url, session_id, f"rcpt_{execution_id}", msg_text)
+                            if ok:
+                                last_detail = ""
+                                break
+                            last_detail = detail
+                            logger.warning(
+                                "Receipt backfill wake attempt %d failed for %s: %s",
+                                attempt + 1,
+                                execution_id,
+                                detail,
+                            )
+                        if last_detail:
+                            logger.warning(
+                                "Receipt backfill wake exhausted retries for %s: %s",
+                                execution_id,
+                                last_detail,
+                            )
                     return
             finally:
                 with self._lock:
@@ -681,6 +777,8 @@ class GateWakeWatcher:
                             and new_status in ("approved", "rejected", "tweak")
                             and new_channel == "web"
                         ):
+                            if not self.store.touch_gate_watch(cur_gate_id, self.instance_id):
+                                return
                             self._deliver_wake(
                                 watch_gate_id=cur_gate_id,
                                 track_id=track_id,

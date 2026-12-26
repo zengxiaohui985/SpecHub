@@ -1454,11 +1454,18 @@ def test_review_18_n1_to_n8_regressions(live_pg_server: str) -> None:
     assert ls_res.status_code == 200, ls_res.text
     r_rev = alice_web.post(
         f"/api/v1/tracks/{tid_a}/record",
-        json={"run_id": d_rev["run_id"], "execution_id": d_rev["execution_id"], "expected_version": d_rev["track_version"], "outcome": "succeeded", "result_json": {}},
+        json={"run_id": d_rev["run_id"], "execution_id": d_rev["execution_id"], "expected_version": d_rev["track_version"], "outcome": "succeeded", "result_json": {"review_conclusion": "评审通过"}},
     ).json()["data"]
     g3_a = alice_web.post(
         "/api/v1/gates",
-        json={"track_id": tid_a, "gate_type": "confirm_code", "expected_version": r_rev["version"], "summary": "fake pass", "payload": {"review_conclusion": "评审通过"}, "payload_sha256": g_sha},
+        json={
+            "track_id": tid_a,
+            "gate_type": "confirm_code",
+            "expected_version": r_rev["version"],
+            "summary": "fake pass",
+            "payload": {"review_conclusion": "评审通过", "code_tree_sha": {"repo-x": {"diff_sha256": "sha_x"}}},
+            "payload_sha256": g_sha,
+        },
     ).json()["data"]
     bad_tweak = alice_web.post(
         f"/api/v1/gates/{g3_a['gate_id']}/confirm",

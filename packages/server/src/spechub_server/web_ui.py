@@ -922,11 +922,15 @@ function isWakeFailed(t){
 function isWaitingResume(t){
   return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run && !isAutoWaking(t) && !isWakeFailed(t);
 }
+function isDeferredCommit(t){
+  return t.status === "active" && !t.pending_gate && t.current_stage === "COMMIT_CONFIRMING" && !!t.last_deferred_gate;
+}
 function statusMeta(t){
   if(t.status === "cancelled") return { label: "已作废", cls: "", dot: "var(--sub)" };
   if(t.status === "blocked")   return { label: "已暂停·待排查", cls: "b-err", dot: "var(--err)" };
   if(t.status === "completed") return { label: "已完成", cls: "b-ok", dot: "var(--ok)" };
   if(t.pending_gate)           return { label: STAGE_TEXT[t.current_stage] || "等你确认", cls: "b-warn", dot: "var(--warn)" };
+  if(isDeferredCommit(t))      return { label: "已暂缓提交", cls: "", dot: "var(--sub)" };
   if(isAutoWaking(t))          return { label: wakeStatusOf(t) === "delivering" ? "唤醒指令投递中…" : "已唤醒续跑中", cls: "b-pri", dot: "var(--pri)" };
   if(isWakeFailed(t))          return { label: "自动唤醒未送达", cls: "b-err", dot: "var(--err)" };
   if(isWaitingResume(t))       return { label: `待终端接手 · ${STEPS[STAGE_TO_STEP[t.current_stage]??0]?.label || ""}`, cls: "b-warn", dot: "var(--warn)" };
@@ -2152,6 +2156,20 @@ function renderDetailView(){
     </div>`;
   } else if(t.status === "cancelled"){
     callout = `<div class="callout" style="background:var(--content)"><div class="callout-desc" style="margin:0">该需求已作废取消，以下仅保留历史记录供回溯。</div></div>`;
+  } else if(isDeferredCommit(t)){
+    const resumeCmd = `继续 ${s.story_key}`;
+    const dg = t.last_deferred_gate || {};
+    const reason = dg.comment ? `暂缓说明：${esc(dg.comment)}。` : "";
+    callout = `<div class="callout" style="background:var(--content)">
+      <div style="min-width:0;flex:1">
+        <div class="callout-title">已暂缓提交（当前代码与交付进度已保留）</div>
+        <div class="callout-desc">${reason}就绪后可点击右侧按钮重新开启提交授权，或在 OpenCode 发送 <code>${esc(resumeCmd)}</code> 继续。</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${allowed ? `<button class="btn btn-pri" onclick="reopenCommitGate()">恢复提交确认</button>` : ""}
+        <button class="btn" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">复制指令</button>
+      </div>
+    </div>`;
   } else if(isAutoWaking(t)){
     const resumeCmd = `继续 ${s.story_key}`;
     const wt = (t.auto_wake && t.auto_wake.session_title) ? `「${esc(t.auto_wake.session_title)}」` : "";
@@ -2260,6 +2278,7 @@ function renderDetailView(){
         const payload = pg.payload || {};
         const rawVerdict = String(payload.review_conclusion || payload.review_verdict || "").trim();
         const reviewPassed = ["评审通过", "approved", "passed"].includes(rawVerdict.toLowerCase());
+        const tweakAllowed = typeof payload.tweak_allowed === "boolean" ? payload.tweak_allowed : false;
         const defaultReposList = Array.isArray(payload.change_repos) && payload.change_repos.length ? payload.change_repos : (t.change_repos || []);
         const defaultRepos = defaultReposList.join(", ");
         const regRepos = Array.isArray(s.project_repos) ? s.project_repos : [];
@@ -2357,7 +2376,7 @@ function renderDetailView(){
         const handledKeys = new Set([
           "phase","story_key","external_source","external_ref","directory_manifest_sha256","payload_sha256",
           "code_tree_sha","artifacts","change_repos","reference_repos","scope_notes","requirement_summary",
-          "revision_note","open_questions","review_conclusion","review_verdict","lint","compile","commit_push",
+          "revision_note","open_questions","review_conclusion","review_verdict","tweak_allowed","lint","compile","commit_push",
           "highlights","issues","changed_files","design_doc","review_report","target_branch","confirmed_options","figma_url","choices",
           "is_review_stale","reviewed_diff_sha256","current_diff_sha256","scope_gaps"
         ]);
@@ -2446,7 +2465,7 @@ function renderDetailView(){
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:14px;border-top:1px solid var(--bd-soft)">
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button class="btn btn-pri" onclick="submitGateDecision('approve')">✓ ${isScope ? "确认通过，进入方案设计" : (isCode ? "确认通过，进入提交与交付" : "确认通过")}</button>
-              ${isCode && reviewPassed ? `<button class="btn" onclick="submitGateDecision('tweak')">轻量微调（免重评）</button>` : ""}
+              ${isCode && tweakAllowed ? `<button class="btn" onclick="submitGateDecision('tweak')">轻量微调（免重评）</button>` : ""}
               ${pg.gate_type === "git_authorize" ? `<button class="btn" onclick="submitGateDecision('defer')">暂缓提交（保留进度）</button>` : ""}
               <button class="btn" onclick="submitGateDecision('reject')">${isScope ? "退回重新提取" : (pg.gate_type === "git_authorize" ? "退回重出交付" : "退回修改")}</button>
             </div>
@@ -2679,7 +2698,9 @@ async function submitGateDecision(decision){
   } else {
     delete state.lastWarningsByTrack[found.track.track_id];
   }
-  if(r.data.auto_wake_active){
+  if(decision === "defer"){
+    toast("已暂缓提交，当前代码与交付进度已保留", "ok");
+  } else if(r.data.auto_wake_active){
     const wt = r.data.auto_wake_session_title ? `「${r.data.auto_wake_session_title}」` : "";
     toast(`已确认，正在向 OpenCode 会话${wt}投递唤醒指令…`, "ok");
     setTimeout(() => { if(state.view === "detail"){ refreshAll(false); reloadDetail(); } }, 3500);
@@ -2688,6 +2709,15 @@ async function submitGateDecision(decision){
     toast(`已推进至 ${STAGE_TEXT[r.data.next_stage] || r.data.next_stage}`, "ok");
   }
   state.detailTab = "overview";
+  await refreshAll(false);
+  await reloadDetail();
+}
+async function reopenCommitGate(){
+  const found = findTrack(state.selectedTrackId); if(!found) return;
+  const r = await api(`/api/v1/tracks/${found.track.track_id}/reopen-commit-gate`, { method: "POST" });
+  if(!r.ok){ toast("恢复提交确认失败：" + r.message, "err"); return; }
+  toast("已重新开启提交授权确认", "ok");
+  state.detailTab = "confirm";
   await refreshAll(false);
   await reloadDetail();
 }

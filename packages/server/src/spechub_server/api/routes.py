@@ -492,6 +492,14 @@ async def _serialize_track_inspection(db: AsyncSession, story: Story, track: Tra
             )
         )
     ).scalar_one()
+    last_done = (
+        await db.execute(
+            select(Run)
+            .where(Run.track_id == track.id, Run.status != "in_flight", Run.role != "orchestrator")
+            .order_by(desc(Run.finished_at), desc(Run.started_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
 
     contract_drift_pending = (
         track.track_type == "frontend"
@@ -564,6 +572,21 @@ async def _serialize_track_inspection(db: AsyncSession, story: Story, track: Tra
             else None
         ),
         "open_lint_blockers": int(open_blockers),
+        "last_completed_run": (
+            {
+                "run_id": str(last_done.id),
+                "execution_id": last_done.execution_id,
+                "role": last_done.role,
+                "status": last_done.status,
+                "output_json": last_done.output_json,
+                "summary": str(
+                    ((last_done.output_json or {}) if isinstance(last_done.output_json, dict) else {}).get("summary") or ""
+                )[:300],
+                "finished_at": last_done.finished_at.isoformat() if last_done.finished_at else None,
+            }
+            if last_done
+            else None
+        ),
     }
 
 
@@ -992,6 +1015,11 @@ async def record_run(
                 "INVALID_OUTCOME",
                 f"回执 result_json.outcome 取值非法: '{raw_r_out}'（仅允许 'succeeded' | 'need_human' | 'failed'，请勿写 'success'）。",
             )
+        if raw_r_out != req.outcome:
+            raise DomainError(
+                "OUTCOME_MISMATCH",
+                f"顶层 outcome ({req.outcome}) 与回执 result_json.outcome ({raw_r_out}) 不一致。",
+            )
 
     run.output_json = req.result_json
     await _touch_story(db, track.story_id)
@@ -1402,6 +1430,87 @@ async def handle_user_event(
 # ==================== CONFIRMATION GATES ====================
 
 
+def _require_complete_code_tree_sha(change_repos: list[str], payload: dict[str, Any]) -> None:
+    """Enforce O4: confirm_code & git_authorize MUST carry non-empty code_tree_sha covering every change_repo."""
+    repos = [r for r in (change_repos or []) if str(r).strip()]
+    if not repos:
+        return
+    sha_map = payload.get("code_tree_sha") if isinstance(payload, dict) else None
+    if not isinstance(sha_map, dict) or not sha_map:
+        raise DomainError(
+            "CODE_TREE_MISSING",
+            "缺少有效的 code_tree_sha 代码指纹，禁止发起或通过代码/提交确认门禁。",
+            {"expected_repos": repos},
+            status_code=400,
+        )
+    missing: list[str] = []
+    for rn in repos:
+        entry = sha_map.get(rn)
+        if not isinstance(entry, dict) or not str(entry.get("diff_sha256") or "").strip():
+            missing.append(rn)
+    if missing:
+        raise DomainError(
+            "CODE_TREE_MISSING",
+            f"code_tree_sha 未覆盖全部拟修改仓库，缺少: {', '.join(missing)}。",
+            {"missing_repos": missing, "expected_repos": repos},
+            status_code=400,
+        )
+
+
+async def _compute_confirm_code_tweak_allowed(db: AsyncSession, track_id: uuid.UUID) -> bool:
+    """Fail-closed server verdict: tweak is ONLY allowed when latest completed code-review passed and has no open major/blocker/critical findings."""
+    rev_runs = (
+        await db.execute(
+            select(Run)
+            .where(Run.track_id == track_id, Run.role == "code-review", Run.status == "succeeded")
+            .order_by(Run.started_at.desc())
+            .limit(5)
+        )
+    ).scalars().all()
+    latest_rev = next(
+        (
+            r
+            for r in rev_runs
+            if isinstance(r.output_json, dict) and str(r.output_json.get("outcome") or "").strip().lower() != "need_human"
+        ),
+        None,
+    )
+    if not latest_rev or not isinstance(latest_rev.output_json, dict):
+        return False
+    db_verdict = str(
+        latest_rev.output_json.get("review_conclusion")
+        or latest_rev.output_json.get("review_verdict")
+        or ""
+    ).strip().lower()
+    if db_verdict not in ("评审通过", "approved", "passed"):
+        return False
+    open_findings = (
+        await db.execute(
+            select(SpecFinding).where(SpecFinding.track_id == track_id, SpecFinding.status == "open")
+        )
+    ).scalars().all()
+    if any(str(f.severity or "").lower() in ("blocker", "major", "critical") for f in open_findings):
+        return False
+    return True
+
+
+def _norm_rel_path(raw: str) -> str:
+    p = str(raw or "").strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def _planned_file_covered(planned: str, changed_norms: list[str], changed_bases: set[str]) -> bool:
+    p = _norm_rel_path(planned)
+    if not p:
+        return True
+    if "/" not in p:
+        return p in changed_bases
+    suffix = "/" + p
+    return any(c == p or c.endswith(suffix) for c in changed_norms)
+
+
 @router.post("/gates")
 async def request_gate(
     req: GateRequestReq,
@@ -1414,6 +1523,10 @@ async def request_gate(
     _check_cas(track, req.expected_version)
     check_can_request_gate(track.current_stage, req.gate_type)
 
+    enriched_payload = dict(req.payload or {})
+    if req.gate_type in ("confirm_code", "git_authorize"):
+        _require_complete_code_tree_sha(track.change_repos or [], enriched_payload)
+
     # Expire any prior pending gate on this track
     expired_gids: list[str] = []
     try:
@@ -1422,7 +1535,6 @@ async def request_gate(
             expired_gids.append(str(old_g.id))
         await db.flush()
 
-        enriched_payload = dict(req.payload or {})
         if req.gate_type in ("confirm_code", "git_authorize"):
             cur_sha_map = enriched_payload.get("code_tree_sha")
             cur_sha_vals = sorted(
@@ -1452,30 +1564,36 @@ async def request_gate(
                 if cur_fp:
                     enriched_payload["is_review_stale"] = rev_fp != cur_fp
 
-            # Detect planned design files missing from current changed_files (`scope_gaps`)
-            latest_des = (
+            if req.gate_type == "confirm_code":
+                enriched_payload["tweak_allowed"] = await _compute_confirm_code_tweak_allowed(db, track.id)
+
+            # Detect planned design files missing from current changed_files (`scope_gaps`),
+            # skipping `need_human` design rounds and matching normalized relative path suffixes first.
+            des_runs = (
                 await db.execute(
                     select(Run)
                     .where(Run.track_id == track.id, Run.role == "design", Run.status == "succeeded")
                     .order_by(Run.started_at.desc())
-                    .limit(1)
+                    .limit(10)
                 )
-            ).scalar_one_or_none()
-            des_out = (latest_des.output_json or {}) if latest_des else {}
-            planned_raw = (
-                des_out.get("planned_files")
-                or des_out.get("change_files")
-                or []
-                if isinstance(des_out, dict)
-                else []
-            )
+            ).scalars().all()
+            planned_raw: list[Any] = []
+            for dr in des_runs:
+                dout = dr.output_json if isinstance(dr.output_json, dict) else {}
+                if str(dout.get("outcome") or "").strip().lower() == "need_human":
+                    continue
+                cand = dout.get("planned_files") or dout.get("change_files") or []
+                if isinstance(cand, list) and cand:
+                    planned_raw = cand
+                    break
             changed_raw = enriched_payload.get("changed_files") or []
-            if isinstance(planned_raw, list) and planned_raw and isinstance(changed_raw, list):
-                changed_bases = {str(p).replace("\\", "/").split("/")[-1] for p in changed_raw if p}
+            if planned_raw and isinstance(changed_raw, list):
+                changed_norms = [_norm_rel_path(p) for p in changed_raw if p]
+                changed_bases = {c.split("/")[-1] for c in changed_norms if c}
                 gaps = [
                     str(pf)
                     for pf in planned_raw
-                    if pf and str(pf).replace("\\", "/").split("/")[-1] not in changed_bases
+                    if pf and not _planned_file_covered(str(pf), changed_norms, changed_bases)
                 ]
                 if gaps:
                     enriched_payload["scope_gaps"] = gaps[:12]
@@ -1609,8 +1727,8 @@ async def confirm_gate(
         raise DomainError("ROLE_FORBIDDEN", f"当前用户无权确认门禁 {gate.gate_type}。", status_code=403)
     _ensure_track_owner_or_admin(user, track)
 
-    # Strict idempotency: only return 200 if decision AND snapshot hash match
-    if gate.status in ("approved", "rejected", "tweak"):
+    # Strict idempotency: only return 200 if decision AND snapshot hash match (includes `deferred`!)
+    if gate.status in ("approved", "rejected", "tweak", "deferred"):
         if req.decision == gate.decision and req.payload_sha256 == gate.payload_sha256:
             return {
                 "ok": True,
@@ -1620,6 +1738,7 @@ async def confirm_gate(
                     "decision": gate.decision,
                     "next_stage": track.current_stage,
                     "track_version": track.version,
+                    "auto_wake_active": False,
                 },
             }
         raise DomainError(
@@ -1664,39 +1783,19 @@ async def confirm_gate(
                 "解锁共享需求原文 (unlock_shared_req) 需要有效的网页登录会话 Cookie。",
                 status_code=403,
             )
+        # Note (P2-8): Under `auth_mode=off` (single-developer localhost mode), `Sec-Fetch-Site: same-origin`
+        # guards against browser CSRF only and does NOT provide local script isolation; enable `auth_mode=key` for strong isolation.
         if not has_cookie and sec_fetch_site != "same-origin":
             raise DomainError(
                 "WEB_SESSION_REQUIRED",
                 "解锁共享需求原文 (unlock_shared_req) 仅限网页同源人工操作。",
                 status_code=403,
             )
-    raw_verdict = str(gate.payload.get("review_conclusion") or gate.payload.get("review_verdict") or "").strip().lower()
-    review_passed = raw_verdict in ("评审通过", "approved", "passed")
-    if gate.gate_type == "confirm_code":
-        latest_rev = (
-            await db.execute(
-                select(Run)
-                .where(Run.track_id == track.id, Run.role == "code-review", Run.status == "succeeded")
-                .order_by(Run.started_at.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if latest_rev and isinstance(latest_rev.output_json, dict):
-            db_verdict = str(
-                latest_rev.output_json.get("review_conclusion")
-                or latest_rev.output_json.get("review_verdict")
-                or ""
-            ).strip().lower()
-            if db_verdict:
-                review_passed = db_verdict in ("评审通过", "approved", "passed")
-    if gate.gate_type == "confirm_code" and req.decision == "tweak" and review_passed:
-        open_findings = (
-            await db.execute(
-                select(SpecFinding).where(SpecFinding.track_id == track.id, SpecFinding.status == "open")
-            )
-        ).scalars().all()
-        if any(str(f.severity or "").lower() in ("blocker", "major", "critical") for f in open_findings):
-            review_passed = False
+    if gate.gate_type in ("confirm_code", "git_authorize") and req.decision == "approve":
+        _require_complete_code_tree_sha(track.change_repos or [], gate.payload or {})
+    review_passed = (
+        await _compute_confirm_code_tweak_allowed(db, track.id) if gate.gate_type == "confirm_code" else False
+    )
     transition = resolve_gate_decision(
         gate.gate_type,
         track.current_stage,
@@ -1838,12 +1937,90 @@ async def confirm_gate(
         "next_stage": track.current_stage,
         "track_version": track.version,
         "payload": gate.payload,
-        "auto_wake_active": bool(watcher),
+        "auto_wake_active": bool(watcher) and req.decision != "defer",
         "auto_wake_session_title": str(watcher.get("session_title") or "") if watcher else "",
     }
     if warnings:
         res_payload["warnings"] = warnings
     return {"ok": True, "data": res_payload}
+
+
+@router.post("/tracks/{track_id}/reopen-commit-gate")
+async def reopen_commit_gate(
+    track_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Re-open a freshly pending Gate #4 (`git_authorize`) after a prior `defer` decision."""
+    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")).with_for_update())).scalar_one_or_none()
+    if not track:
+        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    if "git_authorize" not in (user.allowed_gates or []):
+        raise DomainError("ROLE_FORBIDDEN", "当前用户无权恢复提交授权门禁 (git_authorize)。", status_code=403)
+    _ensure_track_owner_or_admin(user, track)
+    if track.status != "active" or track.current_stage != "COMMIT_CONFIRMING":
+        raise DomainError(
+            "STAGE_MISMATCH",
+            f"仅处于 COMMIT_CONFIRMING 的活跃需求允许恢复提交确认（当前：{track.status}/{track.current_stage}）。",
+            status_code=409,
+        )
+    existing_pending = (
+        await db.execute(select(Gate).where(Gate.track_id == track.id, Gate.status == "pending"))
+    ).scalar_one_or_none()
+    if existing_pending:
+        raise DomainError("GATE_CONFLICT", "当前已存在待确认门禁，请直接刷新处理。", status_code=409)
+
+    last_def = (
+        await db.execute(
+            select(Gate)
+            .where(Gate.track_id == track.id, Gate.gate_type == "git_authorize", Gate.status == "deferred")
+            .order_by(desc(Gate.decided_at), desc(Gate.created_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not last_def:
+        raise DomainError("NOT_FOUND", "未找到可恢复的已暂缓提交授权记录。", status_code=404)
+
+    new_payload = {k: v for k, v in (last_def.payload or {}).items() if k != "confirmed_options"}
+    _require_complete_code_tree_sha(track.change_repos or [], new_payload)
+    new_gate = Gate(
+        story_id=track.story_id,
+        track_id=track.id,
+        gate_type="git_authorize",
+        status="pending",
+        summary=last_def.summary,
+        payload=new_payload,
+        payload_sha256=last_def.payload_sha256,
+    )
+    track.version += 1
+    db.add(new_gate)
+    await _touch_story(db, track.story_id)
+    await db.flush()
+    await append_event(
+        db,
+        story_id=track.story_id,
+        track_id=track.id,
+        event_type="gate_requested",
+        actor=user.username,
+        payload={
+            "gate_id": str(new_gate.id),
+            "gate_type": "git_authorize",
+            "payload_sha256": new_gate.payload_sha256,
+            "reopened_from_gate_id": str(last_def.id),
+        },
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "data": {
+            "gate_id": str(new_gate.id),
+            "gate_type": new_gate.gate_type,
+            "status": new_gate.status,
+            "payload": new_gate.payload,
+            "payload_sha256": new_gate.payload_sha256,
+            "track_version": track.version,
+        },
+    }
 
 
 class _WakeReceiptReq(BaseModel):
@@ -2290,6 +2467,17 @@ async def board_stories(
     ).scalars().all()
     pending_by_track = {g.track_id: g for g in pending_gates_rows}
 
+    deferred_gates_rows = (
+        await db.execute(
+            select(Gate)
+            .where(Gate.status == "deferred", Gate.gate_type == "git_authorize")
+            .order_by(desc(Gate.decided_at), desc(Gate.created_at))
+        )
+    ).scalars().all()
+    deferred_by_track: dict[uuid.UUID, Gate] = {}
+    for dg in deferred_gates_rows:
+        deferred_by_track.setdefault(dg.track_id, dg)
+
     run_rows = (
         await db.execute(
             select(
@@ -2324,6 +2512,12 @@ async def board_stories(
         for t in tracks:
             owner = all_users.get(t.owner_id) if t.owner_id else None
             pg = pending_by_track.get(t.id)
+            dg = deferred_by_track.get(t.id) if (pg is None and t.current_stage == "COMMIT_CONFIRMING") else None
+            pg_payload: dict[str, Any] | None = None
+            if pg is not None:
+                pg_payload = dict(pg.payload or {})
+                if pg.gate_type == "confirm_code":
+                    pg_payload["tweak_allowed"] = await _compute_confirm_code_tweak_allowed(db, t.id)
             tot_tok, last_model = run_stats_by_track.get(t.id, (0, ""))
             track_items.append(
                 {
@@ -2355,12 +2549,22 @@ async def board_stories(
                         and t.synced_contract_version < s.api_contract_version
                         and bool(s.api_drift_summary)
                     ),
+                    "last_deferred_gate": (
+                        {
+                            "gate_id": str(dg.id),
+                            "summary": dg.summary,
+                            "comment": dg.comment,
+                            "decided_at": dg.decided_at.isoformat() if dg.decided_at else None,
+                        }
+                        if dg
+                        else None
+                    ),
                     "pending_gate": (
                         {
                             "gate_id": str(pg.id),
                             "gate_type": pg.gate_type,
                             "summary": pg.summary,
-                            "payload": pg.payload or {},
+                            "payload": pg_payload or {},
                             "payload_sha256": pg.payload_sha256,
                             "created_at": pg.created_at.isoformat() if pg.created_at else None,
                         }

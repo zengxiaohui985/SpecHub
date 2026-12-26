@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +98,19 @@ class LocalBridgeStore:
                     track_id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL,
                     session_title TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS receipt_watches (
+                    execution_id TEXT PRIMARY KEY,
+                    track_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    story_key TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    receipt_path TEXT NOT NULL,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    opencode_url TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'watching',
+                    created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
                 """
@@ -245,44 +258,66 @@ class LocalBridgeStore:
             )
 
     def claim_gate_watch(self, gate_id: str, owner_instance_id: str, *, stale_after_s: int = 120) -> bool:
-        """Atomically take ownership of a watch row only if unowned or its heartbeat expired."""
+        """Atomically take ownership of a watch row (BEGIN IMMEDIATE + SQL CAS) only if unowned or stale."""
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
-        with self._connect() as conn:
-            row = conn.execute("SELECT status, owner_instance_id, updated_at FROM gate_watches WHERE gate_id = ?", (gate_id,)).fetchone()
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, owner_instance_id, updated_at FROM gate_watches WHERE gate_id = ?",
+                (gate_id,),
+            ).fetchone()
             if not row or str(row["status"]) != "watching":
+                conn.execute("ROLLBACK")
                 return False
             cur_owner = str(row["owner_instance_id"] or "")
+            cur_updated = str(row["updated_at"] or "")
             if cur_owner and cur_owner != owner_instance_id:
                 try:
-                    ts = datetime.fromisoformat(str(row["updated_at"]))
+                    ts = datetime.fromisoformat(cur_updated.replace("Z", "+00:00"))
                     if ts.tzinfo is None:
                         ts = ts.replace(tzinfo=timezone.utc)
                     if (now_dt - ts).total_seconds() <= stale_after_s:
+                        conn.execute("ROLLBACK")
                         return False
                 except ValueError:
+                    conn.execute("ROLLBACK")
                     return False
-            conn.execute(
-                "UPDATE gate_watches SET owner_instance_id = ?, updated_at = ? WHERE gate_id = ? AND status = 'watching'",
-                (owner_instance_id, now, gate_id),
+            cur = conn.execute(
+                "UPDATE gate_watches SET owner_instance_id = ?, updated_at = ? "
+                "WHERE gate_id = ? AND status = 'watching' AND owner_instance_id = ? AND updated_at = ?",
+                (owner_instance_id, now, gate_id, cur_owner, cur_updated),
             )
-            return True
+            conn.execute("COMMIT")
+            return cur.rowcount == 1
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     def touch_gate_watch(self, gate_id: str, owner_instance_id: str) -> bool:
-        """Refresh heartbeat while still owned & watching; returns False if superseded or taken over."""
+        """Atomically refresh heartbeat while still owned & watching; returns False if superseded or taken over."""
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
-            row = conn.execute("SELECT status, owner_instance_id FROM gate_watches WHERE gate_id = ?", (gate_id,)).fetchone()
-            if not row or str(row["status"]) != "watching":
-                return False
-            cur_owner = str(row["owner_instance_id"] or "")
-            if cur_owner and owner_instance_id and cur_owner != owner_instance_id:
-                return False
-            conn.execute(
-                "UPDATE gate_watches SET owner_instance_id = ?, updated_at = ? WHERE gate_id = ? AND status = 'watching'",
-                (owner_instance_id or cur_owner, now, gate_id),
-            )
-            return True
+            if owner_instance_id:
+                cur = conn.execute(
+                    "UPDATE gate_watches SET owner_instance_id = ?, updated_at = ? "
+                    "WHERE gate_id = ? AND status = 'watching' AND (owner_instance_id = ? OR owner_instance_id = '')",
+                    (owner_instance_id, now, gate_id, owner_instance_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE gate_watches SET updated_at = ? WHERE gate_id = ? AND status = 'watching'",
+                    (now, gate_id),
+                )
+            return cur.rowcount == 1
 
     def supersede_track_watches(self, track_id: str, keep_gate_id: str) -> list[str]:
         now = datetime.now(timezone.utc).isoformat()
@@ -361,3 +396,46 @@ class LocalBridgeStore:
             else:
                 rows = conn.execute("SELECT session_id FROM track_sessions").fetchall()
             return {str(r["session_id"]) for r in rows if r["session_id"]}
+
+    # ---------- Persistent O3 receipt auto-backfill watches ----------
+
+    def upsert_receipt_watch(
+        self,
+        *,
+        execution_id: str,
+        track_id: str,
+        run_id: str,
+        story_key: str,
+        role: str,
+        receipt_path: str,
+        session_id: str = "",
+        opencode_url: str = "",
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO receipt_watches("
+                "execution_id, track_id, run_id, story_key, role, receipt_path, session_id, opencode_url, status, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'watching', ?, ?) "
+                "ON CONFLICT(execution_id) DO UPDATE SET "
+                "session_id=excluded.session_id, opencode_url=excluded.opencode_url, "
+                "status='watching', updated_at=excluded.updated_at",
+                (execution_id, track_id, run_id, story_key, role, receipt_path, session_id, opencode_url, now, now),
+            )
+
+    def update_receipt_watch_status(self, execution_id: str, status: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE receipt_watches SET status = ?, updated_at = ? WHERE execution_id = ?",
+                (status, now, execution_id),
+            )
+
+    def list_active_receipt_watches(self, max_age_hours: int = 24) -> list[dict[str, Any]]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM receipt_watches WHERE status = 'watching' AND updated_at >= ? ORDER BY updated_at DESC",
+                (cutoff,),
+            ).fetchall()
+            return [dict(r) for r in rows]

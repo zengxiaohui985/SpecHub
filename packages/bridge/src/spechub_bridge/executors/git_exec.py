@@ -5,9 +5,11 @@ Preserves battle-tested timeout process-group isolation and generated-noise filt
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
+import shlex
 import signal
 import subprocess
 from pathlib import Path
@@ -32,7 +34,7 @@ _GENERATED_NOISE_BASENAMES = (".flattened-pom.xml",)
 
 def _run_git(repo_dir: Path, args: list[str], timeout: float = 30.0) -> str:
     proc = subprocess.Popen(
-        ["git", *args],
+        ["git", "-c", "core.quotepath=false", *args],
         cwd=str(repo_dir),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -80,11 +82,39 @@ def _is_noise_path(rel: str, extra_patterns: list[str] | None = None) -> bool:
         clean = _strip_dot_slash(ep)
         if not clean:
             continue
-        if clean.endswith("/") and (norm.startswith(clean) or clean.rstrip("/") in parts[:-1]):
-            return True
-        if base == clean or norm == clean or norm.startswith(clean):
+        if clean.endswith("/"):
+            seg = clean.rstrip("/")
+            if norm == seg or norm.startswith(clean) or seg in parts[:-1]:
+                return True
+            continue
+        if (
+            base == clean
+            or norm == clean
+            or norm.startswith(clean + "/")
+            or fnmatch.fnmatch(norm, clean)
+            or fnmatch.fnmatch(base, clean)
+        ):
             return True
     return False
+
+
+def _parse_diff_git_b_path(line: str) -> str:
+    """Extract target `b/<path>` from a `diff --git ...` header (handles spaces & quoted paths)."""
+    rest = line[len("diff --git ") :].strip()
+    if not rest:
+        return ""
+    if '"' in rest:
+        try:
+            toks = shlex.split(rest)
+            if len(toks) >= 2 and toks[-1].startswith("b/"):
+                return toks[-1][2:]
+        except ValueError:
+            pass
+    if " b/" in rest:
+        _, b_part = rest.rsplit(" b/", 1)
+        return b_part.strip().strip('"')
+    tokens = rest.split()
+    return tokens[-1][2:] if len(tokens) >= 2 and tokens[-1].startswith("b/") else ""
 
 
 def _filter_unified_diff(diff_text: str, extra_patterns: list[str] | None = None) -> str:
@@ -95,8 +125,7 @@ def _filter_unified_diff(diff_text: str, extra_patterns: list[str] | None = None
     skip = False
     for line in diff_text.splitlines(keepends=True):
         if line.startswith("diff --git "):
-            tokens = line.strip().split()
-            b_path = tokens[-1][2:] if len(tokens) >= 4 and tokens[-1].startswith("b/") else ""
+            b_path = _parse_diff_git_b_path(line)
             skip = bool(b_path and _is_noise_path(b_path, extra_patterns))
         if not skip:
             out.append(line)
@@ -126,7 +155,7 @@ def _ahead_behind(repo_dir: Path, base_ref: str) -> tuple[int, int]:
 
 def _porcelain_dirty_lines(repo_dir: Path, extra_patterns: list[str] | None = None) -> list[str]:
     out: list[str] = []
-    for ln in _run_git(repo_dir, ["status", "--porcelain"]).splitlines():
+    for ln in _run_git(repo_dir, ["status", "--porcelain", "-uall"]).splitlines():
         if len(ln) < 4:
             continue
         path_part = ln[3:].strip()
@@ -135,6 +164,54 @@ def _porcelain_dirty_lines(repo_dir: Path, extra_patterns: list[str] | None = No
         if not _is_noise_path(path_part, extra_patterns):
             out.append(ln)
     return out
+
+
+def _validate_branch_base(
+    repo_dir: Path,
+    repo_name: str,
+    branch_ref: str,
+    expected_base: str,
+    *,
+    allow_ahead: bool,
+) -> None:
+    """Verify `branch_ref` is cleanly anchored on `expected_base` (catches both stale & contaminated feature bases)."""
+    try:
+        base_sha = _run_git(repo_dir, ["rev-parse", "--verify", expected_base]).strip()
+        mb_sha = _run_git(repo_dir, ["merge-base", branch_ref, expected_base]).strip()
+    except BridgeError:
+        raise BridgeError(
+            "INVALID_BASE_REF",
+            f"指定的基线引用 '{expected_base}' 在仓库 {repo_name} 中不存在。",
+        ) from None
+    if mb_sha != base_sha:
+        raise BridgeError(
+            "BRANCH_BASE_MISMATCH",
+            f"仓库 {repo_name} 分支 {branch_ref} 的基线 ({mb_sha[:8]}) 与指定基线 {expected_base} ({base_sha[:8]}) 不一致，"
+            "拒绝静默忽略 base_ref。请先由人工处理基线差异后再继续（严禁自动 reset --hard）。",
+            details={"repo": repo_name, "branch": branch_ref, "merge_base": mb_sha, "expected_base": base_sha},
+        )
+    if not allow_ahead:
+        ahead_raw = _run_git(repo_dir, ["rev-list", "--count", f"{base_sha}..{branch_ref}"]).strip()
+        ahead_cnt = int(ahead_raw) if ahead_raw.isdigit() else 0
+        if ahead_cnt > 0:
+            extra_commits = [
+                ln.strip()
+                for ln in _run_git(repo_dir, ["log", "--oneline", "-n", "5", f"{base_sha}..{branch_ref}"]).splitlines()
+                if ln.strip()
+            ]
+            raise BridgeError(
+                "BRANCH_BASE_CONTAMINATED",
+                f"仓库 {repo_name} 首次绑定分支 {branch_ref} 时检测到领先基线 {expected_base} ({base_sha[:8]}) {ahead_cnt} 个提交，"
+                f"疑似从其他特性分支切出并带入无关提交（{'; '.join(extra_commits[:3])}）。请从干净基线重新切分支或由人工确认。",
+                details={
+                    "repo": repo_name,
+                    "branch": branch_ref,
+                    "expected_base": expected_base,
+                    "base_sha": base_sha,
+                    "ahead_commits": ahead_cnt,
+                    "extra_commits": extra_commits,
+                },
+            )
 
 
 def resolve_repo_path(
@@ -269,21 +346,7 @@ def prepare_clean_branches(
 
         if cur_branch == branch_name and existing_target_branch == branch_name:
             if explicit_base:
-                try:
-                    base_sha = _run_git(r_path, ["rev-parse", explicit_base]).strip()
-                    mb_sha = _run_git(r_path, ["merge-base", "HEAD", explicit_base]).strip()
-                except BridgeError:
-                    raise BridgeError(
-                        "INVALID_BASE_REF",
-                        f"指定的基线引用 '{explicit_base}' 在仓库 {r_name} 中不存在。",
-                    ) from None
-                if mb_sha != base_sha:
-                    raise BridgeError(
-                        "BRANCH_BASE_MISMATCH",
-                        f"仓库 {r_name} 当前分支 {branch_name} 的基线 ({mb_sha[:8]}) 与指定基线 {explicit_base} ({base_sha[:8]}) 不一致，"
-                        "拒绝静默忽略 base_ref。请先由人工处理基线差异后再继续（严禁自动 reset --hard）。",
-                        details={"repo": r_name, "branch": branch_name, "merge_base": mb_sha, "expected_base": base_sha},
-                    )
+                _validate_branch_base(r_path, r_name, "HEAD", explicit_base, allow_ahead=True)
             plan.append({"repo": r_name, "path": r_path, "action": "reuse", "start_pt": resolved_base})
             continue
 
@@ -302,6 +365,15 @@ def prepare_clean_branches(
 
         local_branches = [b.strip() for b in _run_git(r_path, ["branch", "--format=%(refname:short)"]).splitlines()]
         if branch_name in local_branches:
+            check_base = explicit_base or resolved_base
+            if check_base:
+                _validate_branch_base(
+                    r_path,
+                    r_name,
+                    branch_name,
+                    check_base,
+                    allow_ahead=(existing_target_branch == branch_name),
+                )
             plan.append({"repo": r_name, "path": r_path, "action": "checkout", "start_pt": resolved_base})
         else:
             start_pt = resolved_base or "HEAD"
@@ -425,6 +497,7 @@ def commit_and_push_repos(
     track_id: str,
     store: LocalBridgeStore,
     push_remote: bool = True,
+    extra_noise: list[str] | None = None,
 ) -> dict[str, Any]:
     if not expected_branch or expected_branch in _PROTECTED_BRANCHES:
         raise BridgeError("PROTECTED_BRANCH_FORBIDDEN", f"严禁直接提交或推送到保护分支: {expected_branch}")
@@ -432,7 +505,7 @@ def commit_and_push_repos(
         raise BridgeError("CODE_TREE_MISSING", "缺少确认点③锁定的 code_tree_sha 代码指纹，拒绝提交。")
 
     # Cryptographic tamper check: recompute local diff fingerprint and compare against approved code_tree_sha!
-    live_snap = build_review_snapshot(repos=change_repos, code_roots=code_roots)
+    live_snap = build_review_snapshot(repos=change_repos, code_roots=code_roots, extra_noise=extra_noise)
     for r_name in change_repos:
         expected_info = approved_code_tree_sha.get(r_name) or {}
         actual_info = live_snap["code_tree_sha"].get(r_name) or {}
@@ -450,10 +523,23 @@ def commit_and_push_repos(
         if cur_branch != expected_branch:
             raise BridgeError("BRANCH_MISMATCH", f"仓库 {r_name} 当前分支 ({cur_branch}) 与授权分支 ({expected_branch}) 不一致。")
 
-        _run_git(r_path, ["add", "-A"])
-        dirty = [ln for ln in _run_git(r_path, ["status", "--porcelain"]).splitlines() if not _is_noise_path(ln[3:])]
-        if dirty:
-            _run_git(r_path, ["commit", "-m", commit_message])
+        dirty_lines = _porcelain_dirty_lines(r_path, extra_noise)
+        if dirty_lines:
+            stage_paths: list[str] = []
+            for ln in dirty_lines:
+                raw_p = ln[3:].strip()
+                if " -> " in raw_p:
+                    old_p, new_p = raw_p.split(" -> ", 1)
+                    stage_paths.extend([_strip_dot_slash(old_p), _strip_dot_slash(new_p)])
+                else:
+                    stage_paths.append(_strip_dot_slash(raw_p))
+            stage_paths = list(dict.fromkeys(p for p in stage_paths if p))
+            for i in range(0, len(stage_paths), 100):
+                batch = stage_paths[i : i + 100]
+                _run_git(r_path, ["add", "-A", "--", *batch])
+            staged_files = _run_git(r_path, ["diff", "--cached", "--name-only"]).strip()
+            if staged_files:
+                _run_git(r_path, ["commit", "-m", commit_message])
 
         commit_sha = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
         pushed_flag = False

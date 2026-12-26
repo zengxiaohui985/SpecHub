@@ -19,8 +19,12 @@ import uvicorn
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from spechub_bridge.config import LocalBridgeConfig
+from spechub_bridge.diff_filter import parse_unified_diff_hunks
 from spechub_bridge.executors.git_exec import (
+    _filter_unified_diff,
+    _is_noise_path,
     build_review_snapshot,
+    commit_and_push_repos,
     inspect_repos_root,
     prepare_clean_branches,
 )
@@ -28,10 +32,12 @@ from spechub_bridge.local_store import BridgeError, LocalBridgeStore
 from spechub_bridge.opencode_wake import (
     BRIDGE_CODE_VERSION,
     GateWakeWatcher,
+    _dir_matches,
+    _is_opencode_session_busy,
     resolve_opencode_session_detailed,
 )
 from spechub_bridge.remote_client import ServerApiClient
-from spechub_bridge.server import WORKER_TOOL_ROLES
+from spechub_bridge.server import WORKER_TOOL_ROLES, SpecHubBridgeRuntime, create_mcp_server
 from spechub_server.config import settings
 from spechub_server.models import Base
 
@@ -401,7 +407,338 @@ def test_server_o4_o5_o6_o8_o9_o10_and_receipt_backfill(tmp_path: Path) -> None:
         c4 = client.request("POST", f"/api/v1/gates/{g4['gate_id']}/confirm", json_body={"decision": "defer", "payload_sha256": _sha(p4), "comment": "晚点提交", "channel": "web"}, is_write=True)
         assert c4["status"] == "deferred"
         assert c4["next_stage"] == "COMMIT_CONFIRMING"
+        assert c4["auto_wake_active"] is False
+
+        # P0-2: Repeat `defer` is idempotent (version unchanged, auto_wake_active=False)
+        c4_again = client.request(
+            "POST",
+            f"/api/v1/gates/{g4['gate_id']}/confirm",
+            json_body={"decision": "defer", "payload_sha256": _sha(p4), "comment": "晚点提交", "channel": "web"},
+            is_write=True,
+        )
+        assert c4_again["status"] == "deferred"
+        assert c4_again["track_version"] == c4["track_version"]
+        assert c4_again["auto_wake_active"] is False
+
+        # P0-2: Overwriting a deferred gate with `approve` MUST return 409 GATE_ALREADY_DECIDED!
+        with pytest.raises(BridgeError) as ei_def:
+            client.request(
+                "POST",
+                f"/api/v1/gates/{g4['gate_id']}/confirm",
+                json_body={"decision": "approve", "payload_sha256": _sha(p4), "channel": "web"},
+                is_write=True,
+            )
+        assert ei_def.value.code == "GATE_ALREADY_DECIDED"
+
+        # P1-3: Board exposes `last_deferred_gate` and `reopen-commit-gate` restores a pending Gate④
+        board = client.request("GET", "/api/v1/board/stories")
+        tr_card = next(tr for st in board for tr in st["tracks"] if tr["track_id"] == tid)
+        assert tr_card["pending_gate"] is None
+        assert tr_card["last_deferred_gate"]["gate_id"] == g4["gate_id"]
+        assert tr_card["last_deferred_gate"]["comment"] == "晚点提交"
+
+        reopened = client.request("POST", f"/api/v1/tracks/{tid}/reopen-commit-gate", is_write=True)
+        assert reopened["gate_type"] == "git_authorize"
+        assert reopened["status"] == "pending"
+        assert reopened["gate_id"] != g4["gate_id"]
+
+        # P2-4: `GET /tracks/{tid}` now populates `last_completed_run`
+        insp_now = client.request("GET", f"/api/v1/tracks/{tid}")
+        assert insp_now["last_completed_run"] is not None
+        assert insp_now["last_completed_run"]["role"] == "delivery"
     finally:
         oc_srv.shutdown()
+        api_srv.should_exit = True
+        th.join(timeout=3.0)
+
+
+def test_review_21_p0_p1_p2_hardening_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Covers P0-1, P1-1, P1-2, P1-4, P1-6, P2-1, P2-2, P2-3, P2-5, P2-6, P2-7 from report 21."""
+    # --- P2-1: `_is_noise_path` directory boundary & `_filter_unified_diff` quoted/space paths ---
+    assert _is_noise_path("tmp_service/Foo.java", ["tmp"]) is False
+    assert _is_noise_path("tmp/scratch.txt", ["tmp"]) is True
+    assert _is_noise_path("sub/custom-gen/a.txt", ["custom-gen/"]) is True
+    raw_diff = (
+        'diff --git "a/custom-gen/设计 文档.md" "b/custom-gen/设计 文档.md"\n'
+        "--- a/custom-gen/设计 文档.md\n"
+        "+++ b/custom-gen/设计 文档.md\n"
+        "@@ -0,0 +1 @@\n+noise\n"
+        "diff --git a/src/App.java b/src/App.java\n"
+        "--- a/src/App.java\n"
+        "+++ b/src/App.java\n"
+        "@@ -1,1 +1,2 @@\n class App {}\n+// ok\n"
+        "@@ -10,0 +11,3 @@\n+int x = 1;\n+int y = 2;\n+int z = 3;\n"
+    )
+    filtered = _filter_unified_diff(raw_diff, ["custom-gen/"])
+    assert "设计 文档.md" not in filtered
+    assert "src/App.java" in filtered
+
+    # --- P2-7: `parse_unified_diff_hunks` counts real hunks separately from added lines ---
+    scope = parse_unified_diff_hunks(filtered)
+    assert scope.hunk_count == 2
+    assert len(scope.added_lines_by_file["src/App.java"]) == 5
+
+    # --- P0-1 & P1-1: extra_noise_patterns end-to-end commit & contaminated branch detection ---
+    repo = tmp_path / "svc-repo"
+    _init_temp_repo(repo)
+    store = LocalBridgeStore(tmp_path / "local.db")
+
+    # Contaminate a branch created from story_73461 (ahead of master)
+    _git(repo, "checkout", "-b", "story_73461")
+    (repo / "Unrelated73461.java").write_text("class Unrelated73461 {}\n", encoding="utf-8")
+    _git(repo, "add", "Unrelated73461.java")
+    _git(repo, "commit", "-m", "73461 feature")
+    _git(repo, "checkout", "-b", "story/78155-contaminated")
+
+    # First-time binding while ALREADY on contaminated branch -> BRANCH_BASE_CONTAMINATED
+    with pytest.raises(BridgeError) as ei_c1:
+        prepare_clean_branches(
+            change_repos=["svc-repo"],
+            code_roots=[str(tmp_path)],
+            branch_name="story/78155-contaminated",
+            base_ref="master",
+            story_key="SH-C1",
+            track_id="tr-c1",
+            existing_target_branch=None,
+            store=store,
+        )
+    assert ei_c1.value.code == "BRANCH_BASE_CONTAMINATED"
+
+    # First-time binding via `checkout` from master to contaminated branch -> BRANCH_BASE_CONTAMINATED
+    _git(repo, "checkout", "master")
+    with pytest.raises(BridgeError) as ei_c2:
+        prepare_clean_branches(
+            change_repos=["svc-repo"],
+            code_roots=[str(tmp_path)],
+            branch_name="story/78155-contaminated",
+            base_ref="master",
+            story_key="SH-C1",
+            track_id="tr-c1",
+            existing_target_branch=None,
+            store=store,
+        )
+    assert ei_c2.value.code == "BRANCH_BASE_CONTAMINATED"
+
+    # Clean branch + un-gitignored noise files must NOT break hash check or get committed
+    prepare_clean_branches(
+        change_repos=["svc-repo"],
+        code_roots=[str(tmp_path)],
+        branch_name="story/clean-noise-test",
+        base_ref="master",
+        story_key="SH-N1",
+        track_id="tr-n1",
+        existing_target_branch=None,
+        store=store,
+        extra_noise=["custom-gen/", "tmp"],
+    )
+    (repo / "custom-gen").mkdir()
+    (repo / "custom-gen" / "a.txt").write_text("noise", encoding="utf-8")
+    (repo / ".flattened-pom.xml").write_text("<project><dirty/></project>\n", encoding="utf-8")
+    (repo / "tmp").mkdir()
+    (repo / "tmp" / "scratch.log").write_text("noise2", encoding="utf-8")
+    (repo / "tmp_service").mkdir()
+    (repo / "tmp_service" / "Real.java").write_text("class Real {}\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "App.java").write_text("class App2 {}\n", encoding="utf-8")
+
+    snap = build_review_snapshot(repos=["svc-repo"], code_roots=[str(tmp_path)], extra_noise=["custom-gen/", "tmp"])
+    commit_and_push_repos(
+        change_repos=["svc-repo"],
+        code_roots=[str(tmp_path)],
+        expected_branch="story/clean-noise-test",
+        approved_code_tree_sha=snap["code_tree_sha"],
+        commit_message="feat: real code only",
+        track_id="tr-n1",
+        store=store,
+        push_remote=False,
+        extra_noise=["custom-gen/", "tmp"],
+    )
+    committed_files = set(_git(repo, "show", "--name-only", "--pretty=format:", "HEAD").splitlines())
+    assert committed_files == {"src/App.java", "tmp_service/Real.java"}
+
+    # --- P1-4: `_dir_matches` fail-closed when expected_dirs is set and session lacks directory ---
+    assert _dir_matches({"id": "ses_no_dir"}, {"/tmp/project"}) is False
+    assert _dir_matches({"id": "ses_no_dir"}, set()) is True
+
+    # --- P1-6: receipt_watches persistence & session busy guard ---
+    store.upsert_receipt_watch(
+        execution_id="exec_p1",
+        track_id="tr-1",
+        run_id="run-1",
+        story_key="SH-P1",
+        role="development",
+        receipt_path=str(tmp_path / "exec_p1.json"),
+        session_id="ses_1",
+        opencode_url="http://127.0.0.1:49374",
+    )
+    assert [r["execution_id"] for r in store.list_active_receipt_watches()] == ["exec_p1"]
+    store.update_receipt_watch_status("exec_p1", "done")
+    assert store.list_active_receipt_watches() == []
+    assert _is_opencode_session_busy({"status": "running"}, grace_s=45.0) is True
+    assert _is_opencode_session_busy({"status": "idle", "time": {"updated": int(time.time() * 1000)}}, grace_s=45.0) is True
+    assert _is_opencode_session_busy({"status": "idle", "time": {"updated": int((time.time() - 120) * 1000)}}, grace_s=45.0) is False
+
+    # --- P2-6: Concurrent `claim_gate_watch` CAS allows EXACTLY ONE winner ---
+    store.upsert_gate_watch(
+        gate_id="g_race",
+        track_id="tr-race",
+        story_key="SH-RACE",
+        gate_type="confirm_code",
+        engine="opencode2",
+        session_id="ses_r",
+        session_title="SH-RACE",
+        opencode_url="http://127.0.0.1:49374",
+        owner_instance_id="dead_proc",
+    )
+    with store._connect() as conn:
+        conn.execute("UPDATE gate_watches SET updated_at = '2020-01-01T00:00:00+00:00' WHERE gate_id = 'g_race'")
+
+    n_workers = 6
+    barrier = threading.Barrier(n_workers)
+    winners: list[str] = []
+    win_lock = threading.Lock()
+
+    def _contend(idx: int) -> None:
+        barrier.wait()
+        if store.claim_gate_watch("g_race", f"proc_{idx}", stale_after_s=60):
+            with win_lock:
+                winners.append(f"proc_{idx}")
+
+    threads = [threading.Thread(target=_contend, args=(i,)) for i in range(n_workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(winners) == 1
+
+    # --- P1-2: MCP tool schemas (`gate_confirm.defer`, `git_prepare_branch.allow_rename`) & O1 guard without explicit sid ---
+    rt = SpecHubBridgeRuntime(LocalBridgeConfig(server_url="http://127.0.0.1:18799", local_state_db=str(tmp_path / "mcp.db")))
+    mcp = create_mcp_server(rt)
+    tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+    gc_props = tools["gate_confirm"].input_schema["properties"]
+    assert "defer" in gc_props["decision"]["enum"]
+    gp_props = tools["git_prepare_branch"].input_schema["properties"]
+    assert "allow_rename" in gp_props
+
+    # O1 guard MUST reject a bound `build` session even when caller omits `orchestrator_session_id`
+    class _BuildOCHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps({"data": {"id": "ses_build_bad", "agent": "build", "title": "Oops Build"}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    oc_srv = ThreadingHTTPServer(("127.0.0.1", 0), _BuildOCHandler)
+    threading.Thread(target=oc_srv.serve_forever, daemon=True).start()
+    try:
+        rt_disk = SpecHubBridgeRuntime(
+            LocalBridgeConfig(
+                server_url="http://127.0.0.1:18799",
+                local_state_db=str(tmp_path / "o1.db"),
+                opencode_server_url=f"http://127.0.0.1:{oc_srv.server_address[1]}",
+            )
+        )
+        rt_disk._cfg_from_disk = True
+        rt_disk.store.bind_track_session("tr-o1", "ses_build_bad", "Oops Build")
+        with pytest.raises(BridgeError) as ei_o1:
+            rt_disk._check_and_bind_orchestrator_session("tr-o1", None, enforce_agent=True)
+        assert ei_o1.value.code == "ORCHESTRATOR_AGENT_MISMATCH"
+    finally:
+        oc_srv.shutdown()
+
+    # --- Server-side P1-2 (CODE_TREE_MISSING), P2-2 (scope_gaps path + need_human), P2-3 (OUTCOME_MISMATCH), P2-5 (tweak fail-closed) ---
+    settings.database_url = PG_TEST_URL
+    settings.auth_mode = "off"
+
+    async def _reset_pg2() -> None:
+        eng = create_async_engine(PG_TEST_URL)
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+        await eng.dispose()
+
+    asyncio.run(_reset_pg2())
+    from spechub_server.main import create_app
+
+    app = create_app()
+    cfg = uvicorn.Config(app, host="127.0.0.1", port=18768, log_level="warning")
+    api_srv = uvicorn.Server(cfg)
+    th = threading.Thread(target=api_srv.run, daemon=True)
+    th.start()
+    base = "http://127.0.0.1:18768"
+    for _ in range(40):
+        try:
+            if httpx.get(f"{base}/api/v1/health", timeout=1.0).status_code == 200:
+                break
+        except Exception:
+            time.sleep(0.1)
+
+    def _sha2(obj: dict[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    try:
+        cli = ServerApiClient(LocalBridgeConfig(server_url=base), LocalBridgeStore(tmp_path / "srv2.db"))
+        init = cli.request("POST", "/api/v1/tasks/init", json_body={"title": "P2回归", "track_type": "backend"}, is_write=True)
+        tid, ver = init["track_id"], init["version"]
+
+        d1 = cli.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "requirement", "expected_version": ver, "engine": "opencode2"}, is_write=True)
+        # P2-3: top-level outcome != result_json.outcome -> OUTCOME_MISMATCH
+        with pytest.raises(BridgeError) as ei_om:
+            cli.request(
+                "POST",
+                f"/api/v1/tracks/{tid}/record",
+                json_body={"run_id": d1["run_id"], "execution_id": d1["execution_id"], "expected_version": d1["track_version"], "outcome": "succeeded", "result_json": {"outcome": "need_human"}},
+                is_write=True,
+            )
+        assert ei_om.value.code == "OUTCOME_MISMATCH"
+
+        r1 = cli.request("POST", f"/api/v1/tracks/{tid}/record", json_body={"run_id": d1["run_id"], "execution_id": d1["execution_id"], "expected_version": d1["track_version"], "outcome": "succeeded", "result_json": {"outcome": "succeeded"}}, is_write=True)
+        p1 = {"change_repos": ["repo-a"]}
+        g1 = cli.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "confirm_design_scope", "expected_version": r1["version"], "summary": "s", "payload": p1, "payload_sha256": _sha2(p1)}, is_write=True)
+        c1 = cli.request("POST", f"/api/v1/gates/{g1['gate_id']}/confirm", json_body={"decision": "approve", "payload_sha256": _sha2(p1), "channel": "web"}, is_write=True)
+
+        # Design run 1 (succeeded with module-a/OrderService.java), then a need_human round with empty planned_files
+        d2a = cli.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "design", "expected_version": c1["track_version"], "engine": "opencode2"}, is_write=True)
+        r2a = cli.request("POST", f"/api/v1/tracks/{tid}/record", json_body={"run_id": d2a["run_id"], "execution_id": d2a["execution_id"], "expected_version": d2a["track_version"], "outcome": "need_human", "result_json": {"outcome": "need_human", "questions": ["Q1"]}}, is_write=True)
+        d2b = cli.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "design", "expected_version": r2a["version"], "engine": "opencode2"}, is_write=True)
+        r2b = cli.request("POST", f"/api/v1/tracks/{tid}/record", json_body={"run_id": d2b["run_id"], "execution_id": d2b["execution_id"], "expected_version": d2b["track_version"], "outcome": "succeeded", "result_json": {"outcome": "succeeded", "planned_files": ["module-a/OrderService.java"]}}, is_write=True)
+        p2 = {}
+        g2 = cli.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "confirm_design", "expected_version": r2b["version"], "summary": "d", "payload": p2, "payload_sha256": _sha2(p2)}, is_write=True)
+        c2 = cli.request("POST", f"/api/v1/gates/{g2['gate_id']}/confirm", json_body={"decision": "approve", "payload_sha256": _sha2(p2), "channel": "web"}, is_write=True)
+
+        d3 = cli.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "development", "expected_version": c2["track_version"], "engine": "opencode2"}, is_write=True)
+        cli.request("POST", f"/api/v1/runs/{d3['run_id']}/spec-ack", json_body={"spec_bundle_id": "b1", "rule_codes": []}, is_write=True)
+        r3 = cli.request("POST", f"/api/v1/tracks/{tid}/record", json_body={"run_id": d3["run_id"], "execution_id": d3["execution_id"], "expected_version": d3["track_version"], "outcome": "succeeded", "result_json": {"outcome": "succeeded"}}, is_write=True)
+
+        # Code review succeeds WITHOUT verdict -> P2-5 fail-closed MUST deny tweak even if payload claims 评审通过!
+        d4 = cli.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "code-review", "expected_version": r3["version"], "engine": "opencode2"}, is_write=True)
+        r4 = cli.request("POST", f"/api/v1/tracks/{tid}/record", json_body={"run_id": d4["run_id"], "execution_id": d4["execution_id"], "expected_version": d4["track_version"], "outcome": "succeeded", "result_json": {"outcome": "succeeded"}}, is_write=True)
+
+        # P1-2 (O4): confirm_code without code_tree_sha MUST fail with CODE_TREE_MISSING
+        p3_bad = {"review_conclusion": "评审通过"}
+        with pytest.raises(BridgeError) as ei_ctm:
+            cli.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "confirm_code", "expected_version": r4["version"], "summary": "no sha", "payload": p3_bad, "payload_sha256": _sha2(p3_bad)}, is_write=True)
+        assert ei_ctm.value.code == "CODE_TREE_MISSING"
+
+        # P2-2: changed module-b/OrderService.java MUST NOT satisfy planned module-a/OrderService.java
+        p3_ok = {
+            "review_conclusion": "评审通过",
+            "code_tree_sha": {"repo-a": {"diff_sha256": "abc123"}},
+            "changed_files": ["repo-a/module-b/OrderService.java"],
+        }
+        g3 = cli.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "confirm_code", "expected_version": r4["version"], "summary": "c3", "payload": p3_ok, "payload_sha256": _sha2(p3_ok)}, is_write=True)
+        g3_info = cli.request("GET", f"/api/v1/gates/{g3['gate_id']}")
+        assert g3_info["payload"]["scope_gaps"] == ["module-a/OrderService.java"]
+        assert g3_info["payload"]["tweak_allowed"] is False
+
+        with pytest.raises(BridgeError) as ei_fc:
+            cli.request("POST", f"/api/v1/gates/{g3['gate_id']}/confirm", json_body={"decision": "tweak", "payload_sha256": _sha2(p3_ok), "comment": "try fail-closed", "channel": "web"}, is_write=True)
+        assert ei_fc.value.code == "TWEAK_NOT_ALLOWED"
+    finally:
         api_srv.should_exit = True
         th.join(timeout=3.0)

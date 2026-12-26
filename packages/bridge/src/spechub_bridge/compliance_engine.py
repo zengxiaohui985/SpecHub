@@ -167,7 +167,12 @@ class PackManager:
                 adapter_name or "none",
                 [],
                 [],
-                {"scanned_files": [], "scanned_hunks": 0, "skipped_reason": f"未注册 linter 插件: {adapter_name or 'none'}"},
+                {
+                    "scanned_files": [],
+                    "scanned_hunks": 0,
+                    "scanned_added_lines": 0,
+                    "skipped_reason": f"未注册 linter 插件: {adapter_name or 'none'}",
+                },
             )
 
         linter: LinterRulePlugin = LinterRulePlugin.create(adapter_name)
@@ -175,6 +180,7 @@ class PackManager:
         all_changed_files: list[str] = []
         combined_diff = ""
         scanned_hunks = 0
+        scanned_added_lines = 0
 
         if repos:
             snap = build_review_snapshot(repos=repos, code_roots=code_roots, extra_noise=extra_noise)
@@ -182,7 +188,8 @@ class PackManager:
                 r_name = repo_snap["repo"]
                 r_path, _ = resolve_repo_path(r_name, code_roots)
                 diff_scope = parse_unified_diff_hunks(repo_snap["diff_text"], repo_snap["untracked_files"])
-                scanned_hunks += sum(len(lines) for lines in diff_scope.added_lines_by_file.values())
+                scanned_hunks += diff_scope.hunk_count
+                scanned_added_lines += sum(len(lines) for lines in diff_scope.added_lines_by_file.values())
                 combined_diff += "\n" + repo_snap["diff_text"]
                 all_changed_files.extend(f"{r_name}/{cf}" for cf in repo_snap["changed_files"])
 
@@ -235,6 +242,7 @@ class PackManager:
         scan_meta: dict[str, Any] = {
             "scanned_files": list(dict.fromkeys(all_changed_files)),
             "scanned_hunks": scanned_hunks,
+            "scanned_added_lines": scanned_added_lines,
             "skipped_reason": None if all_changed_files else "当前目标仓库无有效变更文件或设计 SQL",
         }
         return adapter_name, cleaned, triggered, scan_meta
