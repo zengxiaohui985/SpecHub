@@ -60,6 +60,11 @@ from spechub_bridge.executors.git_exec import (
 )
 from spechub_bridge.executors.knowledge_exec import read_knowledge_file
 from spechub_bridge.executors.review_report_exec import render_review_html_report
+from spechub_bridge.executors.test_report_exec import (
+    classify_snapshot_risk_signals,
+    render_test_analysis_report,
+    save_test_plan,
+)
 from spechub_bridge.local_store import BridgeError, LocalBridgeStore
 from spechub_bridge.opencode_wake import (
     BRIDGE_CODE_VERSION,
@@ -70,20 +75,22 @@ from spechub_bridge.opencode_wake import (
 )
 from spechub_bridge.remote_client import ServerApiClient
 
-# 23 Tools x 6 Roles Whitelist Matrix (docs/15 Section 1.3)
+# 25 Tools x 7 Roles Whitelist Matrix (docs/15 Section 1.3 + docs/optimization/27)
 WORKER_TOOL_ROLES: dict[str, set[str]] = {
-    "spec_get_rules": {"requirement", "design", "development", "code-review", "delivery"},
+    "spec_get_rules": {"requirement", "design", "development", "code-review", "test-analysis", "delivery"},
     "spec_lint_files": {"design", "development", "code-review"},
-    "knowledge_read": {"requirement", "design", "development", "code-review", "delivery"},
+    "knowledge_read": {"requirement", "design", "development", "code-review", "test-analysis", "delivery"},
     "git_prepare_branch": {"development"},
-    "git_review_snapshot": {"development", "code-review", "delivery"},
+    "git_review_snapshot": {"development", "code-review", "test-analysis", "delivery"},
     "git_commit_push": {"delivery", "orchestrator"},
     "git_create_mr": {"delivery", "orchestrator"},
     "requirement_fetch": {"requirement"},
-    "artifact_commit": {"requirement", "design", "development", "code-review", "delivery"},
+    "artifact_commit": {"requirement", "design", "development", "code-review", "test-analysis", "delivery"},
     "review_report_render": {"code-review"},
-    "api_list": {"design", "development", "code-review", "delivery"},
-    "api_get": {"design", "development", "code-review", "delivery"},
+    "test_plan_save": {"test-analysis"},
+    "test_report_render": {"test-analysis"},
+    "api_list": {"design", "development", "code-review", "test-analysis", "delivery"},
+    "api_get": {"design", "development", "code-review", "test-analysis", "delivery"},
     "api_diff": {"design", "delivery"},
     "api_publish": {"design", "delivery", "orchestrator"},
 }
@@ -534,9 +541,10 @@ class SpecHubBridgeRuntime:
                 usage.pop("_resolved_session_id", None)
                 usage.pop("_resolved_duration_ms", None)
 
-            # Gather actual changed files when recording development / tweak for Gate #3 evidence verification
+            # Gather actual changed files & local risk signals when recording development / code-review / test-analysis
             payload_json = dict(result_json or {})
             changed_files: list[str] | None = None
+            test_signals: dict[str, Any] | None = None
             change_repos = inspected["track"].get("change_repos") or []
             if outcome == "succeeded" and change_repos and self.cfg.code_roots:
                 try:
@@ -550,9 +558,20 @@ class SpecHubBridgeRuntime:
                         flat_files.extend(rs["changed_files"])
                         flat_files.extend(f"{rs['repo']}/{cf}" for cf in rs["changed_files"])
                     changed_files = flat_files
+                    if active_role == "test-analysis":
+                        rec_sha = payload_json.get("code_tree_sha")
+                        if isinstance(rec_sha, dict) and rec_sha and rec_sha != snap["code_tree_sha"]:
+                            raise BridgeError(
+                                "TEST_SNAPSHOT_STALE",
+                                "测试分析期间本地代码指纹发生变化，拒绝将旧证据登记为当前结果，请重新执行测试分析。",
+                            )
+                    if active_role in ("code-review", "development"):
+                        test_signals = classify_snapshot_risk_signals(snap)
                     if "code_tree_sha" not in payload_json:
                         payload_json = {**payload_json, "code_tree_sha": snap["code_tree_sha"]}
-                except BridgeError:
+                except BridgeError as exc:
+                    if exc.code == "TEST_SNAPSHOT_STALE":
+                        raise
                     pass
 
             data = self.api.request(
@@ -566,6 +585,7 @@ class SpecHubBridgeRuntime:
                     "engine_session_id": resolved_session_id,
                     "result_json": payload_json,
                     "changed_files": changed_files,
+                    "test_analysis_signals": test_signals,
                     "duration_ms": resolved_duration_ms,
                     **usage,
                 },
@@ -811,11 +831,53 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "spec_get_rules")
+            merged_files = list(changed_files or [])
+            merged_tags = list(extra_tags or [])
+            diff_text = ""
+
+            # Enrich rule selection with local diff content & risk tags so diff-regex rules
+            # (e.g. file handling / third-party calls in Service-only edits) are never missed.
+            change_repos = ctx.get("change_repos") or []
+            if change_repos and self.cfg.code_roots and ctx["role"] in ("test-analysis", "code-review", "development"):
+                # For test-analysis, only inspect local diff after Step-1 baseline is saved
+                allow_snap = True
+                if ctx["role"] == "test-analysis":
+                    ws_dir = self.store.get_workspace_dir(
+                        Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"]
+                    )
+                    plan_p = ws_dir / "tracks" / ctx["track_key"] / "03-test" / ctx["execution_id"] / "test-plan.json"
+                    allow_snap = plan_p.is_file()
+                if allow_snap:
+                    try:
+                        snap = build_review_snapshot(
+                            repos=change_repos,
+                            code_roots=self.cfg.code_roots,
+                            extra_noise=self.cfg.extra_noise_patterns,
+                        )
+                        diff_chunks: list[str] = []
+                        for rs in snap.get("snapshots") or []:
+                            for cf in rs.get("changed_files") or []:
+                                if cf not in merged_files:
+                                    merged_files.append(cf)
+                            d_txt = rs.get("diff_text") or rs.get("diff")
+                            if d_txt:
+                                diff_chunks.append(str(d_txt))
+                        diff_text = "\n".join(diff_chunks)
+                        sig = classify_snapshot_risk_signals(snap)
+                        for t in sig.get("risk_tags") or []:
+                            if t not in merged_tags:
+                                merged_tags.append(t)
+                    except BridgeError:
+                        pass
+
+            prof = self.pack_mgr.load_profile(ctx["stack_profile"])
+            pack_missing = not bool(prof)
             rules = self.pack_mgr.select_rules_for_context(
                 stack_profile=ctx["stack_profile"],
                 role=ctx["role"],
-                changed_files=changed_files,
-                extra_tags=extra_tags,
+                changed_files=merged_files or None,
+                diff_text=diff_text,
+                extra_tags=merged_tags or None,
             )
             codes = [r["rule_code"] for r in rules]
             self._ack_spec_on_server(ctx["run_id"], ctx["spec_bundle_id"] or "", codes)
@@ -826,6 +888,7 @@ class SpecHubBridgeRuntime:
                 {
                     "spec_bundle_id": ctx["spec_bundle_id"],
                     "acknowledged": True,
+                    "pack_missing": pack_missing,
                     "rule_count": len(rules),
                     "rules": rules,
                 },
@@ -966,7 +1029,26 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "git_review_snapshot")
-            targets = repos or ctx["change_repos"]
+            allowed_repos = list(ctx.get("change_repos") or [])
+            if ctx["role"] == "test-analysis":
+                ws_dir = self.store.get_workspace_dir(
+                    Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"]
+                )
+                plan_p = ws_dir / "tracks" / ctx["track_key"] / "03-test" / ctx["execution_id"] / "test-plan.json"
+                if not plan_p.is_file():
+                    raise BridgeError(
+                        "TEST_PLAN_REQUIRED",
+                        "测试分析必须先完成第一步（根据需求基线调用 test_plan_save 保存 test-plan.json），"
+                        "之后才开放 git_review_snapshot 读取代码实现！",
+                    )
+                if repos:
+                    unauthorized = [r for r in repos if allowed_repos and r not in allowed_repos]
+                    if unauthorized:
+                        raise BridgeError(
+                            "REPO_FORBIDDEN",
+                            f"测试分析无权访问未授权仓库: {unauthorized}（本 Track 授权仓库: {allowed_repos}）。",
+                        )
+            targets = repos or allowed_repos
             res = build_review_snapshot(
                 repos=targets,
                 code_roots=self.cfg.code_roots,
@@ -1190,6 +1272,29 @@ class SpecHubBridgeRuntime:
                     expected_prefix = f"tracks/{track_key}/"
                     if not rel.startswith(expected_prefix):
                         rel = f"{expected_prefix}{rel}"
+                    rel_after_track = rel[len(expected_prefix) :]
+                    if role == "test-analysis":
+                        exec_id = ctx["execution_id"]
+                        allowed_test_files = {
+                            f"03-test/{exec_id}/test-plan.json",
+                            f"03-test/{exec_id}/test-result.json",
+                            f"03-test/{exec_id}/test-cases.html",
+                            f"03-test/{exec_id}/test-report.html",
+                        }
+                        receipt_rel = f".receipts/{exec_id}.json"
+                        if rel_after_track not in allowed_test_files and rel_after_track != receipt_rel:
+                            raise BridgeError(
+                                "ROLE_FORBIDDEN",
+                                f"测试分析角色仅允许提交本执行 ({exec_id}) 下的 4 个测试产物和 1 个回执，禁止写入: {rel}",
+                            )
+                        if rel_after_track in allowed_test_files and f_item.get("content") is not None:
+                            raise BridgeError(
+                                "ROLE_FORBIDDEN",
+                                f"测试产物 {rel_after_track} 必须由 test_plan_save / test_report_render 校验后生成，"
+                                "禁止通过 artifact_commit.content 直接覆盖写入！",
+                            )
+                    elif rel_after_track.lower().startswith("03-test/"):
+                        raise BridgeError("ROLE_FORBIDDEN", f"角色 {role} 无权写入测试分析产物目录: {rel}")
 
                 dest = (ws_dir / rel).resolve()
                 if not dest.is_relative_to(ws_dir):
@@ -1295,6 +1400,81 @@ class SpecHubBridgeRuntime:
             )
 
         return self._execute_audited("review_report_render", _run)
+
+    def test_plan_save(
+        self,
+        *,
+        run_token: str,
+        plan: dict[str, Any],
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "test_plan_save")
+            ws_dir = self.store.ensure_workspace_dir(
+                Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"]
+            )
+            out_dir = ws_dir / "tracks" / ctx["track_key"] / "03-test" / ctx["execution_id"]
+            res = save_test_plan(plan, out_dir)
+            res["rel_path"] = f"tracks/{ctx['track_key']}/03-test/{ctx['execution_id']}/test-plan.json"
+            return ctx["role"], ctx["track_id"], ctx["run_id"], res
+
+        return self._execute_audited("test_plan_save", _run)
+
+    def test_report_render(
+        self,
+        *,
+        run_token: str,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
+            ctx = self._verify_worker_token(run_token, "test_report_render")
+            ws_dir = self.store.ensure_workspace_dir(
+                Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"]
+            )
+            exec_id = ctx["execution_id"]
+            out_dir = ws_dir / "tracks" / ctx["track_key"] / "03-test" / exec_id
+
+            # Inspect authoritative Track scope & current local code_tree_sha before rendering
+            inspected = self.api.request("GET", f"/api/v1/tracks/{ctx['track_id']}")
+            active_run = inspected.get("active_run") or {}
+            loaded_codes = list(active_run.get("loaded_rule_codes") or [])
+            change_repos = list(ctx.get("change_repos") or [])
+
+            code_tree_sha: dict[str, Any] = {}
+            if change_repos and self.cfg.code_roots:
+                snap = build_review_snapshot(
+                    repos=change_repos,
+                    code_roots=self.cfg.code_roots,
+                    extra_noise=self.cfg.extra_noise_patterns,
+                )
+                code_tree_sha = snap["code_tree_sha"]
+            elif isinstance(inspected.get("track", {}).get("code_tree_sha"), dict):
+                code_tree_sha = dict(inspected["track"]["code_tree_sha"])
+
+            dec_depth = str(((inspected.get("test_analysis") or {}).get("depth")) or "full")
+            if dec_depth not in ("full", "light"):
+                dec_depth = "full"
+
+            rendered = render_test_analysis_report(
+                result=result,
+                output_dir=out_dir,
+                story_key=ctx["story_key"],
+                track_key=ctx["track_key"],
+                execution_id=exec_id,
+                depth=dec_depth,
+                code_tree_sha=code_tree_sha,
+                code_roots=self.cfg.code_roots,
+                allowed_repos=change_repos,
+                required_rule_codes=loaded_codes,
+            )
+            # Attach canonical rel_paths for artifact_commit
+            prefix = f"tracks/{ctx['track_key']}/03-test/{exec_id}"
+            rendered["rel_paths"] = {
+                name: f"{prefix}/{name}" for name in rendered["files"]
+            }
+            rendered["code_tree_sha"] = code_tree_sha
+            return ctx["role"], ctx["track_id"], ctx["run_id"], rendered
+
+        return self._execute_audited("test_report_render", _run)
 
     # ==================== DOMAIN F: API CONTRACT PLATFORM (4) ====================
 
@@ -1444,7 +1624,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     @mcp.tool()
     def task_dispatch(
         track_id: str,
-        role: Literal["requirement", "design", "development", "code-review", "delivery"],
+        role: Literal["requirement", "design", "development", "code-review", "test-analysis", "delivery"],
         expected_version: int,
         engine: Literal["opencode2", "codex"] = "opencode2",
         engine_session_id: str | None = None,
@@ -1705,6 +1885,22 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     ) -> str:
         """Validate conclusion priority rules and render HTML code/SQL review report (`code-review` role exclusive)."""
         return _wrap(rt.review_report_render(run_token=run_token, report_type=report_type, report=report))
+
+    @mcp.tool()
+    def test_plan_save(
+        run_token: str,
+        plan: dict[str, Any],
+    ) -> str:
+        """Step-1 of `test-analysis`: validate and persist requirement-first test baseline (`test-plan.json`) before reading code."""
+        return _wrap(rt.test_plan_save(run_token=run_token, plan=plan))
+
+    @mcp.tool()
+    def test_report_render(
+        run_token: str,
+        result: dict[str, Any],
+    ) -> str:
+        """Step-2 of `test-analysis`: strictly verify evidence/baseline/rules and render `test-result.json`, `test-cases.html`, `test-report.html`."""
+        return _wrap(rt.test_report_render(run_token=run_token, result=result))
 
     # F. API Contract Platform (4)
     @mcp.tool()

@@ -153,7 +153,7 @@ def test_pg_11_tables_and_23_mcp_tools_registered(
     assert expected_14.issubset(tables), f"Missing tables: {expected_14 - tables}"
     assert "repo_locks" not in tables  # Explicitly removed per user decision!
 
-    # 2. Verify all 23 MCP tools are exposed
+    # 2. Verify all 25 MCP tools are exposed (23 core + 2 test-analysis tools)
     cfg = LocalBridgeConfig(
         server_url=live_pg_server,
         workspace_root=str(tmp_path / "ws"),
@@ -162,9 +162,10 @@ def test_pg_11_tables_and_23_mcp_tools_registered(
     mcp = create_mcp_server(SpecHubBridgeRuntime(cfg))
     tools = asyncio.run(mcp.list_tools())
     names = {t.name for t in tools}
-    assert len(names) == 23
+    assert len(names) == 25
     assert "knowledge_read" in names and "kb_read" not in names
     assert "requirement_fetch" in names and "git_create_mr" in names
+    assert "test_plan_save" in names and "test_report_render" in names
 
 
 def test_full_e2e_backend_and_frontend_chain_on_pg17(
@@ -671,8 +672,9 @@ def test_zentao_optimizations_and_opencode_compiler(tmp_path: Path) -> None:
         stack_profile="java-backend",
         pack_paths=[str(TONGBAN_PACK_DIR)],
     )
-    assert len(compiled["generated_agents"]) == 6
+    assert len(compiled["generated_agents"]) == 7
     assert set(compiled["synced_skills"]) == {
+        "backend-test-analysis",
         "code-review-report",
         "database-standards",
         "java-standards",

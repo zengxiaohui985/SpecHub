@@ -120,7 +120,7 @@ def cmd_doctor(_: argparse.Namespace) -> int:
     checks: dict[str, Any] = {
         "config_path": str(config_file_path()),
         "mcp_tool_count": len(tool_names),
-        "mcp_tools_expected_23": len(tool_names) == 23,
+        "mcp_tools_expected_25": len(tool_names) == 25,
         "registered_spi_plugins": {
             "requirement_sources": RequirementSourceAdapter.registered_names(),
             "api_platforms": ApiPlatformAdapter.registered_names(),
@@ -145,7 +145,7 @@ def cmd_doctor(_: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         checks["server"] = {"reachable": False, "url": cfg.server_url, "error": str(exc)}
 
-    ok = checks["mcp_tools_expected_23"] and checks["server"]["reachable"]
+    ok = checks["mcp_tools_expected_25"] and checks["server"]["reachable"]
     print(json.dumps({"ok": ok, "checks": checks}, ensure_ascii=False, indent=2))
     return 0 if ok else 1
 

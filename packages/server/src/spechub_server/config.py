@@ -20,6 +20,9 @@ class ServerSettings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8765
     max_consecutive_failures: int = 3
+    # Feature rollout default for independent test-analysis agent:
+    # "off" keeps legacy projects untouched until explicitly enabled ("auto" | "always" | "manual").
+    test_analysis_default_policy: str = "off"
 
 
 settings = ServerSettings()

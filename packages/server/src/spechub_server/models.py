@@ -419,3 +419,21 @@ class ToolCall(Base):
     duration_ms: Mapped[int] = mapped_column(Integer, nullable=False)
     summary: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+# 12. test_analysis_policies (Project-level & Track-level overrides for Test Analysis Agent)
+class TestAnalysisPolicy(Base):
+    __tablename__ = "test_analysis_policies"
+    __table_args__ = (
+        UniqueConstraint("scope_type", "scope_id", "track_type", name="uq_test_policy_scope_type"),
+        Index("idx_test_policy_scope", "scope_type", "scope_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
+    scope_type: Mapped[str] = mapped_column(String(16), nullable=False)  # "project" | "track"
+    scope_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False)
+    track_type: Mapped[str] = mapped_column(String(32), nullable=False)  # "backend" | "frontend" | "all"
+    policy: Mapped[str] = mapped_column(String(16), nullable=False)  # always|auto|manual|off|full|light|skip
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)

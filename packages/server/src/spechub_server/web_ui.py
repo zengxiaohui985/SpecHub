@@ -755,6 +755,7 @@ const STAGE_TO_STEP = {
   DESIGN_CONFIRMING: 2,
   DEVELOPMENT_RUNNING: 3,
   REVIEW_RUNNING: 4,
+  TEST_ANALYSIS_RUNNING: 4,
   CODE_CONFIRMING: 4,
   TWEAK_RUNNING: 4,
   DELIVERY_RUNNING: 4,
@@ -768,6 +769,7 @@ const STAGE_TEXT = {
   DESIGN_CONFIRMING: "等你确认方案",
   DEVELOPMENT_RUNNING: "AI 正在编码自检",
   REVIEW_RUNNING: "AI 正在评审代码",
+  TEST_ANALYSIS_RUNNING: "AI 正在执行独立测试分析",
   CODE_CONFIRMING: "等你确认代码",
   TWEAK_RUNNING: "AI 正在轻量微调",
   DELIVERY_RUNNING: "AI 正在整理交付物",
@@ -792,6 +794,7 @@ const ROLE_LABELS = {
   design: "方案设计",
   development: "编码自检",
   "code-review": "独立评审",
+  "test-analysis": "独立测试分析",
   delivery: "交付收尾"
 };
 const STATUS_LABELS = {
@@ -2548,7 +2551,7 @@ function renderDetailView(){
           "code_tree_sha","artifacts","change_repos","reference_repos","scope_notes","requirement_summary",
           "revision_note","open_questions","review_conclusion","review_verdict","tweak_allowed","lint","compile","commit_push",
           "highlights","issues","changed_files","design_doc","review_report","target_branch","confirmed_options","figma_url","choices",
-          "is_review_stale","reviewed_diff_sha256","current_diff_sha256","scope_gaps"
+          "is_review_stale","reviewed_diff_sha256","current_diff_sha256","scope_gaps","test_analysis_summary"
         ]);
         const extraRows = Object.entries(payload).filter(([k,v]) => !handledKeys.has(k) && v !== null && v !== undefined && v !== "");
         if(extraRows.length){
@@ -2595,6 +2598,50 @@ function renderDetailView(){
         const scopeGapsHtml = scopeGaps.length
           ? `<div class="callout err" style="padding:10px 12px;margin:0"><div class="callout-desc" style="margin:0;color:var(--err)"><b>⚠ 较原设计文件清单缺少以下变更文件：</b>${scopeGaps.map(f => `<code>${esc(f)}</code>`).join("、")}</div></div>`
           : "";
+        const taSum = isCode && payload.test_analysis_summary && typeof payload.test_analysis_summary === "object"
+          ? payload.test_analysis_summary : null;
+        let testSummaryHtml = "";
+        if(taSum){
+          const st = String(taSum.status || "not_run");
+          const conc = String(taSum.conclusion || "");
+          const counts = taSum.counts || {};
+          const badgeCls = st==="completed"
+            ? (conc==="MISMATCH"?"b-err":(conc==="MATCH"&&!taSum.is_stale?"b-ok":"b-warn"))
+            : (st==="failed"?"b-err":"");
+          const stLabel = st==="completed"
+            ? (taSum.is_stale ? `已过期 (${conc||"需重跑"})` : (conc==="MATCH"?"静态符合":(conc==="MISMATCH"?"存在明确偏差":(conc==="NEEDS_CONFIRMATION"?"存在待确认项":"存在未验证项"))))
+            : (st==="skipped"?"本轮已跳过":(st==="failed"?"执行失败":(st==="running"?"分析进行中":"未执行")));
+          const linkBtns = [];
+          if(taSum.report_artifact_id){
+            linkBtns.push(`<a class="btn btn-sm" href="/api/v1/artifacts/${encodeURIComponent(taSum.report_artifact_id)}/raw" target="_blank" rel="noopener">查看测试分析报告</a>`);
+          }
+          if(taSum.cases_artifact_id){
+            linkBtns.push(`<a class="btn btn-sm" href="/api/v1/artifacts/${encodeURIComponent(taSum.cases_artifact_id)}/raw" target="_blank" rel="noopener">查看测试用例清单</a>`);
+          }
+          testSummaryHtml = `<div style="border:1px solid var(--bd);border-radius:12px;padding:12px 14px;background:var(--card);display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span style="font-size:13px;font-weight:600">独立测试分析</span>
+                <span class="badge ${badgeCls}">${esc(stLabel)}</span>
+                ${taSum.depth ? `<span class="badge">深度: ${esc(taSum.depth)}</span>` : ""}
+                <span style="font-size:12px;color:var(--sub)">静态分析，实际执行 0 条</span>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                ${linkBtns.join("")}
+                <button type="button" class="btn btn-sm" onclick="rerunTestAnalysis('${esc(t.track_id)}', ${Number(t.version||0)}, this)">重跑测试分析</button>
+              </div>
+            </div>
+            ${taSum.decision_reason ? `<div style="font-size:12px;color:var(--sub)">策略依据：${esc(taSum.decision_reason)}</div>` : ""}
+            ${taSum.last_error ? `<div style="font-size:12px;color:var(--err)">失败原因：${esc(taSum.last_error)}</div>` : ""}
+            ${st==="completed" ? `<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:12px">
+              <span>明确偏差：<b>${Number(counts.MISMATCH||0)}</b></span>
+              <span>待确认：<b>${Number(counts.NEEDS_CONFIRMATION||0)}</b></span>
+              <span>未验证：<b>${Number(counts.UNVERIFIED||0)}</b></span>
+              <span>静态符合：<b>${Number(counts.MATCH||0)}</b></span>
+              <span>不适用：<b>${Number(counts.NOT_APPLICABLE||0)}</b></span>
+            </div>` : ""}
+          </div>`;
+        }
         const wakeInfo = t.auto_wake || {};
         const wakeChipHtml = wakeInfo.active
           ? `<div style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--ok)"><span class="badge b-ok">自动唤醒已连接</span><span>${wakeInfo.session_title ? `会话「${esc(wakeInfo.session_title)}」· ` : ""}拍板后将自动在终端续跑，无需切回输入</span></div>`
@@ -2608,6 +2655,7 @@ function renderDetailView(){
           </div>
           ${staleWarnHtml}
           ${scopeGapsHtml}
+          ${testSummaryHtml}
 
           ${ctxBlocks.length ? `<div style="display:flex;flex-direction:column;gap:14px;padding:14px 16px;border:1px solid var(--bd);border-radius:12px;background:var(--card)">${ctxBlocks.join("")}</div>` : ""}
 
@@ -2818,6 +2866,21 @@ async function applyGateChoice(idx){
     ta.value = String(ch.label || "");
   }
   await submitGateDecision(dec);
+}
+async function rerunTestAnalysis(trackId, expectedVersion, btn){
+  if(!confirm("确认重新执行本 Track 的独立测试分析？待处理的确认点③将被置为过期并在分析完成后重新发起。")) return;
+  if(btn) btn.disabled = true;
+  try{
+    const res = await fetch(`/api/v1/tracks/${encodeURIComponent(trackId)}/test-analysis/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "rerun", expected_version: expectedVersion, policy: "full", reason: "看板发起重新测试分析" })
+    });
+    const j = await res.json();
+    if(!res.ok || !j.ok){ alert(j.message || "发起重跑失败"); return; }
+    location.reload();
+  }catch(e){ alert("请求失败: " + e); }
+  finally{ if(btn) btn.disabled = false; }
 }
 async function submitGateDecision(decision){
   const found = findTrack(state.selectedTrackId);

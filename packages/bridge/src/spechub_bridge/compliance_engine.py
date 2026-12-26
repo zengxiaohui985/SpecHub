@@ -82,7 +82,12 @@ class PackManager:
                         required_packs.append(p)
 
         active_packs = [p for p in dict.fromkeys([*required_packs, *optional_packs]) if p not in denied_packs]
-        indices = self.load_spec_indices(active_packs or None)
+        # Never accidentally load rules from unrelated stack packs when profile/role has no configured packs
+        if not prof or (not active_packs and role_cfg):
+            return []
+        if not active_packs:
+            return []
+        indices = self.load_spec_indices(active_packs)
 
         selected: list[dict[str, Any]] = []
         seen_codes: set[str] = set()

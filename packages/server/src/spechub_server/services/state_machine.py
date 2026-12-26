@@ -20,6 +20,7 @@ ALL_STAGES: Final[tuple[str, ...]] = (
     "DESIGN_CONFIRMING",
     "DEVELOPMENT_RUNNING",
     "REVIEW_RUNNING",
+    "TEST_ANALYSIS_RUNNING",
     "CODE_CONFIRMING",
     "TWEAK_RUNNING",
     "DELIVERY_RUNNING",
@@ -34,6 +35,7 @@ STAGE_TO_PHASE: Final[dict[str, str]] = {
     "DESIGN_CONFIRMING": "design",
     "DEVELOPMENT_RUNNING": "development",
     "REVIEW_RUNNING": "review",
+    "TEST_ANALYSIS_RUNNING": "review",
     "CODE_CONFIRMING": "review",
     "TWEAK_RUNNING": "review",
     "DELIVERY_RUNNING": "delivery",
@@ -47,6 +49,7 @@ STAGE_ALLOWED_DISPATCH_ROLES: Final[dict[str, tuple[str, ...]]] = {
     "DESIGN_RUNNING": ("design",),
     "DEVELOPMENT_RUNNING": ("development",),
     "REVIEW_RUNNING": ("code-review",),
+    "TEST_ANALYSIS_RUNNING": ("test-analysis",),
     "TWEAK_RUNNING": ("development",),
     "DELIVERY_RUNNING": ("delivery",),
     # COMMIT_CONFIRMING is strictly reserved for Gate #4 (`git_authorize`) & deterministic `complete_delivery`
@@ -58,6 +61,7 @@ RECORD_SUCCESS_NEXT_STAGE: Final[dict[tuple[str, str], str]] = {
     ("DESIGN_RUNNING", "design"): "DESIGN_CONFIRMING",
     ("DEVELOPMENT_RUNNING", "development"): "REVIEW_RUNNING",
     ("REVIEW_RUNNING", "code-review"): "CODE_CONFIRMING",
+    ("TEST_ANALYSIS_RUNNING", "test-analysis"): "CODE_CONFIRMING",
     # Key rule: tweak skips re-running full code-review and returns straight to CODE_CONFIRMING
     ("TWEAK_RUNNING", "development"): "CODE_CONFIRMING",
     ("DELIVERY_RUNNING", "delivery"): "COMMIT_CONFIRMING",
@@ -110,12 +114,25 @@ def check_can_dispatch(current_stage: str, track_status: str, role: str) -> None
         )
 
 
-def resolve_record_next_stage(current_stage: str, role: str, outcome: str) -> str:
+def resolve_record_next_stage(
+    current_stage: str,
+    role: str,
+    outcome: str,
+    *,
+    test_analysis_decision: str | None = None,
+) -> str:
     if outcome in ("need_human", "failed"):
         # Stay in the current stage; caller handles circuit breaker count for 'failed' (NOT for 'need_human')
         return current_stage
     if outcome != "succeeded":
         raise DomainError("INVALID_OUTCOME", f"未知的 outcome: {outcome}")
+
+    # Conditional routing after code-review or tweak succeeds:
+    # enter TEST_ANALYSIS_RUNNING only when resolved test policy selects 'full' or 'light'.
+    if (current_stage, role) in (("REVIEW_RUNNING", "code-review"), ("TWEAK_RUNNING", "development")):
+        if test_analysis_decision in ("full", "light"):
+            return "TEST_ANALYSIS_RUNNING"
+        return "CODE_CONFIRMING"
 
     next_stage = RECORD_SUCCESS_NEXT_STAGE.get((current_stage, role))
     if not next_stage:

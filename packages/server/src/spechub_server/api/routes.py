@@ -48,6 +48,7 @@ from spechub_server.models import (
     Run,
     SpecFinding,
     Story,
+    TestAnalysisPolicy,
     ToolCall,
     Track,
     User,
@@ -70,10 +71,12 @@ from spechub_server.schemas import (
     LintSyncReq,
     LoginReq,
     OrchestratorUsageReq,
+    ProjectTestPolicyReq,
     RecordRunReq,
     SpecAckReq,
     TaskInitReq,
     ToolCallBatchReq,
+    TrackTestActionReq,
     UpdateOrgReq,
     UpdateRoleReq,
     UpdateUserReq,
@@ -90,6 +93,7 @@ from spechub_server.services.state_machine import (
     resolve_gate_decision,
     resolve_record_next_stage,
 )
+from spechub_server.services.test_policy import resolve_test_analysis_decision
 
 router = APIRouter(prefix="/api/v1")
 
@@ -1037,13 +1041,31 @@ async def task_init(
     )
     db.add(track)
     await db.flush()
+    if req.test_analysis_policy and req.test_analysis_policy != "inherit":
+        if req.test_analysis_policy == "skip" and not (req.test_analysis_reason or "").strip():
+            raise DomainError("SKIP_REASON_REQUIRED", "显式跳过测试分析必须填写原因 (test_analysis_reason)。")
+        db.add(
+            TestAnalysisPolicy(
+                scope_type="track",
+                scope_id=track.id,
+                track_type=track.track_type,
+                policy=req.test_analysis_policy,
+                reason=(req.test_analysis_reason or "").strip() or None,
+                updated_by=user.id,
+            )
+        )
     await append_event(
         db,
         story_id=story.id,
         track_id=track.id,
         event_type="track_initialized",
         actor=user.username,
-        payload={"track_key": track_key, "initial_stage": init_stage, "stack_profile": stack_profile},
+        payload={
+            "track_key": track_key,
+            "initial_stage": init_stage,
+            "stack_profile": stack_profile,
+            "test_analysis_policy": req.test_analysis_policy,
+        },
     )
     await db.commit()
 
@@ -1062,6 +1084,141 @@ async def task_init(
             "version": track.version,
         },
     }
+
+
+def _code_tree_fp(sha_map: Any) -> str:
+    if not isinstance(sha_map, dict) or not sha_map:
+        return ""
+    return ",".join(
+        f"{rk}:{str((rv or {}).get('diff_sha256') or '')}"
+        for rk, rv in sorted(sha_map.items())
+        if isinstance(rv, dict)
+    )
+
+
+async def _load_test_policy_context(
+    db: AsyncSession, story: Story, track: Track
+) -> tuple[str | None, str | None, str | None]:
+    """Return (track_override, track_override_reason, project_policy)."""
+    t_pol = (
+        await db.execute(
+            select(TestAnalysisPolicy).where(
+                TestAnalysisPolicy.scope_type == "track",
+                TestAnalysisPolicy.scope_id == track.id,
+                TestAnalysisPolicy.track_type == track.track_type,
+            )
+        )
+    ).scalar_one_or_none()
+    track_override = t_pol.policy if t_pol else None
+    track_override_reason = t_pol.reason if t_pol else None
+
+    project_policy: str | None = None
+    if story.project_id is not None:
+        p_rows = (
+            await db.execute(
+                select(TestAnalysisPolicy).where(
+                    TestAnalysisPolicy.scope_type == "project",
+                    TestAnalysisPolicy.scope_id == story.project_id,
+                    TestAnalysisPolicy.track_type.in_((track.track_type, "all")),
+                )
+            )
+        ).scalars().all()
+        by_tt = {r.track_type: r.policy for r in p_rows}
+        project_policy = by_tt.get(track.track_type) or by_tt.get("all")
+    return track_override, track_override_reason, project_policy
+
+
+async def _build_test_analysis_summary(
+    db: AsyncSession, story: Story, track: Track, current_fp: str = ""
+) -> dict[str, Any]:
+    track_ov, track_ov_reason, proj_pol = await _load_test_policy_context(db, story, track)
+    latest_dec_ev = (
+        await db.execute(
+            select(Event)
+            .where(Event.track_id == track.id, Event.event_type == "test_analysis_decided")
+            .order_by(Event.seq.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    latest_runs = (
+        await db.execute(
+            select(Run)
+            .where(Run.track_id == track.id, Run.role == "test-analysis")
+            .order_by(Run.started_at.desc())
+            .limit(5)
+        )
+    ).scalars().all()
+    latest_run = latest_runs[0] if latest_runs else None
+    latest_ok = next((r for r in latest_runs if r.status == "succeeded"), None)
+
+    dec_payload = dict(latest_dec_ev.payload or {}) if latest_dec_ev else {}
+    summary: dict[str, Any] = {
+        "track_override": track_ov or "inherit",
+        "track_override_reason": track_ov_reason,
+        "project_policy": proj_pol or settings.test_analysis_default_policy,
+        "latest_decision": dec_payload or None,
+        "status": "not_run",
+        "depth": dec_payload.get("depth"),
+        "decision_reason": dec_payload.get("reason"),
+        "conclusion": None,
+        "counts": None,
+        "executed_count": 0,
+        "method": "STATIC_ANALYSIS",
+        "execution_id": None,
+        "is_stale": False,
+        "report_artifact_id": None,
+        "cases_artifact_id": None,
+        "last_error": None,
+    }
+
+    if latest_run and latest_run.status == "in_flight":
+        summary["status"] = "running"
+        summary["execution_id"] = latest_run.execution_id
+    elif dec_payload.get("depth") == "skip" and (
+        latest_ok is None
+        or (latest_dec_ev is not None and latest_ok.started_at < latest_dec_ev.created_at)
+    ):
+        summary["status"] = "skipped"
+    elif latest_run and latest_run.status == "failed" and (
+        latest_ok is None or latest_run.started_at >= latest_ok.started_at
+    ):
+        summary["status"] = "failed"
+        summary["execution_id"] = latest_run.execution_id
+        out = latest_run.output_json if isinstance(latest_run.output_json, dict) else {}
+        summary["last_error"] = str(out.get("summary") or out.get("error") or out.get("reason") or "测试分析执行失败")
+    elif latest_ok is not None:
+        out = latest_ok.output_json if isinstance(latest_ok.output_json, dict) else {}
+        summary["status"] = "completed"
+        summary["execution_id"] = latest_ok.execution_id
+        summary["depth"] = out.get("depth") or summary["depth"]
+        summary["conclusion"] = out.get("test_conclusion")
+        summary["counts"] = out.get("counts")
+        summary["method"] = out.get("method") or "STATIC_ANALYSIS"
+        summary["executed_count"] = 0
+        run_fp = _code_tree_fp(out.get("code_tree_sha"))
+        eff_cur_fp = current_fp or _code_tree_fp(track.code_tree_sha)
+        if run_fp and eff_cur_fp and run_fp != eff_cur_fp:
+            summary["is_stale"] = True
+
+        # Attach latest HTML artifact IDs for 1-click preview on Gate #3
+        base_prefix = f"tracks/{track.track_key}/03-test/{latest_ok.execution_id}/"
+        arts = (
+            await db.execute(
+                select(Artifact)
+                .where(
+                    Artifact.story_id == story.id,
+                    Artifact.track_id == track.id,
+                    Artifact.rel_path.in_((f"{base_prefix}test-report.html", f"{base_prefix}test-cases.html")),
+                )
+                .order_by(Artifact.version.desc())
+            )
+        ).scalars().all()
+        for a in arts:
+            if a.rel_path.endswith("test-report.html") and not summary["report_artifact_id"]:
+                summary["report_artifact_id"] = str(a.id)
+            elif a.rel_path.endswith("test-cases.html") and not summary["cases_artifact_id"]:
+                summary["cases_artifact_id"] = str(a.id)
+    return summary
 
 
 async def _serialize_track_inspection(db: AsyncSession, story: Story, track: Track) -> dict[str, Any]:
@@ -1181,6 +1338,7 @@ async def _serialize_track_inspection(db: AsyncSession, story: Story, track: Tra
             else None
         ),
         "open_lint_blockers": int(open_blockers),
+        "test_analysis": await _build_test_analysis_summary(db, story, track),
         "last_completed_run": (
             {
                 "run_id": str(last_done.id),
@@ -1226,6 +1384,278 @@ async def inspect_story(
     return {"ok": True, "data": {"story_key": story.story_key, "tracks": items}}
 
 
+@router.get("/projects/{project_key}/test-policy")
+async def get_project_test_policy(
+    project_key: str,
+    _: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    proj = (await db.execute(select(Project).where(Project.project_key == project_key))).scalar_one_or_none()
+    if not proj:
+        raise DomainError("NOT_FOUND", f"未找到项目: {project_key}", status_code=404)
+    rows = (
+        await db.execute(
+            select(TestAnalysisPolicy).where(
+                TestAnalysisPolicy.scope_type == "project",
+                TestAnalysisPolicy.scope_id == proj.id,
+            )
+        )
+    ).scalars().all()
+    return {
+        "ok": True,
+        "data": {
+            "project_key": proj.project_key,
+            "server_default_policy": settings.test_analysis_default_policy,
+            "policies": [
+                {
+                    "track_type": r.track_type,
+                    "policy": r.policy,
+                    "reason": r.reason,
+                    "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+                }
+                for r in rows
+            ],
+        },
+    }
+
+
+@router.put("/projects/{project_key}/test-policy")
+async def put_project_test_policy(
+    project_key: str,
+    req: ProjectTestPolicyReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    proj = (await db.execute(select(Project).where(Project.project_key == project_key))).scalar_one_or_none()
+    if not proj:
+        raise DomainError("NOT_FOUND", f"未找到项目: {project_key}", status_code=404)
+    tt = (req.track_type or "").strip().lower()
+    if not tt:
+        raise DomainError("INVALID_TRACK_TYPE", "track_type 不能为空。")
+    existing = (
+        await db.execute(
+            select(TestAnalysisPolicy).where(
+                TestAnalysisPolicy.scope_type == "project",
+                TestAnalysisPolicy.scope_id == proj.id,
+                TestAnalysisPolicy.track_type == tt,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing:
+        existing.policy = req.policy
+        existing.reason = (req.reason or "").strip() or None
+        existing.updated_by = user.id
+        existing.updated_at = utcnow()
+    else:
+        db.add(
+            TestAnalysisPolicy(
+                scope_type="project",
+                scope_id=proj.id,
+                track_type=tt,
+                policy=req.policy,
+                reason=(req.reason or "").strip() or None,
+                updated_by=user.id,
+            )
+        )
+    await db.commit()
+    return {
+        "ok": True,
+        "data": {"project_key": proj.project_key, "track_type": tt, "policy": req.policy, "reason": req.reason},
+    }
+
+
+@router.post("/tracks/{track_id}/test-analysis/action")
+async def track_test_analysis_action(
+    track_id: str,
+    req: TrackTestActionReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    story, track = await _lock_story_and_track(db, track_id)
+    if story.status == "cancelled" or track.status != "active":
+        raise DomainError("INVALID_STATE", f"当前状态 ({story.status}/{track.status}) 不允许执行测试分析操作。", status_code=409)
+
+    visible_orgs = await _resolve_visible_org_ids(db, user)
+    if not _can_mutate_track_sync(track, user, visible_orgs):
+        raise DomainError("FORBIDDEN", "当前账号无权操作此 Track 的测试分析策略。", status_code=403)
+
+    # Idempotency check via request_id against prior test_analysis_decided events
+    if req.request_id:
+        prior_evs = (
+            await db.execute(
+                select(Event)
+                .where(Event.track_id == track.id, Event.event_type == "test_analysis_decided")
+                .order_by(Event.seq.desc())
+                .limit(20)
+            )
+        ).scalars().all()
+        for pev in prior_evs:
+            if isinstance(pev.payload, dict) and pev.payload.get("request_id") == req.request_id:
+                return {
+                    "ok": True,
+                    "data": {
+                        "idempotent_replay": True,
+                        "action": req.action,
+                        "current_stage": track.current_stage,
+                        "version": track.version,
+                    },
+                }
+
+    _check_cas(track, req.expected_version)
+
+    inflight = (
+        await db.execute(select(Run).where(Run.track_id == track.id, Run.status == "in_flight"))
+    ).scalar_one_or_none()
+    if inflight:
+        raise DomainError(
+            "TRACK_ALREADY_IN_FLIGHT",
+            f"当前 Track 存在在途运行角色 ({inflight.role})，禁止并发调整或重跑测试分析。",
+            status_code=409,
+        )
+
+    expired_gids: list[str] = []
+    if req.action == "set_override":
+        if not req.policy:
+            raise DomainError("POLICY_REQUIRED", "set_override 必须提供 policy (inherit|full|light|skip)。")
+        if req.policy == "skip" and not (req.reason or "").strip():
+            raise DomainError("SKIP_REASON_REQUIRED", "显式跳过测试分析必须填写原因 (reason)。")
+        existing = (
+            await db.execute(
+                select(TestAnalysisPolicy).where(
+                    TestAnalysisPolicy.scope_type == "track",
+                    TestAnalysisPolicy.scope_id == track.id,
+                    TestAnalysisPolicy.track_type == track.track_type,
+                )
+            )
+        ).scalar_one_or_none()
+        if req.policy == "inherit":
+            if existing:
+                await db.delete(existing)
+        elif existing:
+            existing.policy = req.policy
+            existing.reason = (req.reason or "").strip() or None
+            existing.updated_by = user.id
+            existing.updated_at = utcnow()
+        else:
+            db.add(
+                TestAnalysisPolicy(
+                    scope_type="track",
+                    scope_id=track.id,
+                    track_type=track.track_type,
+                    policy=req.policy,
+                    reason=(req.reason or "").strip() or None,
+                    updated_by=user.id,
+                )
+            )
+        track.version += 1
+        await append_event(
+            db,
+            story_id=track.story_id,
+            track_id=track.id,
+            event_type="test_analysis_decided",
+            actor=user.username,
+            payload={
+                "trigger_source": "manual_override",
+                "policy": req.policy,
+                "depth": req.policy if req.policy in ("full", "light", "skip") else None,
+                "reason": (req.reason or "").strip() or f"人工设置 Track 覆盖策略为 {req.policy}",
+                "request_id": req.request_id,
+                "code_tree_sha": track.code_tree_sha,
+            },
+        )
+    elif req.action == "skip":
+        if track.current_stage != "TEST_ANALYSIS_RUNNING":
+            raise DomainError(
+                "INVALID_STAGE_TRANSITION",
+                f"仅在 TEST_ANALYSIS_RUNNING 阶段允许跳过本轮测试分析，当前阶段为 {track.current_stage}。",
+                status_code=409,
+            )
+        reason_txt = (req.reason or "").strip()
+        if not reason_txt:
+            raise DomainError("SKIP_REASON_REQUIRED", "跳过本轮测试分析必须填写原因 (reason)。")
+        prev_stage = track.current_stage
+        track.current_stage = "CODE_CONFIRMING"
+        track.version += 1
+        await append_event(
+            db,
+            story_id=track.story_id,
+            track_id=track.id,
+            event_type="test_analysis_decided",
+            actor=user.username,
+            payload={
+                "trigger_source": "manual_skip",
+                "policy": "skip",
+                "depth": "skip",
+                "reason": reason_txt,
+                "request_id": req.request_id,
+                "code_tree_sha": track.code_tree_sha,
+            },
+        )
+        await append_event(
+            db,
+            story_id=track.story_id,
+            track_id=track.id,
+            event_type="stage_changed",
+            actor=user.username,
+            payload={"from": prev_stage, "to": "CODE_CONFIRMING", "reason": reason_txt},
+        )
+    elif req.action == "rerun":
+        if track.current_stage not in ("CODE_CONFIRMING", "TEST_ANALYSIS_RUNNING"):
+            raise DomainError(
+                "INVALID_STAGE_TRANSITION",
+                f"仅在 CODE_CONFIRMING 或 TEST_ANALYSIS_RUNNING 阶段允许重跑测试分析，当前阶段为 {track.current_stage}。",
+                status_code=409,
+            )
+        # Expire any pending confirm_code gate before moving back to TEST_ANALYSIS_RUNNING
+        for old_g in (
+            await db.execute(select(Gate).where(Gate.track_id == track.id, Gate.status == "pending"))
+        ).scalars():
+            old_g.status = "expired"
+            expired_gids.append(str(old_g.id))
+        depth = req.policy if req.policy in ("full", "light") else "full"
+        prev_stage = track.current_stage
+        track.current_stage = "TEST_ANALYSIS_RUNNING"
+        track.version += 1
+        await append_event(
+            db,
+            story_id=track.story_id,
+            track_id=track.id,
+            event_type="test_analysis_decided",
+            actor=user.username,
+            payload={
+                "trigger_source": "manual_rerun",
+                "policy": depth,
+                "depth": depth,
+                "reason": (req.reason or "").strip() or "人工发起重新测试分析",
+                "request_id": req.request_id,
+                "code_tree_sha": track.code_tree_sha,
+            },
+        )
+        if prev_stage != "TEST_ANALYSIS_RUNNING":
+            await append_event(
+                db,
+                story_id=track.story_id,
+                track_id=track.id,
+                event_type="stage_changed",
+                actor=user.username,
+                payload={"from": prev_stage, "to": "TEST_ANALYSIS_RUNNING", "reason": "manual_rerun"},
+            )
+
+    await _touch_story(db, track.story_id)
+    await db.commit()
+    for egid in expired_gids:
+        gate_waiter.notify(egid)
+    return {
+        "ok": True,
+        "data": {
+            "action": req.action,
+            "current_stage": track.current_stage,
+            "version": track.version,
+            "expired_gate_ids": expired_gids,
+        },
+    }
+
+
 @router.post("/tracks/{track_id}/dispatch")
 async def dispatch_role(
     track_id: str,
@@ -1267,6 +1697,39 @@ async def dispatch_role(
     if isinstance(req.scope, dict) and "_lint_required" in req.scope:
         init_detail = {"_lint_required": bool(req.scope.get("_lint_required"))}
 
+    effective_scope = dict(req.scope or {})
+    if req.role == "test-analysis":
+        latest_dec_ev = (
+            await db.execute(
+                select(Event)
+                .where(Event.track_id == track.id, Event.event_type == "test_analysis_decided")
+                .order_by(Event.seq.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        dec_p = dict(latest_dec_ev.payload or {}) if latest_dec_ev else {}
+        srv_depth = str(dec_p.get("depth") or "full")
+        if srv_depth not in ("full", "light"):
+            srv_depth = "full"
+        req_depth = effective_scope.get("depth")
+        if req_depth is not None and str(req_depth) != srv_depth:
+            raise DomainError(
+                "DISPATCH_SCOPE_CONFLICT",
+                f"派发参数 depth={req_depth} 与服务端锁定的测试策略深度 ({srv_depth}) 冲突。",
+                {"expected_depth": srv_depth, "requested_depth": req_depth},
+                status_code=409,
+            )
+        effective_scope.update(
+            {
+                "depth": srv_depth,
+                "decision_reason": dec_p.get("reason") or "服务端测试分析策略触发",
+                "track_type": track.track_type,
+                "stack_profile": track.stack_profile,
+                "change_repos": list(track.change_repos or []),
+                "verification_method": "STATIC_ANALYSIS",
+            }
+        )
+
     run = Run(
         story_id=track.story_id,
         track_id=track.id,
@@ -1278,7 +1741,7 @@ async def dispatch_role(
         spec_bundle_id=bundle_id,
         status="in_flight",
         inherited_from=prev_run.id if prev_run else None,
-        input_scope=req.scope,
+        input_scope=effective_scope,
         usage_detail=init_detail,
     )
     track.version += 1
@@ -1306,6 +1769,7 @@ async def dispatch_role(
             "execution_id": exec_id,
             "run_token": raw_token,
             "spec_bundle_id": bundle_id,
+            "scope": effective_scope,
             "resume_engine_session_id": prev_run.engine_session_id if prev_run else None,
             "track_version": track.version,
         },
@@ -1840,7 +2304,17 @@ async def record_run(
         if "code_tree_sha" in req.result_json and isinstance(req.result_json["code_tree_sha"], dict):
             track.code_tree_sha = req.result_json["code_tree_sha"]
 
-    if "synced_contract_version" in req.result_json:
+    if run.role == "test-analysis":
+        # Strict contract & isolation check for test-analysis receipts
+        tc = str((req.result_json or {}).get("test_conclusion") or "").strip()
+        if tc not in ("MATCH", "MISMATCH", "NEEDS_CONFIRMATION", "UNVERIFIED"):
+            raise DomainError(
+                "INVALID_TEST_RECEIPT",
+                f"测试分析回执缺少合法的 test_conclusion（实际: {tc!r}，允许: MATCH|MISMATCH|NEEDS_CONFIRMATION|UNVERIFIED）。",
+            )
+        if "review_conclusion" in (req.result_json or {}):
+            raise DomainError("ROLE_FORBIDDEN", "测试分析角色禁止在回执中写入 review_conclusion。")
+    elif "synced_contract_version" in req.result_json:
         track.synced_contract_version = int(req.result_json["synced_contract_version"])
 
     dev_warnings: list[str] = []
@@ -1863,7 +2337,41 @@ async def record_run(
                 "若为微调复用当前工作区改动，请忽略或在回执中注明 branch_prepare_skipped_reason。"
             )
 
-    next_stage = resolve_record_next_stage(track.current_stage, run.role, "succeeded")
+    test_decision_dict: dict[str, Any] | None = None
+    test_decision_depth: str | None = None
+    if (prev_stage, run.role) in (("REVIEW_RUNNING", "code-review"), ("TWEAK_RUNNING", "development")):
+        t_ov, t_ov_reason, p_pol = await _load_test_policy_context(db, story, track)
+        decision = resolve_test_analysis_decision(
+            track_override=t_ov,
+            track_override_reason=t_ov_reason,
+            project_policy=p_pol,
+            server_default_policy=settings.test_analysis_default_policy,
+            signals=req.test_analysis_signals,
+            has_change_repos=bool(track.change_repos),
+        )
+        test_decision_depth = decision.depth
+        test_decision_dict = decision.to_dict()
+        await append_event(
+            db,
+            story_id=track.story_id,
+            track_id=track.id,
+            event_type="test_analysis_decided",
+            actor=user.username,
+            payload={
+                "trigger_source": "review_completed" if prev_stage == "REVIEW_RUNNING" else "tweak_completed",
+                "source_run_id": str(run.id),
+                "source_execution_id": run.execution_id,
+                **test_decision_dict,
+                "code_tree_sha": track.code_tree_sha or (req.result_json or {}).get("code_tree_sha"),
+            },
+        )
+
+    next_stage = resolve_record_next_stage(
+        track.current_stage,
+        run.role,
+        "succeeded",
+        test_analysis_decision=test_decision_depth,
+    )
     run.status = "succeeded"
     track.current_stage = next_stage
     track.consecutive_fail_count = 0
@@ -1895,6 +2403,8 @@ async def record_run(
             "source": run.usage_source,
         },
     }
+    if test_decision_dict is not None:
+        rec_data["test_analysis_decision"] = test_decision_dict
     if dev_warnings:
         rec_data["warnings"] = dev_warnings
     return {"ok": True, "data": rec_data}
@@ -2344,6 +2854,9 @@ async def request_gate(
 
             if req.gate_type == "confirm_code":
                 enriched_payload["tweak_allowed"] = await _compute_confirm_code_tweak_allowed(db, track.id)
+                enriched_payload["test_analysis_summary"] = await _build_test_analysis_summary(
+                    db, story, track, current_fp=cur_fp
+                )
 
             # Detect planned design files missing from current changed_files (`scope_gaps`),
             # skipping `need_human` design rounds and matching normalized relative path suffixes first.

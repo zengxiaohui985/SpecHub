@@ -96,6 +96,22 @@ class TaskInitReq(StrictModel):
     stack_profile: str | None = None
     flow_profile: str = "standard"
     workspace_hint: str | None = None
+    test_analysis_policy: Literal["inherit", "full", "light", "skip"] | None = None
+    test_analysis_reason: str | None = None
+
+
+class ProjectTestPolicyReq(StrictModel):
+    track_type: str  # "backend" | "frontend" | "all"
+    policy: Literal["always", "auto", "manual", "off"]
+    reason: str | None = None
+
+
+class TrackTestActionReq(StrictModel):
+    action: Literal["set_override", "rerun", "skip"]
+    expected_version: int
+    policy: Literal["inherit", "full", "light", "skip"] | None = None
+    reason: str | None = None
+    request_id: str | None = None
 
 
 class DispatchReq(StrictModel):
@@ -124,6 +140,7 @@ class RecordRunReq(StrictModel):
     engine_session_id: str | None = None
     result_json: dict[str, Any] = Field(default_factory=dict)
     changed_files: list[str] | None = None
+    test_analysis_signals: dict[str, Any] | None = None
     model_name: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
