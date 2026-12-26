@@ -1,4 +1,4 @@
-"""Authoritative 11-table SQLAlchemy 2.0 ORM schema (aligned with docs/14 & docs/15).
+"""Authoritative 14-table SQLAlchemy 2.0 ORM schema (Organizations, RBAC Roles, Users, Sessions + Core SDD Tables).
 
 Security invariant: business source code and raw git diffs are NEVER stored here.
 """
@@ -80,24 +80,111 @@ class Project(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
 
 
-# 2. users
+# 2. organizations (multi-level tree)
+class Organization(Base):
+    __tablename__ = "organizations"
+    __table_args__ = (Index("idx_orgs_parent_status", "parent_id", "status"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
+    org_code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    parent_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("organizations.id"), nullable=True)
+    leader_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(),
+        ForeignKey("users.id", use_alter=True, name="fk_orgs_leader_user"),
+        nullable=True,
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+# 3. roles (standard RBAC: user -> role -> permissions + data_scope)
+class Role(Base):
+    __tablename__ = "roles"
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
+    role_code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    is_system: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    data_scope: Mapped[str] = mapped_column(String(24), nullable=False, default="org_and_children")
+    permissions: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+# 4. users
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        Index("idx_users_org_status", "org_id", "status"),
+        Index("idx_users_role", "role_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     display_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     key_hash: Mapped[str] = mapped_column(CHAR(64), unique=True, nullable=False)
     key_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
-    allowed_gates: Mapped[list[str]] = mapped_column(
-        JSONType,
-        nullable=False,
-        default=lambda: ["confirm_design_scope", "confirm_design", "confirm_code", "git_authorize"],
-    )
-    is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    org_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("organizations.id"), nullable=True)
+    role_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("roles.id"), nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+    # Runtime-attached RBAC context populated by `auth.attach_user_context`
+    @property
+    def role_code(self) -> str:
+        role = getattr(self, "_role", None)
+        return str(role.role_code) if role is not None else ""
+
+    @property
+    def role_name(self) -> str:
+        role = getattr(self, "_role", None)
+        return str(role.name) if role is not None else "未分配角色"
+
+    @property
+    def permissions(self) -> list[str]:
+        role = getattr(self, "_role", None)
+        if role is None or role.status != "active":
+            return []
+        return list(role.permissions or [])
+
+    @property
+    def data_scope(self) -> str:
+        role = getattr(self, "_role", None)
+        return str(role.data_scope) if role is not None else "self"
+
+    @property
+    def org_name(self) -> str:
+        org = getattr(self, "_org", None)
+        return str(org.name) if org is not None else "未分配组织"
+
+    def has_perm(self, perm: str) -> bool:
+        return perm in self.permissions
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role_code == "admin" or any(p.startswith("admin:") for p in self.permissions)
+
+
+# 5. user_sessions (Web HttpOnly session tokens, decoupled from CLI personal keys)
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+    __table_args__ = (Index("idx_sessions_user", "user_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
+    user_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("users.id"), nullable=False)
+    token_hash: Mapped[str] = mapped_column(CHAR(64), unique=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 # 3. stories
@@ -145,6 +232,7 @@ class Track(Base):
     stack_profile: Mapped[str] = mapped_column(String(64), nullable=False, default="java-backend")
     flow_profile: Mapped[str] = mapped_column(String(32), nullable=False, default="standard")
     owner_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("users.id"), nullable=True)
+    org_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("organizations.id"), nullable=True, index=True)
     current_stage: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
     blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

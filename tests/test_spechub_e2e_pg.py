@@ -134,9 +134,12 @@ def test_pg_11_tables_and_23_mcp_tools_registered(
         return set(rows)
 
     tables = asyncio.run(_query_tables())
-    expected_11 = {
+    expected_14 = {
         "projects",
+        "organizations",
+        "roles",
         "users",
+        "user_sessions",
         "stories",
         "tracks",
         "runs",
@@ -147,7 +150,7 @@ def test_pg_11_tables_and_23_mcp_tools_registered(
         "spec_findings",
         "tool_calls",
     }
-    assert expected_11.issubset(tables), f"Missing tables: {expected_11 - tables}"
+    assert expected_14.issubset(tables), f"Missing tables: {expected_14 - tables}"
     assert "repo_locks" not in tables  # Explicitly removed per user decision!
 
     # 2. Verify all 23 MCP tools are exposed
@@ -797,22 +800,22 @@ def test_auth_login_cookie_owner_rbac_and_projects_admin(live_pg_server: str) ->
 
     u_res = _httpx.post(
         f"{live_pg_server}/api/v1/admin/users",
-        json={"username": "member_bob", "display_name": "Bob", "is_admin": False},
+        json={"username": "member_bob", "display_name": "Bob", "role_code": "member"},
     ).json()
-    assert u_res["ok"] and u_res["data"]["issued_key"].startswith("sh_")
-    bob_key = u_res["data"]["issued_key"]
+    assert u_res["ok"] and u_res["data"]["issued_key"].startswith("sh_") and u_res["data"]["initial_password"]
+    bob_pwd = u_res["data"]["initial_password"]
     bob_id = u_res["data"]["user_id"]
 
     # 2. Admin creates another user (Alice) who owns a Track
     a_res = _httpx.post(
         f"{live_pg_server}/api/v1/admin/users",
-        json={"username": "member_alice", "display_name": "Alice", "is_admin": False},
+        json={"username": "member_alice", "display_name": "Alice", "role_code": "member"},
     ).json()
-    alice_key = a_res["data"]["issued_key"]
+    alice_pwd = a_res["data"]["initial_password"]
 
     alice_client = _httpx.Client(base_url=live_pg_server)
-    login_a = alice_client.post("/api/v1/auth/login", json={"personal_key": alice_key})
-    assert login_a.status_code == 200 and "spechub_key" in login_a.cookies
+    login_a = alice_client.post("/api/v1/auth/login", json={"username": "member_alice", "password": alice_pwd})
+    assert login_a.status_code == 200 and "spechub_session" in login_a.cookies
     init_a = alice_client.post(
         "/api/v1/tasks/init",
         json={"track_type": "backend", "external_source": "inline", "title": "Alice单"},
@@ -821,10 +824,10 @@ def test_auth_login_cookie_owner_rbac_and_projects_admin(live_pg_server: str) ->
     a_tid = init_a["data"]["track_id"]
     a_ver = init_a["data"]["version"]
 
-    # 3. Bob logs in via `/auth/login` cookie, tries to cancel Alice's Track -> MUST be 403!
+    # 3. Bob logs in via `/auth/login` username+password cookie, tries to cancel Alice's Track -> MUST be 403!
     bob_client = _httpx.Client(base_url=live_pg_server)
-    login_b = bob_client.post("/api/v1/auth/login", json={"personal_key": bob_key})
-    assert login_b.status_code == 200
+    login_b = bob_client.post("/api/v1/auth/login", json={"username": "member_bob", "password": bob_pwd})
+    assert login_b.status_code == 200 and "spechub_session" in login_b.cookies
     forbid_cancel = bob_client.post(
         f"/api/v1/tracks/{a_tid}/user-events",
         json={"expected_version": a_ver, "action": "cancel_story", "payload": {"reason": "越权测试"}},
@@ -843,12 +846,12 @@ def test_auth_login_cookie_owner_rbac_and_projects_admin(live_pg_server: str) ->
     ).json()
     assert ok_proj["ok"]
 
-    # 5. Admin promotes/updates Bob and logs out clears cookie
+    # 5. Admin promotes Bob to `admin` role and logout clears session cookie
     upd_b = _httpx.patch(
         f"{live_pg_server}/api/v1/admin/users/{bob_id}",
-        json={"is_admin": True, "allowed_gates": ["confirm_design_scope"]},
+        json={"role_code": "admin"},
     ).json()
-    assert upd_b["ok"] and upd_b["data"]["is_admin"] is True
+    assert upd_b["ok"] and upd_b["data"]["role_code"] == "admin"
     out = bob_client.post("/api/v1/auth/logout")
     assert out.status_code == 200
     assert bob_client.get("/login").status_code == 200
@@ -871,23 +874,23 @@ def test_audit_f1_to_f10_regressions(live_pg_server: str) -> None:
     ).json()
     assert p_res["ok"]
 
+    ro_role = _httpx.post(
+        f"{live_pg_server}/api/v1/admin/roles",
+        json={"role_code": "audit_readonly", "name": "只读观察者", "data_scope": "all", "permissions": []},
+    ).json()["data"]
     u_alice = _httpx.post(
         f"{live_pg_server}/api/v1/admin/users",
-        json={"username": "audit_alice", "display_name": "Alice", "is_admin": False},
+        json={"username": "audit_alice", "display_name": "Alice", "role_code": "member"},
     ).json()["data"]
     u_bob = _httpx.post(
         f"{live_pg_server}/api/v1/admin/users",
-        json={"username": "audit_bob", "display_name": "Bob", "is_admin": False},
+        json={"username": "audit_bob", "display_name": "Bob", "role_id": ro_role["role_id"]},
     ).json()["data"]
-    _httpx.patch(
-        f"{live_pg_server}/api/v1/admin/users/{u_bob['user_id']}",
-        json={"allowed_gates": []},
-    )
 
     alice = _httpx.Client(base_url=live_pg_server)
-    alice.post("/api/v1/auth/login", json={"personal_key": u_alice["issued_key"]})
+    alice.post("/api/v1/auth/login", json={"username": "audit_alice", "password": u_alice["initial_password"]})
     bob = _httpx.Client(base_url=live_pg_server)
-    bob.post("/api/v1/auth/login", json={"personal_key": u_bob["issued_key"]})
+    bob.post("/api/v1/auth/login", json={"username": "audit_bob", "password": u_bob["initial_password"]})
 
     # F6 CSRF Origin check on cookie-auth POST
     csrf = alice.post(
@@ -898,7 +901,7 @@ def test_audit_f1_to_f10_regressions(live_pg_server: str) -> None:
     assert csrf.status_code == 403 and csrf.json()["code"] == "CSRF_ORIGIN_MISMATCH"
 
     # F6 stale cookie in auth_mode=off falls back to local-dev
-    stale = _httpx.Client(base_url=live_pg_server, cookies={"spechub_key": "sh_stale_invalid_key"})
+    stale = _httpx.Client(base_url=live_pg_server, cookies={"spechub_session": "shs_stale_invalid_token"})
     assert stale.get("/api/v1/me").status_code == 200
 
     # Create Story with Track A (backend, owned by Alice) and Track B (frontend, owned by Alice)
@@ -1105,8 +1108,8 @@ def test_audit_f1_to_f10_regressions(live_pg_server: str) -> None:
     assert rej_unlock["ok"] and rej_unlock["data"]["next_stage"] == "REQUIREMENT_RUNNING"
     assert rej_unlock["data"].get("warnings")
 
-    # F6: member with allowed_gates=[] cannot reset circuit breaker or exempt lint
-    _httpx.patch(f"{live_pg_server}/api/v1/admin/users/{u_alice['user_id']}", json={"allowed_gates": []})
+    # F6: member downgraded to readonly role cannot reset circuit breaker or mutate tracks
+    _httpx.patch(f"{live_pg_server}/api/v1/admin/users/{u_alice['user_id']}", json={"role_id": ro_role["role_id"]})
     forbid_rst = alice.post(
         f"/api/v1/tracks/{tid_a}/user-events",
         json={"expected_version": ok_g1.json()["data"]["track_version"], "action": "reset_circuit_breaker", "payload": {}},
@@ -1290,30 +1293,24 @@ def test_review_18_n1_to_n8_regressions(live_pg_server: str) -> None:
         f"{live_pg_server}/api/v1/admin/projects",
         json={"project_key": "rev18", "name": "Rev18", "repos_registry": ["repo-x"]},
     )
+    ro_r18 = _httpx.post(
+        f"{live_pg_server}/api/v1/admin/roles",
+        json={"role_code": "rev18_viewer", "name": "只读访客", "data_scope": "all", "permissions": []},
+    ).json()["data"]
     u_alice = _httpx.post(
         f"{live_pg_server}/api/v1/admin/users",
-        json={
-            "username": "rev18-alice",
-            "display_name": "Alice18",
-            "allowed_gates": ["confirm_design_scope", "confirm_design", "confirm_code", "git_authorize"],
-            "is_admin": False,
-        },
+        json={"username": "rev18-alice", "display_name": "Alice18", "role_code": "member"},
     ).json()["data"]
-    u_scope = _httpx.post(
+    u_viewer = _httpx.post(
         f"{live_pg_server}/api/v1/admin/users",
-        json={
-            "username": "rev18-scope",
-            "display_name": "ScopeOnly",
-            "allowed_gates": ["confirm_design_scope"],
-            "is_admin": False,
-        },
+        json={"username": "rev18-viewer", "display_name": "Viewer18", "role_id": ro_r18["role_id"]},
     ).json()["data"]
 
     alice_web = _httpx.Client(base_url=live_pg_server)
-    alice_web.post("/api/v1/auth/login", json={"personal_key": u_alice["issued_key"]})
+    alice_web.post("/api/v1/auth/login", json={"username": "rev18-alice", "password": u_alice["initial_password"]})
     alice_bearer = _httpx.Client(base_url=live_pg_server, headers={"Authorization": f"Bearer {u_alice['issued_key']}"})
-    scope_web = _httpx.Client(base_url=live_pg_server)
-    scope_web.post("/api/v1/auth/login", json={"personal_key": u_scope["issued_key"]})
+    viewer_web = _httpx.Client(base_url=live_pg_server)
+    viewer_web.post("/api/v1/auth/login", json={"username": "rev18-viewer", "password": u_viewer["initial_password"]})
 
     # --- N8.1: approve with ordinary comment (no options.scope_notes) must NOT create 01-scope-decisions.md ---
     ta = alice_web.post(
@@ -1393,14 +1390,15 @@ def test_review_18_n1_to_n8_regressions(live_pg_server: str) -> None:
 
     assert asyncio.run(_test_n5()) is True
 
-    # --- N8.4: user with only confirm_design_scope CANNOT reset_circuit_breaker ---
-    scope_tr = scope_web.post(
+    # --- N8.4: read-only viewer CANNOT initiate tasks or reset_circuit_breaker on Alice's track ---
+    init_deny = viewer_web.post(
         "/api/v1/tasks/init",
-        json={"project_key": "rev18", "track_type": "backend", "external_source": "inline", "title": "ScopeOnly"},
-    ).json()["data"]
-    rst_deny = scope_web.post(
-        f"/api/v1/tracks/{scope_tr['track_id']}/user-events",
-        json={"expected_version": scope_tr["version"], "action": "reset_circuit_breaker", "payload": {}},
+        json={"project_key": "rev18", "track_type": "backend", "external_source": "inline", "title": "ViewerNo"},
+    )
+    assert init_deny.status_code == 403, init_deny.text
+    rst_deny = viewer_web.post(
+        f"/api/v1/tracks/{tid_a}/user-events",
+        json={"expected_version": ok_a.json()["data"]["track_version"], "action": "reset_circuit_breaker", "payload": {}},
     )
     assert rst_deny.status_code == 403, rst_deny.text
 
@@ -1508,5 +1506,112 @@ console.log("N2_OK");
         p_js = tf.name
     rc = subprocess.run(["node", p_js], capture_output=True, text=True)
     assert rc.returncode == 0 and "N2_OK" in rc.stdout, rc.stdout + rc.stderr
+
+
+def test_orgs_rbac_password_login_and_org_stats(live_pg_server: str) -> None:
+    """End-to-end verification of multi-level orgs, 4 built-in roles, password/session auth & org rollup stats."""
+    import httpx as _httpx
+
+    # 1. Verify 4 built-in roles exist (`admin`/`director`/`team_lead`/`member`) and default `admin` can log in by password
+    roles_res = _httpx.get(f"{live_pg_server}/api/v1/admin/roles").json()
+    assert roles_res["ok"]
+    role_map = {r["role_code"]: r for r in roles_res["data"]}
+    assert {"admin", "director", "team_lead", "member"}.issubset(role_map.keys())
+    assert role_map["admin"]["name"] == "系统管理员"
+    assert role_map["director"]["name"] == "总监"
+    assert role_map["team_lead"]["name"] == "组长"
+    assert role_map["member"]["name"] == "组员"
+
+    # Built-in role cannot be deleted; `admin` role cannot remove admin:roles/admin:users
+    del_sys = _httpx.delete(f"{live_pg_server}/api/v1/admin/roles/{role_map['member']['role_id']}")
+    assert del_sys.status_code == 400
+    lock_adm = _httpx.patch(
+        f"{live_pg_server}/api/v1/admin/roles/{role_map['admin']['role_id']}",
+        json={"permissions": ["workflow:participate"]},
+    )
+    assert lock_adm.status_code == 400
+
+    # Default `admin` password login
+    adm_web = _httpx.Client(base_url=live_pg_server)
+    lg_adm = adm_web.post("/api/v1/auth/login", json={"username": "admin", "password": "spechub-admin"})
+    assert lg_adm.status_code == 200 and "spechub_session" in lg_adm.cookies
+    assert lg_adm.json()["data"]["role_code"] == "admin"
+
+    # 2. Multi-level org tree: 研发中心 -> 政务部 -> (上海一件事组, 医保组)
+    o_root = adm_web.post("/api/v1/admin/orgs", json={"org_code": "rd-ctr", "name": "技术研发中心"}).json()["data"]
+    o_gov = adm_web.post("/api/v1/admin/orgs", json={"org_code": "gov-d", "name": "政务研发部", "parent_id": o_root["org_id"]}).json()["data"]
+    o_born = adm_web.post("/api/v1/admin/orgs", json={"org_code": "sh-b", "name": "上海一件事组", "parent_id": o_gov["org_id"]}).json()["data"]
+    o_med = adm_web.post("/api/v1/admin/orgs", json={"org_code": "sh-m", "name": "医保组", "parent_id": o_gov["org_id"]}).json()["data"]
+    o_tmp = adm_web.post("/api/v1/admin/orgs", json={"org_code": "tmp-empty", "name": "临时空组", "parent_id": o_root["org_id"]}).json()["data"]
+
+    # Cycle guard: cannot set descendant as parent
+    cyc = adm_web.patch(f"/api/v1/admin/orgs/{o_root['org_id']}", json={"parent_id": o_born["org_id"]})
+    assert cyc.status_code == 400 and cyc.json()["code"] == "ORG_CYCLE"
+    # Non-empty org cannot be deleted; empty org can be deleted
+    assert adm_web.delete(f"/api/v1/admin/orgs/{o_gov['org_id']}").status_code == 409
+    assert adm_web.delete(f"/api/v1/admin/orgs/{o_tmp['org_id']}").status_code == 200
+
+    # 3. Create users across roles & orgs: 总监(研发中心), 组长(上海一件事组), 组员A(上海一件事组), 组员B(医保组)
+    u_dir = adm_web.post("/api/v1/admin/users", json={"username": "dir_z", "display_name": "周总监", "org_id": o_root["org_id"], "role_code": "director", "password": "DirPassword1"}).json()["data"]
+    u_lead = adm_web.post("/api/v1/admin/users", json={"username": "lead_w", "display_name": "王组长", "org_id": o_born["org_id"], "role_code": "team_lead", "password": "LeadPassword1"}).json()["data"]
+    u_dev_a = adm_web.post("/api/v1/admin/users", json={"username": "dev_a", "display_name": "开发A", "org_id": o_born["org_id"], "role_code": "member", "password": "DevAPassword1"}).json()["data"]
+    u_dev_b = adm_web.post("/api/v1/admin/users", json={"username": "dev_b", "display_name": "开发B", "org_id": o_med["org_id"], "role_code": "member", "password": "DevBPassword1"}).json()["data"]
+
+    # Password change revokes old web session while keeping CLI Bearer key functional!
+    dev_a_web = _httpx.Client(base_url=live_pg_server)
+    assert dev_a_web.post("/api/v1/auth/login", json={"username": "dev_a", "password": "DevAPassword1"}).status_code == 200
+    old_sess_cookie = dev_a_web.cookies.get("spechub_session")
+    assert dev_a_web.post("/api/v1/me/password", json={"old_password": "DevAPassword1", "new_password": "DevANewPass2"}).status_code == 200
+    # CLI key still works after password change!
+    cli_me = _httpx.get(f"{live_pg_server}/api/v1/me", headers={"Authorization": f"Bearer {u_dev_a['issued_key']}"})
+    assert cli_me.status_code == 200 and cli_me.json()["data"]["username"] == "dev_a"
+    assert dev_a_web.cookies.get("spechub_session") != old_sess_cookie
+
+    dev_b_web = _httpx.Client(base_url=live_pg_server)
+    assert dev_b_web.post("/api/v1/auth/login", json={"username": "dev_b", "password": "DevBPassword1"}).status_code == 200
+    lead_web = _httpx.Client(base_url=live_pg_server)
+    assert lead_web.post("/api/v1/auth/login", json={"username": "lead_w", "password": "LeadPassword1"}).status_code == 200
+    dir_web = _httpx.Client(base_url=live_pg_server)
+    assert dir_web.post("/api/v1/auth/login", json={"username": "dir_z", "password": "DirPassword1"}).status_code == 200
+
+    # 4. Dev A (上海一件事组) & Dev B (医保组) each create a Track
+    t_a = dev_a_web.post("/api/v1/tasks/init", json={"track_type": "backend", "external_source": "inline", "title": "出生一件事需求"}).json()["data"]
+    t_b = dev_b_web.post("/api/v1/tasks/init", json={"track_type": "backend", "external_source": "inline", "title": "医保需求"}).json()["data"]
+
+    # Data scope + RBAC verification:
+    # - 组长(上海一件事组) sees 出生一件事需求, does NOT see 医保需求, CANNOT cancel 医保需求 (403), CAN cancel 开发A需求!
+    lead_board = lead_web.get("/api/v1/board/stories").json()["data"]
+    lead_tids = {tr["track_id"] for st in lead_board for tr in st["tracks"]}
+    assert t_a["track_id"] in lead_tids and t_b["track_id"] not in lead_tids
+    assert lead_web.post(f"/api/v1/tracks/{t_b['track_id']}/user-events", json={"expected_version": t_b["version"], "action": "cancel_track", "payload": {"reason": "跨组"}}).status_code == 403
+
+    # - 总监(data_scope=all, manage_others) sees BOTH tracks, CANNOT access /admin/users (403)
+    dir_board = dir_web.get("/api/v1/board/stories").json()["data"]
+    dir_tids = {tr["track_id"] for st in dir_board for tr in st["tracks"]}
+    assert t_a["track_id"] in dir_tids and t_b["track_id"] in dir_tids
+    assert dir_web.get("/api/v1/admin/users").status_code == 403
+
+    # 5. Org hierarchy filtering & rollup stats: querying 政务研发部 rolls up both 上海一件事组 & 医保组!
+    gov_board = dir_web.get(f"/api/v1/board/stories?org_id={o_gov['org_id']}").json()["data"]
+    gov_tids = {tr["track_id"] for st in gov_board for tr in st["tracks"]}
+    assert t_a["track_id"] in gov_tids and t_b["track_id"] in gov_tids
+    born_board = dir_web.get(f"/api/v1/board/stories?org_id={o_born['org_id']}").json()["data"]
+    born_tids = {tr["track_id"] for st in born_board for tr in st["tracks"]}
+    assert t_a["track_id"] in born_tids and t_b["track_id"] not in born_tids
+
+    m_res = dir_web.get(f"/api/v1/metrics/overview?org_id={o_gov['org_id']}").json()["data"]
+    org_sum = {x["org_id"]: x for x in m_res["orgs_summary"]}
+    assert org_sum[o_gov["org_id"]]["total_tracks"] >= 2
+    assert org_sum[o_born["org_id"]]["total_tracks"] >= 1
+    assert org_sum[o_med["org_id"]]["total_tracks"] >= 1
+
+    # 组长 cancels 开发A's track within own org -> 200 OK
+    assert lead_web.post(f"/api/v1/tracks/{t_a['track_id']}/user-events", json={"expected_version": t_a["version"], "action": "cancel_track", "payload": {"reason": "组长协同关闭"}}).status_code == 200
+
+    # Admin filters members by parent org `政务研发部` -> returns both 上海一件事组 & 医保组 members
+    gov_users = adm_web.get(f"/api/v1/admin/users?org_id={o_gov['org_id']}").json()["data"]
+    gov_unames = {u["username"] for u in gov_users}
+    assert {"lead_w", "dev_a", "dev_b"}.issubset(gov_unames)
+    assert "dir_z" not in gov_unames
 
 

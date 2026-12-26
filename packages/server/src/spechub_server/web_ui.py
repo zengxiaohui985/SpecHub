@@ -1,9 +1,9 @@
 """Embedded self-contained SpecHub Web Console (`/login`, `/board`, `/admin`).
 
 Zero external CDN dependencies (intranet-ready), auto Light/Dark theme with manual toggle,
-dedicated `/login` page (HttpOnly `spechub_key` cookie), action-first `我的需求`,
-de-noised `团队看板`, full-workspace Requirement Detail view (replaces narrow drawer),
-plus `效能度量` / `运行监控` / `成员管理` (admin) / `平台配置` (admin).
+dedicated `/login` page (username + password -> HttpOnly `spechub_session` cookie),
+action-first `我的需求`, org-aware `团队看板` & `效能度量`, full-workspace Requirement Detail view,
+plus `系统管理` (`组织架构` / `角色权限` / `成员管理` / `平台配置`).
 """
 
 from __future__ import annotations
@@ -81,19 +81,30 @@ input:focus{border-color:var(--pri)}
     <div><h1>SpecHub</h1><div class="sub">规范驱动研发协作台</div></div>
   </div>
   <div id="mode-note" class="note" style="display:none">
-    当前服务端为<b>本机单人免密模式（<code>auth_mode=off</code>）</b>，可直接进入看板；也可在下方输入管理员颁发的个人 Key 切换身份。
+    当前服务端为<b>本机单人免密模式（<code>auth_mode=off</code>）</b>，可直接进入看板；也可在下方使用团队账号密码（默认 <code>admin</code>）登录切换身份。
   </div>
   <div id="err-box" class="err"></div>
   <form onsubmit="doLogin(event)" style="display:flex;flex-direction:column;gap:12px">
     <div>
-      <label for="key-input">个人访问 Key（<code>sh_</code> 开头）</label>
-      <input id="key-input" type="password" placeholder="sh_xxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="current-password">
+      <label for="uname-input">登录账号</label>
+      <input id="uname-input" type="text" placeholder="请输入账号（例如 admin）" autocomplete="username">
     </div>
-    <button type="submit" class="btn btn-pri">使用个人 Key 登录</button>
+    <div>
+      <label for="pwd-input">登录密码</label>
+      <input id="pwd-input" type="password" placeholder="请输入登录密码" autocomplete="current-password">
+    </div>
+    <button type="submit" class="btn btn-pri">账号密码登录</button>
   </form>
   <button id="guest-btn" class="btn" style="display:none" onclick="location.href='/board'">以本地开发者 (local-dev) 直接进入</button>
+  <details style="border-top:1px solid var(--bd-soft);padding-top:10px">
+    <summary style="font-size:12px;color:var(--sub);cursor:pointer;user-select:none">使用个人 CLI 访问 Key 登录（兼容方式）</summary>
+    <form onsubmit="doKeyLogin(event)" style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
+      <input id="key-input" type="password" placeholder="sh_xxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="off">
+      <button type="submit" class="btn">使用访问 Key 登录</button>
+    </form>
+  </details>
   <div class="foot">
-    <span>Key 仅写入 HttpOnly 安全 Cookie</span>
+    <span>网页使用独立 HttpOnly 会话，与 CLI Key 隔离</span>
     <button class="link-btn" onclick="toggleTheme()">切换深浅色</button>
   </div>
 </div>
@@ -114,24 +125,40 @@ fetch("/api/v1/auth/mode").then(r => r.json()).then(res => {
   }
 }).catch(()=>{});
 
-async function doLogin(e){
-  e.preventDefault();
+async function submitLoginPayload(payload){
   const errBox = document.getElementById("err-box");
   errBox.style.display = "none";
-  const key = document.getElementById("key-input").value.trim();
-  if(!key){ errBox.textContent = "请输入个人访问 Key（以 sh_ 开头）"; errBox.style.display = "block"; return; }
   const r = await fetch("/api/v1/auth/login", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ personal_key: key })
+    body: JSON.stringify(payload)
   });
   const data = await r.json();
   if(!data.ok){
-    errBox.textContent = data.message || "登录失败，请检查 Key 是否有效。";
+    errBox.textContent = data.message || "登录失败，请检查账号或密码。";
     errBox.style.display = "block";
     return;
   }
   localStorage.removeItem("spechub_key");
   location.href = "/board";
+}
+async function doLogin(e){
+  e.preventDefault();
+  const username = document.getElementById("uname-input").value.trim();
+  const password = document.getElementById("pwd-input").value;
+  if(!username || !password){
+    const errBox = document.getElementById("err-box");
+    errBox.textContent = "请输入登录账号和密码"; errBox.style.display = "block"; return;
+  }
+  await submitLoginPayload({ username, password });
+}
+async function doKeyLogin(e){
+  e.preventDefault();
+  const key = document.getElementById("key-input").value.trim();
+  if(!key){
+    const errBox = document.getElementById("err-box");
+    errBox.textContent = "请输入个人访问 Key（以 sh_ 开头）"; errBox.style.display = "block"; return;
+  }
+  await submitLoginPayload({ personal_key: key });
 }
 </script>
 </body>
@@ -493,14 +520,26 @@ td.num,th.num{text-align:right}
         </button>
 
         <div id="admin-nav-group" class="hidden">
-          <div class="nav-group">管理</div>
-          <button class="nav-btn" data-view="members" onclick="switchView('members')">
+          <div class="nav-group">系统管理</div>
+          <button id="nav-orgs" class="nav-btn hidden" data-view="orgs" onclick="switchView('orgs')">
+            <span class="nav-lbl">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/><path d="M12 8v4m0 0H5v4m7-4h7v4"/></svg>
+              组织架构
+            </span>
+          </button>
+          <button id="nav-roles" class="nav-btn hidden" data-view="roles" onclick="switchView('roles')">
+            <span class="nav-lbl">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/><path d="M9 12l2 2 4-4"/></svg>
+              角色权限
+            </span>
+          </button>
+          <button id="nav-members" class="nav-btn hidden" data-view="members" onclick="switchView('members')">
             <span class="nav-lbl">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="9" cy="8" r="3.5"/><path d="M2 20c0-3.3 3-6 7-6s7 2.7 7 6"/><path d="M17 11a3 3 0 1 0 0-6"/><path d="M22 20c0-2.7-2-4.9-5-5.6"/></svg>
               成员管理
             </span>
           </button>
-          <button class="nav-btn" data-view="settings" onclick="switchView('settings')">
+          <button id="nav-settings" class="nav-btn hidden" data-view="settings" onclick="switchView('settings')">
             <span class="nav-lbl">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
               平台配置
@@ -519,7 +558,10 @@ td.num,th.num{text-align:right}
       </div>
       <div class="foot-meta">
         <span><span class="dot-live"></span><span id="foot-db">在线</span></span>
-        <button class="btn-link" onclick="doLogout()">退出</button>
+        <span style="display:flex;gap:10px;align-items:center">
+          <button class="btn-link" onclick="openAccountModal()">账号凭据</button>
+          <button class="btn-link" onclick="doLogout()">退出</button>
+        </span>
       </div>
     </div>
   </aside>
@@ -556,6 +598,7 @@ td.num,th.num{text-align:right}
             <button class="pill" data-since="24" onclick="setWindow('24')">近 24 小时</button>
             <button class="pill" data-since="1" onclick="setWindow('1')">近 1 小时</button>
           </div>
+          <span class="sel-wrap"><select id="metrics-org-sel" onchange="state.metricsOrgId=this.value;loadMetricsOnly()"></select></span>
           <label class="chk" style="margin-left:6px">
             <input type="checkbox" id="excl-cancel" onchange="loadMetricsOnly()"> 排除已作废需求
           </label>
@@ -566,6 +609,10 @@ td.num,th.num{text-align:right}
       <!-- VIEW: EFFICIENCY METRICS -->
       <section id="view-efficiency" class="hidden" style="display:flex;flex-direction:column;gap:16px">
         <div id="eff-kpis" class="kpi-5"></div>
+        <div class="card">
+          <div class="sec-hdr"><div><h2 class="sec-title">各组织研发效能对比</h2><p class="sec-sub">父组织自动汇总全部下级子组织；点击组织行可筛选该组织明细</p></div></div>
+          <div id="eff-orgs-table" class="table-wrap"></div>
+        </div>
         <div class="two-col">
           <div class="card span-6">
             <div class="sec-hdr"><div><h2 class="sec-title">模型 Token 构成对比</h2><p class="sec-sub">输入 / 输出 / 缓存命中分布与命中率</p></div></div>
@@ -618,26 +665,14 @@ td.num,th.num{text-align:right}
         </div>
       </section>
 
-      <!-- VIEW: MEMBERS MANAGEMENT (ADMIN ONLY) -->
-      <section id="view-members" class="hidden" style="display:flex;flex-direction:column;gap:16px">
-        <div class="card">
-          <div class="sec-hdr"><div><h2 class="sec-title">新增成员并颁发个人 Key</h2><p class="sec-sub">生成以 <code>sh_</code> 开头的专属访问密钥，仅在此刻展示一次明文</p></div></div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <input id="new-uname" class="input" style="min-width:150px;flex:1" placeholder="账号（如 zhangsan）">
-            <input id="new-dname" class="input" style="min-width:150px;flex:1" placeholder="姓名（如 张三）">
-            <label class="chk"><input id="new-is-admin" type="checkbox"> 设为管理员</label>
-            <button class="btn btn-pri" onclick="issueUserKey()">颁发 Key</button>
-          </div>
-          <div id="issued-box" class="hidden" style="margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--ok-soft);color:var(--ok);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-            <span>已生成 Key（请立即复制保存）：<code id="issued-key-val" style="color:var(--fg)"></code></span>
-            <button class="btn btn-sm" onclick="copyIssuedKey()">复制</button>
-          </div>
-        </div>
-        <div class="card">
-          <div class="sec-hdr"><div><h2 class="sec-title">成员列表与确认权限</h2><p class="sec-sub">支持启用/停用账号、切换管理员、逐项调整 4 项确认权与重置密钥</p></div></div>
-          <div id="users-table" class="table-wrap"></div>
-        </div>
-      </section>
+      <!-- VIEW: ORGANIZATIONS MANAGEMENT (ADMIN) -->
+      <section id="view-orgs" class="hidden" style="display:flex;flex-direction:column;gap:16px"></section>
+
+      <!-- VIEW: ROLES & PERMISSIONS (ADMIN) -->
+      <section id="view-roles" class="hidden" style="display:flex;flex-direction:column;gap:16px"></section>
+
+      <!-- VIEW: MEMBERS MANAGEMENT (ADMIN) -->
+      <section id="view-members" class="hidden" style="display:flex;flex-direction:column;gap:16px"></section>
 
       <!-- VIEW: PLATFORM SETTINGS (ADMIN ONLY) -->
       <section id="view-settings" class="hidden" style="display:flex;flex-direction:column;gap:16px">
@@ -681,6 +716,18 @@ td.num,th.num{text-align:right}
 用 spechub 做一个后端需求，文档在 ./req.docx，仓库 demo-service
 继续 SH-20261225-02（中断或重启后无损续跑）</pre>
     <div style="display:flex;justify-content:flex-end"><button class="btn btn-pri" onclick="closeModal('guide-modal')">知道了</button></div>
+  </div>
+</div>
+
+<!-- DYNAMIC SYSTEM MODAL -->
+<div id="sys-modal" class="modal-bg" onclick="if(event.target===this && !state.modalLocked)closeModal('sys-modal')">
+  <div class="modal" style="width:min(540px,96vw);max-height:88vh;overflow:auto">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+      <h2 id="sys-modal-title" style="margin:0;font-size:15px;font-weight:700">-</h2>
+      <button id="sys-modal-x" class="btn btn-sm" onclick="closeModal('sys-modal')">关闭</button>
+    </div>
+    <div id="sys-modal-body" style="display:flex;flex-direction:column;gap:12px"></div>
+    <div id="sys-modal-foot" style="display:flex;justify-content:flex-end;gap:8px;padding-top:8px;border-top:1px solid var(--bd-soft)"></div>
   </div>
 </div>
 
@@ -756,11 +803,18 @@ const STATUS_LABELS = {
 const DECISION_LABELS = { approve: "通过", reject: "退回", tweak: "微调", defer: "暂缓提交" };
 const VIEW_META = {
   my:         ["我的需求", "只把需要你拍板的放最上面，其余安静追踪"],
-  team:       ["团队看板", "一眼看清全队前后端进展、谁在等谁"],
-  efficiency: ["效能度量", "看成本与质量：通过率、模型消耗与缓存命中"],
+  team:       ["团队看板", "按组织与阶段看清全队前后端进展、效率与消耗"],
+  efficiency: ["效能度量", "看成本与质量：各组织对比、通过率、模型消耗与缓存命中"],
   monitor:    ["运行监控", "看健康与排障：熔断告警、卡单与工具异常"],
-  members:    ["成员管理", "管理员专属：颁发 sh_ 密钥、启停成员与分配确认权限"],
-  settings:   ["平台配置", "管理员专属：服务端运行状态与项目信任仓库登记表"]
+  orgs:       ["组织架构", "系统管理：维护多级树形组织、层级归属与负责人"],
+  roles:      ["角色权限", "系统管理：内置系统管理员/总监/组长/组员，成员关联角色、角色关联权限"],
+  members:    ["成员管理", "系统管理：维护团队账号密码、所属组织、关联角色与 CLI 访问 Key"],
+  settings:   ["平台配置", "系统管理：服务端运行状态与项目信任仓库登记表"]
+};
+const DATA_SCOPE_LABELS = {
+  all: "全部组织",
+  org_and_children: "本组织及下级",
+  self: "仅本人"
 };
 
 const state = {
@@ -768,6 +822,9 @@ const state = {
   prevView: "my",
   me: null,
   stories: [],
+  orgs: [],
+  roles: [],
+  permissionsCatalog: [],
   users: [],
   metrics: null,
   projects: [],
@@ -776,9 +833,23 @@ const state = {
   teamDateFrom: "",
   teamDateTo: "",
   teamShowAllDone: false,
+  teamShowOrgStats: true,
   teamSearch: "",
+  teamOrgId: "all",
   teamSide: "all",
   teamOwner: "all",
+  metricsOrgId: "",
+  selectedOrgId: null,
+  orgIncludeChildren: true,
+  selectedRoleId: null,
+  roleDraftPerms: null,
+  roleDraftScope: "org_and_children",
+  memberSearch: "",
+  memberOrgFilter: "all",
+  memberRoleFilter: "all",
+  memberStatusFilter: "all",
+  modalLocked: false,
+  pwdPromptShown: false,
   showCancelledMy: false,
   showCancelledTeam: false,
   selectedTrackId: null,
@@ -888,10 +959,57 @@ async function doLogout(){
   localStorage.removeItem("spechub_key");
   location.href = "/login";
 }
+function hasPerm(code){
+  return !!(state.me && Array.isArray(state.me.permissions) && state.me.permissions.includes(code));
+}
 function canMutateTrack(t){
+  if(t && typeof t.can_mutate === "boolean") return t.can_mutate;
   if(!state.me) return false;
-  if(state.me.is_admin) return true;
-  return !t.owner_username || t.owner_username === state.me.username;
+  if(state.me.role_code === "admin") return true;
+  if(!t.owner_username || t.owner_username === state.me.username) return hasPerm("workflow:participate") || hasPerm("workflow:manage_others");
+  return hasPerm("workflow:manage_others");
+}
+function flattenOrgTree(list, parentId=null, depth=0){
+  const out = [];
+  const children = (list || []).filter(o => (o.parent_id || null) === parentId);
+  children.forEach(o => {
+    out.push({ ...o, depth });
+    out.push(...flattenOrgTree(list, o.org_id, depth + 1));
+  });
+  if(parentId === null && out.length < (list || []).length){
+    const seen = new Set(out.map(x => x.org_id));
+    (list || []).forEach(o => { if(!seen.has(o.org_id)) out.push({ ...o, depth: 0 }); });
+  }
+  return out;
+}
+function orgDescendantSet(list, rootId){
+  const set = new Set([rootId]);
+  let changed = true;
+  while(changed){
+    changed = false;
+    (list || []).forEach(o => {
+      if(o.parent_id && set.has(o.parent_id) && !set.has(o.org_id)){ set.add(o.org_id); changed = true; }
+    });
+  }
+  return set;
+}
+function buildOrgOptionsHtml(selectedVal, allLabel="", excludeSubtreeOf=null){
+  const blocked = excludeSubtreeOf ? orgDescendantSet(state.orgs, excludeSubtreeOf) : null;
+  let html = allLabel ? `<option value="${allLabel==='__EMPTY__'?'':'all'}" ${(selectedVal==='all'||selectedVal==='')?'selected':''}>${esc(allLabel==='__EMPTY__'?'全部组织':allLabel)}</option>` : "";
+  flattenOrgTree(state.orgs).forEach(o => {
+    if(blocked && blocked.has(o.org_id)) return;
+    const indent = o.depth ? "　".repeat(o.depth) + "└ " : "";
+    html += `<option value="${esc(o.org_id)}" ${selectedVal===o.org_id?'selected':''}>${indent}${esc(o.name)}</option>`;
+  });
+  return html;
+}
+function openSysModal(title, bodyHtml, footHtml, locked=false){
+  state.modalLocked = !!locked;
+  $("sys-modal-title").textContent = title;
+  $("sys-modal-body").innerHTML = bodyHtml;
+  $("sys-modal-foot").innerHTML = footHtml;
+  $("sys-modal-x").classList.toggle("hidden", !!locked);
+  openModal("sys-modal");
 }
 function isMyTrack(t){
   const myName = state.me ? state.me.username : "";
@@ -1224,9 +1342,16 @@ html,body{margin:0;padding:0;background:#fff;color:#24292e}
 }
 
 /* ===== NAVIGATION & HEADER ===== */
+function canAccessView(v){
+  if(v === "orgs") return hasPerm("admin:orgs");
+  if(v === "roles") return hasPerm("admin:roles");
+  if(v === "members") return hasPerm("admin:users");
+  if(v === "settings") return hasPerm("admin:projects");
+  return true;
+}
 function switchView(v){
-  if((v === "members" || v === "settings") && state.me && !state.me.is_admin){
-    toast("仅管理员可访问此页面", "err"); v = "my";
+  if(state.me && !canAccessView(v)){
+    toast("当前角色无权访问此管理页面", "err"); v = "my";
   }
   if(v !== "detail") state.prevView = v;
   state.view = v;
@@ -1237,6 +1362,8 @@ function switchView(v){
   $("analytics-filter-bar").classList.toggle("hidden", !(v === "efficiency" || v === "monitor"));
   $("view-efficiency").classList.toggle("hidden", v !== "efficiency");
   $("view-monitor").classList.toggle("hidden", v !== "monitor");
+  $("view-orgs").classList.toggle("hidden", v !== "orgs");
+  $("view-roles").classList.toggle("hidden", v !== "roles");
   $("view-members").classList.toggle("hidden", v !== "members");
   $("view-settings").classList.toggle("hidden", v !== "settings");
   $("analytics-hint").textContent = v === "efficiency" ? "含总指挥主对话 Token" : "基于实时工具调用与运行态巡检";
@@ -1246,6 +1373,8 @@ function switchView(v){
   if(v === "detail") renderDetailView();
   if(v === "efficiency") renderEfficiency();
   if(v === "monitor") renderMonitor();
+  if(v === "orgs") loadOrgsPage();
+  if(v === "roles") loadRolesPage();
   if(v === "members") loadMembers();
   if(v === "settings") loadSettings();
   window.scrollTo({ top: 0, behavior: "instant" });
@@ -1404,14 +1533,16 @@ function renderTeamView(){
   state.stories.forEach(s => (s.tracks||[]).forEach(t => { if(t.owner_username) owners.set(t.owner_username, t.owner_display_name||t.owner_username); }));
   const q = state.teamSearch.trim().toLowerCase();
   const bounds = teamRangeBounds();
+  const teamOrgSet = (state.teamOrgId && state.teamOrgId !== "all") ? orgDescendantSet(state.orgs, state.teamOrgId) : null;
 
+  const allInRangePairs = [];
   const visiblePairs = [];
   const filteredStories = [];
   let hiddenCancelTok = 0;
   let hiddenCancelCnt = 0;
   state.stories.forEach(s => {
     if(q){
-      const hay = (s.story_key+" "+s.title+" "+(s.tracks||[]).map(t => (t.change_repos||[]).join(" ")+" "+(t.owner_display_name||"")).join(" ")).toLowerCase();
+      const hay = (s.story_key+" "+s.title+" "+(s.tracks||[]).map(t => (t.change_repos||[]).join(" ")+" "+(t.owner_display_name||"")+" "+(t.org_name||"")).join(" ")).toLowerCase();
       if(!hay.includes(q)) return;
     }
     const baseTracks = (s.tracks||[]).filter(t => {
@@ -1420,7 +1551,12 @@ function renderTeamView(){
       if(!trackMatchesTeamRange(s, t, bounds)) return false;
       return true;
     });
-    const matchedTracks = baseTracks.filter(t => {
+    baseTracks.forEach(t => {
+      const isCancelled = (s.status === "cancelled" || t.status === "cancelled");
+      if(!isCancelled || state.showCancelledTeam) allInRangePairs.push({ s, t });
+    });
+    const orgMatchedTracks = teamOrgSet ? baseTracks.filter(t => t.org_id && teamOrgSet.has(t.org_id)) : baseTracks;
+    const matchedTracks = orgMatchedTracks.filter(t => {
       const isCancelled = (s.status === "cancelled" || t.status === "cancelled");
       if(isCancelled && !state.showCancelledTeam){
         hiddenCancelTok += (t.total_tokens || 0);
@@ -1473,9 +1609,40 @@ function renderTeamView(){
     </div>
   </div>`;
 
+  const orgStatsList = flattenOrgTree(state.orgs).filter(o => !teamOrgSet || teamOrgSet.has(o.org_id)).map(o => {
+    const sub = orgDescendantSet(state.orgs, o.org_id);
+    const items = allInRangePairs.filter(x => x.t.org_id && sub.has(x.t.org_id));
+    const live = items.filter(x => x.s.status !== "cancelled" && x.t.status !== "cancelled");
+    const done = live.filter(x => x.t.status === "completed");
+    const fp = done.length ? Math.round((done.filter(x => !x.t.rework_count).length / done.length) * 100) : null;
+    const tok = items.reduce((a, x) => a + (x.t.total_tokens||0), 0);
+    const durs = items.map(x => x.t.ai_duration_ms||0).filter(v => v > 0);
+    const avgDur = durs.length ? Math.round(durs.reduce((a,b)=>a+b, 0) / durs.length) : 0;
+    return { o, total: items.length, active: live.filter(x => x.t.status==="active"||x.t.status==="blocked").length, done: done.length, fp, tok, avgDur };
+  });
+  const orgStatsHtml = (state.teamShowOrgStats && state.orgs.length > 0) ? `
+    <div class="card" style="padding:14px 16px">
+      <div class="sec-hdr" style="margin-bottom:10px">
+        <div><h2 class="sec-title">按组织统计对比</h2><p class="sec-sub">父组织自动汇总下级子组织数据；点击任意组织行快速筛选看板</p></div>
+        ${state.teamOrgId !== "all" ? `<button class="btn btn-sm" onclick="state.teamOrgId='all';renderTeamView()">查看全部组织</button>` : ""}
+      </div>
+      <div class="table-wrap"><table><thead><tr><th>组织名称</th><th class="num">成员数</th><th class="num">需求数</th><th class="num">进行中 / 已完成</th><th class="num">一次通过率</th><th class="num">累计 Token</th><th class="num">均 AI 耗时</th></tr></thead><tbody>
+        ${orgStatsList.map(r => `<tr style="cursor:pointer;${state.teamOrgId===r.o.org_id?'background:var(--pri-soft)':''}" onclick="state.teamOrgId='${esc(r.o.org_id)}';renderTeamView()">
+          <td><span style="padding-left:${r.o.depth*14}px;font-weight:${r.o.depth===0?700:600}">${r.o.depth?'└ ':''}${esc(r.o.name)}</span></td>
+          <td class="num tnum">${r.o.total_member_count||0}</td>
+          <td class="num tnum" style="font-weight:600">${r.total}</td>
+          <td class="num tnum">${r.active} / <span style="color:var(--ok)">${r.done}</span></td>
+          <td class="num tnum">${r.fp!==null ? r.fp+"%" : "-"}</td>
+          <td class="num mono tnum">${fmtTok(r.tok)}</td>
+          <td class="num tnum">${r.avgDur ? fmtDur(r.avgDur) : "-"}</td>
+        </tr>`).join("")}
+      </tbody></table></div>
+    </div>` : "";
+
   const toolbar = `<div class="toolbar">
     <div class="tb-left">
-      <input id="team-search" class="input" style="min-width:190px;max-width:260px;flex:1" value="${esc(state.teamSearch)}" placeholder="搜索需求标题、单号、仓库…" oninput="state.teamSearch=this.value;renderTeamViewKeepFocus()">
+      <input id="team-search" class="input" style="min-width:170px;max-width:240px;flex:1" value="${esc(state.teamSearch)}" placeholder="搜索需求标题、单号、仓库、组织…" oninput="state.teamSearch=this.value;renderTeamViewKeepFocus()">
+      ${state.orgs.length ? `<span class="sel-wrap"><select onchange="state.teamOrgId=this.value;renderTeamView()">${buildOrgOptionsHtml(state.teamOrgId, "全部组织")}</select></span>` : ""}
       <span class="sel-wrap"><select onchange="state.teamSide=this.value;renderTeamView()">
         <option value="all" ${state.teamSide==="all"?"selected":""}>全部端</option>
         <option value="backend" ${state.teamSide==="backend"?"selected":""}>仅后端</option>
@@ -1487,9 +1654,12 @@ function renderTeamView(){
       </select></span>
       <label class="chk" style="margin-left:4px"><input type="checkbox" ${state.showCancelledTeam?"checked":""} onchange="state.showCancelledTeam=this.checked;renderTeamView()"> 显示已作废</label>
     </div>
-    <div class="seg">
-      <button class="pill ${state.teamLayout==="kanban"?"active":""}" onclick="state.teamLayout='kanban';renderTeamView()">按阶段泳道</button>
-      <button class="pill ${state.teamLayout==="list"?"active":""}" onclick="state.teamLayout='list';renderTeamView()">按需求分组</button>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      ${state.orgs.length ? `<button class="btn btn-sm" onclick="state.teamShowOrgStats=!state.teamShowOrgStats;renderTeamView()">${state.teamShowOrgStats?"收起组织统计":"按组织统计"}</button>` : ""}
+      <div class="seg">
+        <button class="pill ${state.teamLayout==="kanban"?"active":""}" onclick="state.teamLayout='kanban';renderTeamView()">按阶段泳道</button>
+        <button class="pill ${state.teamLayout==="list"?"active":""}" onclick="state.teamLayout='list';renderTeamView()">按需求分组</button>
+      </div>
     </div>
     <div class="toolbar-sep"></div>
     <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
@@ -1558,7 +1728,7 @@ function renderTeamView(){
                 <span class="badge ${sm.cls}"><span class="dot" style="background:${sm.dot}"></span>${esc(sm.label)}</span>
                 ${t.contract_drift_pending ? `<span class="badge b-warn">接口待对齐</span>` : ""}
               </div>
-              <div class="kcard-meta tnum">${esc(srcText(s))}${t.ai_duration_ms>0 ? ` · AI ${fmtDur(t.ai_duration_ms)}` : ""}</div>
+              <div class="kcard-meta tnum">${esc(srcText(s))}${t.org_name && t.org_name!=="未分配组织" ? ` · ${esc(t.org_name)}` : ""}${t.ai_duration_ms>0 ? ` · AI ${fmtDur(t.ai_duration_ms)}` : ""}</div>
               <div class="kcard-foot">
                 <span style="display:inline-flex;align-items:center;gap:6px;min-width:0"><span class="kavatar">${esc(ownerName.slice(0,1))}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ownerName)}</span></span>
                 <span class="tnum" style="color:var(--fg);font-weight:600;flex-shrink:0">${fmtTok(t.total_tokens)} tok</span>
@@ -1570,11 +1740,11 @@ function renderTeamView(){
         </div>
       </div>`;
     }).join("");
-    $("view-team").innerHTML = `${kpiHtml}${toolbar}<div class="kanban">${html}</div>`;
+    $("view-team").innerHTML = `${kpiHtml}${toolbar}${orgStatsHtml}<div class="kanban">${html}</div>`;
     return;
   }
 
-  $("view-team").innerHTML = `${kpiHtml}${toolbar}` + (filteredStories.length ? filteredStories.map(({ story: s, tracks }) => {
+  $("view-team").innerHTML = `${kpiHtml}${toolbar}${orgStatsHtml}` + (filteredStories.length ? filteredStories.map(({ story: s, tracks }) => {
     const sTok = tracks.reduce((a, t) => a + (t.total_tokens||0), 0);
     const sDur = tracks.reduce((a, t) => a + (t.ai_duration_ms||0), 0);
     const multi = tracks.length > 1;
@@ -2756,6 +2926,7 @@ function setWindow(h){ state.sinceHours = h; document.querySelectorAll("[data-si
 function metricsQS(){
   const qs = [];
   if(state.sinceHours) qs.push("since_hours=" + encodeURIComponent(state.sinceHours));
+  if(state.metricsOrgId) qs.push("org_id=" + encodeURIComponent(state.metricsOrgId));
   if($("excl-cancel")?.checked) qs.push("exclude_cancelled=true");
   return qs.length ? ("?" + qs.join("&")) : "";
 }
@@ -2777,6 +2948,20 @@ function renderEfficiency(){
     { lbl: "Prompt 缓存命中率", val: fmtPct(d.cache_hit_rate), sub: "越高成本越低、首字越快" },
     { lbl: "规范人工豁免数", val: d.exempted_findings, sub: "用于反哺 Linter 误报规则" }
   ].map(k => `<div class="kpi"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val tnum">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join("");
+
+  const orgsSum = d.orgs_summary || [];
+  $("eff-orgs-table").innerHTML = orgsSum.length ? `<table><thead><tr><th>组织名称</th><th class="num">活跃人数</th><th class="num">总交付流</th><th class="num">进行中 / 已完成</th><th class="num">一次通过率</th><th class="num">总 Token</th><th class="num">缓存命中率</th><th class="num">均 AI 耗时</th></tr></thead><tbody>
+    ${orgsSum.map(o => `<tr style="cursor:pointer;${state.metricsOrgId===o.org_id?'background:var(--pri-soft)':''}" onclick="state.metricsOrgId=(state.metricsOrgId==='${esc(o.org_id)}'?'':'${esc(o.org_id)}');syncMetricsOrgSelect();loadMetricsOnly()">
+      <td><div style="font-weight:600">${esc(o.org_name)}</div><div style="color:var(--sub);font-size:11.5px">${esc(o.org_path)}</div></td>
+      <td class="num tnum">${o.active_members}</td>
+      <td class="num tnum" style="font-weight:600">${o.total_tracks}</td>
+      <td class="num tnum">${o.active_tracks} / <span style="color:var(--ok)">${o.completed_tracks}</span></td>
+      <td class="num tnum">${o.first_pass_rate!==null ? fmtPct(o.first_pass_rate) : "-"}</td>
+      <td class="num mono tnum">${fmtTok(o.total_tokens)}</td>
+      <td class="num tnum">${fmtPct(o.cache_hit_rate)}</td>
+      <td class="num tnum">${o.avg_ai_duration_ms ? fmtDur(o.avg_ai_duration_ms) : "-"}</td>
+    </tr>`).join("")}
+  </tbody></table>` : `<div class="empty">暂无组织效能数据</div>`;
 
   const models = d.models || [], maxTok = Math.max(...models.map(m => m.total_tokens), 1);
   $("chart-models").innerHTML = models.length ? models.map(m => `
@@ -2842,63 +3027,567 @@ function renderMonitor(){
   </tbody></table>` : `<div class="empty">无匹配异常记录</div>`;
 }
 
-/* ===== MEMBERS MANAGEMENT ===== */
-async function loadMembers(){
-  const r = await api("/api/v1/admin/users");
-  if(!r.ok){ $("users-table").innerHTML = `<div class="empty">${esc(r.message||"需要管理员权限")}</div>`; return; }
-  state.users = r.data || [];
-  $("users-table").innerHTML = `<table><thead><tr><th>账号 / 姓名</th><th>Key 前缀</th><th>确认权限</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody>
-    ${state.users.map(u => {
-      const isSelf = state.me && state.me.user_id === u.user_id;
-      const gates = new Set(u.allowed_gates||[]);
-      return `<tr>
-        <td><div class="mono" style="font-weight:600">${esc(u.username)}</div><div style="color:var(--sub)">${esc(u.display_name)}${isSelf?"（当前）":""}</div></td>
-        <td class="mono" style="color:var(--sub)">${esc(u.key_prefix)}...</td>
-        <td><div class="perm-checks">${ALL_GATES.map(([gk, gl]) => `<label><input type="checkbox" ${gates.has(gk)?"checked":""} data-change="toggle-gate" data-uid="${esc(u.user_id)}" data-gate="${esc(gk)}">${gl}</label>`).join("")}</div></td>
-        <td><span class="badge ${u.is_admin?"b-pri":""}">${u.is_admin?"管理员":"成员"}</span></td>
-        <td><span class="badge ${u.status==="active"?"b-ok":"b-err"}">${u.status==="active"?"正常":"停用"}</span></td>
-        <td style="white-space:nowrap;display:flex;gap:5px;flex-wrap:wrap">
-          <button class="btn btn-sm" data-act="reset-key" data-uid="${esc(u.user_id)}" data-uname="${esc(u.username)}">重置 Key</button>
-          ${isSelf ? "" : `<button class="btn btn-sm" data-act="toggle-admin" data-uid="${esc(u.user_id)}" data-next="${!u.is_admin}">${u.is_admin?"取消管理":"设为管理"}</button>`}
-          ${isSelf ? "" : `<button class="btn btn-sm ${u.status==="active"?"btn-err":""}" data-act="toggle-status" data-uid="${esc(u.user_id)}" data-next="${u.status==="active"?"disabled":"active"}">${u.status==="active"?"停用":"启用"}</button>`}
-        </td>
-      </tr>`;
-    }).join("")}
-  </tbody></table>`;
+function syncMetricsOrgSelect(){
+  const sel = $("metrics-org-sel");
+  if(!sel) return;
+  sel.innerHTML = buildOrgOptionsHtml(state.metricsOrgId || "", "__EMPTY__");
 }
-async function toggleUserGate(uid, gk, checked, cur){
-  const next = new Set(cur||[]);
-  if(checked) next.add(gk); else next.delete(gk);
-  await patchUser(uid, { allowed_gates: [...next] });
+
+/* ===== PERSONAL ACCOUNT & CLI CREDENTIALS MODAL ===== */
+function openAccountModal(forced=false){
+  const me = state.me || {};
+  openSysModal(
+    forced ? "首次登录请修改初始密码" : "账号安全与 CLI 访问凭据",
+    `
+      ${forced ? `<div class="callout warn" style="padding:10px 12px"><div class="callout-desc" style="margin:0">管理员要求你在首次登录后修改初始密码，修改完成后即可正常使用工作台。</div></div>` : ""}
+      <div style="display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--bd);border-radius:12px;background:var(--content)">
+        <div style="font-size:12px;font-weight:700">修改网页登录密码</div>
+        <div><label class="field-lbl">当前密码</label><input id="acc-old-pwd" type="password" class="input" style="width:100%" placeholder="请输入当前密码"></div>
+        <div><label class="field-lbl">新密码（至少 6 位）</label><input id="acc-new-pwd" type="password" class="input" style="width:100%" placeholder="请输入新密码"></div>
+        <div><label class="field-lbl">确认新密码</label><input id="acc-new-pwd2" type="password" class="input" style="width:100%" placeholder="请再次输入新密码"></div>
+        <div><button class="btn btn-pri" onclick="submitMyPassword(${forced?'true':'false'})">更新登录密码</button></div>
+      </div>
+      ${!forced ? `
+      <div style="display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--bd);border-radius:12px;background:var(--content)">
+        <div style="font-size:12px;font-weight:700">本机 Bridge / OpenCode CLI 访问 Key</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <span class="mono" style="color:var(--sub)">当前前缀：<b style="color:var(--fg)">${esc(me.key_prefix||"-")}…</b></span>
+          <button class="btn btn-sm" onclick="submitResetMyKey()">重新生成 CLI Key</button>
+        </div>
+        <div id="acc-new-key-box" class="hidden" style="padding:8px 10px;border-radius:8px;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <code id="acc-new-key-val" style="color:var(--fg);word-break:break-all"></code>
+          <button class="btn btn-sm" onclick="copyText($('acc-new-key-val').textContent).then(()=>toast('已复制 CLI Key','ok'))">复制</button>
+        </div>
+        <div style="font-size:12px;color:var(--sub)">配置在本机 <code>~/.spechub/config.json</code> 的 <code>personal_key</code> 字段中，与网页登录密码互不影响。</div>
+      </div>` : ""}
+    `,
+    forced ? "" : `<button class="btn" onclick="closeModal('sys-modal')">关闭</button>`,
+    forced
+  );
 }
-async function patchUser(uid, payload){
-  const r = await api(`/api/v1/admin/users/${uid}`, { method:"PATCH", body: JSON.stringify(payload) });
-  if(!r.ok){ toast("更新失败：" + r.message, "err"); loadMembers(); return; }
-  if(r.data && r.data.issued_key){
-    state.lastIssuedKey = r.data.issued_key;
-    $("issued-key-val").textContent = state.lastIssuedKey;
-    $("issued-box").classList.remove("hidden");
+async function submitMyPassword(forced=false){
+  const old_password = $("acc-old-pwd")?.value || "";
+  const p1 = $("acc-new-pwd")?.value || "";
+  const p2 = $("acc-new-pwd2")?.value || "";
+  if(p1.length < 6){ toast("新密码至少 6 位", "err"); return; }
+  if(p1 !== p2){ toast("两次输入的新密码不一致", "err"); return; }
+  const r = await api("/api/v1/me/password", { method: "POST", body: JSON.stringify({ old_password, new_password: p1 }) });
+  if(!r.ok){ toast("修改失败：" + r.message, "err"); return; }
+  toast("登录密码已更新", "ok");
+  state.modalLocked = false;
+  closeModal("sys-modal");
+  refreshAll(false);
+}
+async function submitResetMyKey(){
+  if(!confirm("确认重新生成你的 CLI 访问 Key 吗？旧 Key 将立即失效，需更新本机 ~/.spechub/config.json。")) return;
+  const r = await api("/api/v1/me/reset-key", { method: "POST" });
+  if(!r.ok){ toast("重置失败：" + r.message, "err"); return; }
+  $("acc-new-key-val").textContent = r.data.issued_key;
+  $("acc-new-key-box").classList.remove("hidden");
+  toast("已生成新的 CLI 访问 Key，请立即复制保存", "ok");
+  refreshAll(false);
+}
+
+/* ===== SYSTEM MANAGEMENT 1: ORGANIZATIONS TREE ===== */
+async function loadOrgsPage(){
+  const [oRes, uRes] = await Promise.all([api("/api/v1/admin/orgs"), api("/api/v1/admin/users")]);
+  if(!oRes.ok){ $("view-orgs").innerHTML = `<div class="card"><div class="empty">${esc(oRes.message||"需要组织架构管理权限")}</div></div>`; return; }
+  state.orgs = oRes.data || [];
+  if(uRes.ok) state.users = uRes.data || [];
+  if(!state.selectedOrgId || !state.orgs.some(o => o.org_id === state.selectedOrgId)){
+    state.selectedOrgId = state.orgs[0] ? state.orgs[0].org_id : null;
   }
-  toast("成员信息已更新", "ok"); loadMembers();
+  renderOrgsPage();
 }
-async function resetUserKey(uid, uname){
-  if(!confirm(`确认重置 ${uname} 的个人 Key 吗？旧 Key 将立即失效。`)) return;
-  await patchUser(uid, { reset_key: true });
+function renderOrgsPage(){
+  const flat = flattenOrgTree(state.orgs);
+  const sel = state.orgs.find(o => o.org_id === state.selectedOrgId) || state.orgs[0];
+  if(!sel){
+    $("view-orgs").innerHTML = `<div class="card"><div class="sec-hdr"><div><h2 class="sec-title">组织架构</h2></div><button class="btn btn-pri" onclick="openOrgModal(null)">+ 新建组织</button></div><div class="empty">暂无组织数据</div></div>`;
+    return;
+  }
+  state.selectedOrgId = sel.org_id;
+  const subIds = state.orgIncludeChildren ? orgDescendantSet(state.orgs, sel.org_id) : new Set([sel.org_id]);
+  const orgMembers = state.users.filter(u => u.org_id && subIds.has(u.org_id));
+  const parentOrg = sel.parent_id ? state.orgs.find(o => o.org_id === sel.parent_id) : null;
+  const childCount = state.orgs.filter(o => o.parent_id === sel.org_id).length;
+
+  $("view-orgs").innerHTML = `
+    <div class="two-col" style="align-items:start">
+      <div class="card span-4" style="padding:14px">
+        <div class="sec-hdr" style="margin-bottom:10px">
+          <div><h2 class="sec-title">多级组织树</h2><p class="sec-sub">数字为含下级汇总人数</p></div>
+          <button class="btn btn-sm btn-pri" onclick="openOrgModal(null)">+ 新建</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:4px">
+          ${flat.map(o => {
+            const act = o.org_id === sel.org_id;
+            return `<button type="button" class="art-item ${act?'active':''}" style="flex-direction:row;align-items:center;justify-content:space-between;padding:8px 10px;margin-left:${o.depth*14}px" onclick="state.selectedOrgId='${esc(o.org_id)}';renderOrgsPage()">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:${act?700:500}">${o.depth?'└ ':''}${esc(o.name)}</span>
+              <span class="badge tnum">${o.total_member_count||0}</span>
+            </button>`;
+          }).join("")}
+        </div>
+      </div>
+      <div class="span-8" style="display:flex;flex-direction:column;gap:14px">
+        <div class="card">
+          <div class="sec-hdr">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <h2 class="sec-title" style="font-size:16px">${esc(sel.name)}</h2>
+                <span class="badge mono">${esc(sel.org_code)}</span>
+                <span class="badge ${sel.status==='active'?'b-ok':'b-err'}">${sel.status==='active'?'正常':'已停用'}</span>
+              </div>
+              <p class="sec-sub">层级路径：${esc(sel.path || sel.name)}</p>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" onclick="openOrgModal(null, '${esc(sel.org_id)}')">+ 添加子组织</button>
+              <button class="btn btn-sm" onclick="openOrgModal('${esc(sel.org_id)}')">编辑</button>
+              <button class="btn btn-sm btn-err" onclick="deleteOrg('${esc(sel.org_id)}','${esc(sel.name)}')">删除</button>
+            </div>
+          </div>
+          <div class="kpi-4">
+            <div class="kpi"><div class="kpi-lbl">上级组织</div><div class="kpi-val" style="font-size:14px">${esc(parentOrg ? parentOrg.name : "顶层组织")}</div></div>
+            <div class="kpi"><div class="kpi-lbl">组织负责人</div><div class="kpi-val" style="font-size:14px">${esc(sel.leader_name || "未指定")}</div></div>
+            <div class="kpi"><div class="kpi-lbl">直属子组织</div><div class="kpi-val tnum" style="font-size:18px">${childCount}</div></div>
+            <div class="kpi"><div class="kpi-lbl">汇总成员</div><div class="kpi-val tnum" style="font-size:18px">${sel.total_member_count||0} 人</div></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="sec-hdr">
+            <div><h2 class="sec-title">组织成员（${orgMembers.length} 人）</h2></div>
+            <label class="chk"><input type="checkbox" ${state.orgIncludeChildren?'checked':''} onchange="state.orgIncludeChildren=this.checked;renderOrgsPage()"> 包含下级子组织成员</label>
+          </div>
+          <div class="table-wrap">${orgMembers.length ? `<table><thead><tr><th>成员 / 账号</th><th>所属组织</th><th>关联角色</th><th>状态</th></tr></thead><tbody>
+            ${orgMembers.map(u => `<tr>
+              <td><b>${esc(u.display_name)}</b> <span class="mono" style="color:var(--sub)">${esc(u.username)}</span></td>
+              <td style="color:var(--sub)">${esc(u.org_name)}</td>
+              <td><span class="badge">${esc(u.role_name)}</span></td>
+              <td><span class="badge ${u.status==='active'?'b-ok':'b-err'}">${u.status==='active'?'正常':'已停用'}</span></td>
+            </tr>`).join("")}
+          </tbody></table>` : `<div class="empty">当前组织暂无成员</div>`}</div>
+        </div>
+      </div>
+    </div>`;
 }
-async function issueUserKey(){
-  const username = $("new-uname").value.trim(), display_name = $("new-dname").value.trim(), is_admin = $("new-is-admin").checked;
-  if(!username || !display_name){ toast("请填写账号和姓名", "err"); return; }
-  const r = await api("/api/v1/admin/users", { method:"POST", body: JSON.stringify({ username, display_name, is_admin }) });
-  if(!r.ok){ toast("颁发失败：" + r.message, "err"); return; }
-  state.lastIssuedKey = r.data.issued_key;
-  $("issued-key-val").textContent = state.lastIssuedKey;
-  $("issued-box").classList.remove("hidden");
-  $("new-uname").value = ""; $("new-dname").value = ""; $("new-is-admin").checked = false;
-  toast("已颁发新成员 Key", "ok"); loadMembers();
+function openOrgModal(orgId, defaultParentId=null){
+  const o = orgId ? state.orgs.find(x => x.org_id === orgId) : null;
+  const pid = o ? (o.parent_id || "") : (defaultParentId || "");
+  const leaderId = o ? (o.leader_user_id || "") : "";
+  openSysModal(
+    o ? `编辑组织 · ${o.name}` : "新建组织",
+    `
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div><label class="field-lbl">组织编码 *</label><input id="mo-code" class="input mono" style="width:100%" value="${esc(o?.org_code||"")}" ${o?"disabled":""} placeholder="如 sh-born"></div>
+        <div><label class="field-lbl">组织名称 *</label><input id="mo-name" class="input" style="width:100%" value="${esc(o?.name||"")}" placeholder="如 上海一件事组"></div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div><label class="field-lbl">上级组织</label><select id="mo-parent" class="input" style="width:100%">
+          <option value="">无（作为顶层组织）</option>
+          ${buildOrgOptionsHtml(pid, "", o ? o.org_id : null)}
+        </select></div>
+        <div><label class="field-lbl">组织负责人</label><select id="mo-leader" class="input" style="width:100%">
+          <option value="">未指定</option>
+          ${state.users.map(u => `<option value="${esc(u.user_id)}" ${leaderId===u.user_id?'selected':''}>${esc(u.display_name)} (${esc(u.username)})</option>`).join("")}
+        </select></div>
+      </div>
+      ${o ? `<div><label class="field-lbl">状态</label><select id="mo-status" class="input" style="width:100%">
+        <option value="active" ${o.status==='active'?'selected':''}>正常</option>
+        <option value="disabled" ${o.status==='disabled'?'selected':''}>停用</option>
+      </select></div>` : ""}
+    `,
+    `<button class="btn" onclick="closeModal('sys-modal')">取消</button><button class="btn btn-pri" onclick="submitOrgModal('${esc(orgId||"")}')">保存</button>`
+  );
 }
-function copyIssuedKey(){
-  if(!state.lastIssuedKey) return;
-  navigator.clipboard?.writeText(state.lastIssuedKey).then(() => toast("已复制到剪贴板", "ok")).catch(() => toast("请手动选中复制"));
+async function submitOrgModal(orgId){
+  const name = $("mo-name")?.value.trim() || "";
+  const code = $("mo-code")?.value.trim() || "";
+  const parent_id = $("mo-parent")?.value || null;
+  const leader_user_id = $("mo-leader")?.value || null;
+  if(!name || (!orgId && !code)){ toast("请填写组织编码和名称", "err"); return; }
+  let r;
+  if(orgId){
+    const body = { name, status: $("mo-status")?.value || "active" };
+    if(parent_id) body.parent_id = parent_id; else body.clear_parent = true;
+    if(leader_user_id) body.leader_user_id = leader_user_id; else body.clear_leader = true;
+    r = await api(`/api/v1/admin/orgs/${orgId}`, { method: "PATCH", body: JSON.stringify(body) });
+  } else {
+    r = await api("/api/v1/admin/orgs", { method: "POST", body: JSON.stringify({ org_code: code, name, parent_id, leader_user_id }) });
+  }
+  if(!r.ok){ toast("保存失败：" + r.message, "err"); return; }
+  if(!orgId && r.data && r.data.org_id) state.selectedOrgId = r.data.org_id;
+  closeModal("sys-modal");
+  toast("组织配置已保存", "ok");
+  await loadOrgsPage();
+  syncMetricsOrgSelect();
+}
+async function deleteOrg(orgId, name){
+  if(!confirm(`确认删除组织「${name}」吗？仅允许删除无子组织、无成员、无历史需求的空组织。`)) return;
+  const r = await api(`/api/v1/admin/orgs/${orgId}`, { method: "DELETE" });
+  if(!r.ok){ toast("删除失败：" + r.message, "err"); return; }
+  toast("组织已删除", "ok");
+  state.selectedOrgId = null;
+  await loadOrgsPage();
+}
+
+/* ===== SYSTEM MANAGEMENT 2: ROLES & PERMISSIONS (RBAC) ===== */
+async function loadRolesPage(){
+  const [rRes, pRes] = await Promise.all([api("/api/v1/admin/roles"), api("/api/v1/admin/permissions")]);
+  if(!rRes.ok){ $("view-roles").innerHTML = `<div class="card"><div class="empty">${esc(rRes.message||"需要角色权限管理权限")}</div></div>`; return; }
+  state.roles = rRes.data || [];
+  if(pRes.ok) state.permissionsCatalog = pRes.data || [];
+  if(!state.selectedRoleId || !state.roles.some(r => r.role_id === state.selectedRoleId)){
+    state.selectedRoleId = state.roles[0] ? state.roles[0].role_id : null;
+  }
+  syncRoleDraftFromSelected();
+  renderRolesPage();
+}
+function syncRoleDraftFromSelected(){
+  const sel = state.roles.find(r => r.role_id === state.selectedRoleId) || state.roles[0];
+  if(!sel) return;
+  state.selectedRoleId = sel.role_id;
+  state.roleDraftPerms = new Set(sel.permissions || []);
+  state.roleDraftScope = sel.data_scope || "org_and_children";
+}
+function renderRolesPage(){
+  const sel = state.roles.find(r => r.role_id === state.selectedRoleId) || state.roles[0];
+  if(!sel){ $("view-roles").innerHTML = `<div class="card"><div class="empty">暂无角色数据</div></div>`; return; }
+  const groups = {};
+  state.permissionsCatalog.forEach(p => { (groups[p.group] = groups[p.group] || []).push(p); });
+  const isSuper = sel.role_code === "admin";
+
+  $("view-roles").innerHTML = `
+    <div class="two-col" style="align-items:start">
+      <div class="card span-4" style="padding:14px">
+        <div class="sec-hdr" style="margin-bottom:10px">
+          <div><h2 class="sec-title">角色列表</h2><p class="sec-sub">内置 4 角色 + 自定义角色</p></div>
+          <button class="btn btn-sm btn-pri" onclick="openNewRoleModal()">+ 新建角色</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          ${state.roles.map(r => {
+            const act = r.role_id === sel.role_id;
+            return `<button type="button" class="art-item ${act?'active':''}" onclick="state.selectedRoleId='${esc(r.role_id)}';syncRoleDraftFromSelected();renderRolesPage()">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                <span style="font-weight:700">${esc(r.name)}</span>
+                <span class="badge tnum">${r.member_count||0} 人</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--sub)">
+                <span class="mono">${esc(r.role_code)}</span>
+                ${r.is_system ? `<span class="badge badge-sq">内置</span>` : ""}
+                <span>· ${esc(DATA_SCOPE_LABELS[r.data_scope]||r.data_scope)}</span>
+              </div>
+            </button>`;
+          }).join("")}
+        </div>
+      </div>
+      <div class="card span-8" style="display:flex;flex-direction:column;gap:16px">
+        <div class="sec-hdr" style="padding-bottom:12px;border-bottom:1px solid var(--bd-soft)">
+          <div style="flex:1;min-width:0">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <h2 class="sec-title" style="font-size:16px">${esc(sel.name)}</h2>
+              <span class="badge mono">${esc(sel.role_code)}</span>
+              <span class="badge">关联 ${sel.member_count||0} 名成员</span>
+            </div>
+            <p class="sec-sub">${esc(sel.description || "成员关联角色，角色关联权限；日常 4 个研发流程确认默认对所有参与研发流程的成员开放")}</p>
+          </div>
+          <div style="display:flex;gap:8px">
+            ${!sel.is_system ? `<button class="btn btn-sm btn-err" onclick="deleteRole('${esc(sel.role_id)}','${esc(sel.name)}')">删除角色</button>` : ""}
+            <button class="btn btn-pri" onclick="saveRoleConfig()">保存权限配置</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 2fr;gap:10px">
+          <div><label class="field-lbl">角色名称</label><input id="role-edit-name" class="input" style="width:100%" value="${esc(sel.name)}"></div>
+          <div><label class="field-lbl">角色说明</label><input id="role-edit-desc" class="input" style="width:100%" value="${esc(sel.description||"")}"></div>
+        </div>
+        <div>
+          <div style="font-size:12px;font-weight:700;margin-bottom:8px">数据可见范围（团队看板、效能度量、协同管理范围）</div>
+          <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
+            ${[["all","全部组织","可查看全团队所有组织的数据"],["org_and_children","本组织及下级","仅看所属组织及其全部子组织"],["self","仅本人","仅查看与操作本人负责的需求"]].map(([val,lbl,desc]) => `
+              <label style="padding:10px 12px;border-radius:10px;border:1px solid ${state.roleDraftScope===val?'var(--pri)':'var(--bd)'};background:${state.roleDraftScope===val?'var(--pri-soft)':'var(--content)'};cursor:pointer;display:flex;gap:8px;align-items:flex-start">
+                <input type="radio" name="role-dscope" value="${val}" ${state.roleDraftScope===val?'checked':''} ${isSuper && val!=='all'?'disabled':''} onchange="state.roleDraftScope='${val}';renderRolesPage()" style="margin-top:2px">
+                <div><div style="font-weight:600;font-size:12px">${lbl}</div><div style="font-size:11.5px;color:var(--sub);margin-top:2px">${desc}</div></div>
+              </label>
+            `).join("")}
+          </div>
+        </div>
+        ${Object.entries(groups).map(([grpName, items]) => `
+          <div>
+            <div style="font-size:12px;font-weight:700;margin-bottom:8px">${esc(grpName)}</div>
+            <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+              ${items.map(it => {
+                const chk = state.roleDraftPerms && state.roleDraftPerms.has(it.code);
+                const locked = isSuper && (it.code === "admin:roles" || it.code === "admin:users");
+                return `<label style="padding:10px 12px;border-radius:10px;border:1px solid ${chk?'var(--pri)':'var(--bd)'};background:${chk?'var(--pri-soft)':'var(--content)'};cursor:pointer;display:flex;gap:8px;align-items:flex-start">
+                  <input type="checkbox" ${chk?'checked':''} ${locked?'disabled':''} onchange="toggleRoleDraftPerm('${esc(it.code)}', this.checked)" style="margin-top:2px">
+                  <div><div style="font-weight:600;font-size:12px">${esc(it.label)}</div><div style="font-size:11.5px;color:var(--sub);margin-top:2px">${esc(it.description)}</div></div>
+                </label>`;
+              }).join("")}
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    </div>`;
+}
+function toggleRoleDraftPerm(code, checked){
+  if(!state.roleDraftPerms) state.roleDraftPerms = new Set();
+  if(checked) state.roleDraftPerms.add(code); else state.roleDraftPerms.delete(code);
+  renderRolesPage();
+}
+async function saveRoleConfig(){
+  const sel = state.roles.find(r => r.role_id === state.selectedRoleId);
+  if(!sel) return;
+  const name = $("role-edit-name")?.value.trim() || sel.name;
+  const description = $("role-edit-desc")?.value.trim() || "";
+  const r = await api(`/api/v1/admin/roles/${sel.role_id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ name, description, data_scope: state.roleDraftScope, permissions: [...(state.roleDraftPerms||[])] })
+  });
+  if(!r.ok){ toast("保存失败：" + r.message, "err"); return; }
+  toast(`角色「${name}」权限已更新并立即生效`, "ok");
+  await loadRolesPage();
+  refreshAll(false);
+}
+function openNewRoleModal(){
+  openSysModal(
+    "新建自定义角色",
+    `
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div><label class="field-lbl">角色编码 *</label><input id="nr-code" class="input mono" style="width:100%" placeholder="如 qa_viewer"></div>
+        <div><label class="field-lbl">角色名称 *</label><input id="nr-name" class="input" style="width:100%" placeholder="如 质量审计"></div>
+      </div>
+      <div><label class="field-lbl">角色说明</label><input id="nr-desc" class="input" style="width:100%" placeholder="简述职责定位"></div>
+      <div><label class="field-lbl">默认数据可见范围</label><select id="nr-scope" class="input" style="width:100%">
+        <option value="org_and_children">本组织及下级</option>
+        <option value="all">全部组织</option>
+        <option value="self">仅本人</option>
+      </select></div>
+    `,
+    `<button class="btn" onclick="closeModal('sys-modal')">取消</button><button class="btn btn-pri" onclick="submitNewRole()">创建并配置权限</button>`
+  );
+}
+async function submitNewRole(){
+  const role_code = $("nr-code")?.value.trim() || "";
+  const name = $("nr-name")?.value.trim() || "";
+  const description = $("nr-desc")?.value.trim() || "";
+  const data_scope = $("nr-scope")?.value || "org_and_children";
+  if(!role_code || !name){ toast("请填写角色编码和名称", "err"); return; }
+  const r = await api("/api/v1/admin/roles", { method: "POST", body: JSON.stringify({ role_code, name, description, data_scope, permissions: ["workflow:participate"] }) });
+  if(!r.ok){ toast("创建失败：" + r.message, "err"); return; }
+  state.selectedRoleId = r.data.role_id;
+  closeModal("sys-modal");
+  toast("已新建角色，请在右侧微调权限后保存", "ok");
+  await loadRolesPage();
+}
+async function deleteRole(roleId, name){
+  if(!confirm(`确认删除自定义角色「${name}」吗？`)) return;
+  const r = await api(`/api/v1/admin/roles/${roleId}`, { method: "DELETE" });
+  if(!r.ok){ toast("删除失败：" + r.message, "err"); return; }
+  toast("角色已删除", "ok");
+  state.selectedRoleId = null;
+  await loadRolesPage();
+}
+
+/* ===== SYSTEM MANAGEMENT 3: MEMBERS MANAGEMENT (REFACTORED) ===== */
+async function loadMembers(){
+  const [uRes, oRes, rRes] = await Promise.all([
+    api("/api/v1/admin/users"),
+    api("/api/v1/orgs"),
+    api("/api/v1/admin/roles")
+  ]);
+  if(!uRes.ok){ $("view-members").innerHTML = `<div class="card"><div class="empty">${esc(uRes.message||"需要成员管理权限")}</div></div>`; return; }
+  state.users = uRes.data || [];
+  if(oRes.ok) state.orgs = oRes.data || [];
+  if(rRes.ok) state.roles = rRes.data || [];
+  renderMembersPage();
+}
+function renderMembersPage(){
+  const kw = state.memberSearch.trim().toLowerCase();
+  const orgSet = (state.memberOrgFilter && state.memberOrgFilter !== "all") ? orgDescendantSet(state.orgs, state.memberOrgFilter) : null;
+  const filtered = state.users.filter(u => {
+    if(kw && !u.username.toLowerCase().includes(kw) && !u.display_name.toLowerCase().includes(kw)) return false;
+    if(orgSet && (!u.org_id || !orgSet.has(u.org_id))) return false;
+    if(state.memberRoleFilter !== "all" && u.role_id !== state.memberRoleFilter) return false;
+    if(state.memberStatusFilter !== "all" && u.status !== state.memberStatusFilter) return false;
+    return true;
+  });
+
+  $("view-members").innerHTML = `
+    <div class="toolbar">
+      <div class="tb-left">
+        <input id="mem-search" class="input" style="min-width:170px;max-width:240px;flex:1" value="${esc(state.memberSearch)}" placeholder="搜索姓名或登录账号…" oninput="state.memberSearch=this.value;renderMembersKeepFocus()">
+        <span class="sel-wrap"><select onchange="state.memberOrgFilter=this.value;renderMembersPage()">${buildOrgOptionsHtml(state.memberOrgFilter, "全部组织")}</select></span>
+        <span class="sel-wrap"><select onchange="state.memberRoleFilter=this.value;renderMembersPage()">
+          <option value="all" ${state.memberRoleFilter==="all"?"selected":""}>全部角色</option>
+          ${state.roles.map(r => `<option value="${esc(r.role_id)}" ${state.memberRoleFilter===r.role_id?"selected":""}>${esc(r.name)}</option>`).join("")}
+        </select></span>
+        <span class="sel-wrap"><select onchange="state.memberStatusFilter=this.value;renderMembersPage()">
+          <option value="all" ${state.memberStatusFilter==="all"?"selected":""}>全部状态</option>
+          <option value="active" ${state.memberStatusFilter==="active"?"selected":""}>仅正常</option>
+          <option value="disabled" ${state.memberStatusFilter==="disabled"?"selected":""}>仅停用</option>
+        </select></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <span class="tnum" style="font-size:12px;color:var(--sub)">共 ${filtered.length} / ${state.users.length} 人</span>
+        <button class="btn btn-pri" onclick="openMemberModal(null)">+ 新建成员</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="table-wrap">${filtered.length ? `<table><thead><tr><th>成员 / 账号</th><th>所属组织</th><th>关联角色</th><th>CLI Key</th><th>最近登录</th><th>状态</th><th style="text-align:right">操作</th></tr></thead><tbody>
+        ${filtered.map(u => {
+          const isSelf = state.me && state.me.user_id === u.user_id;
+          return `<tr>
+            <td>
+              <div style="display:flex;align-items:center;gap:8px">
+                <span class="kavatar">${esc((u.display_name||u.username||"?").slice(0,1))}</span>
+                <div>
+                  <div style="font-weight:600;display:flex;align-items:center;gap:6px">
+                    <span>${esc(u.display_name)}${isSelf?"（当前）":""}</span>
+                    ${u.must_change_password ? `<span class="badge b-warn">待首登改密</span>` : ""}
+                  </div>
+                  <div class="mono" style="color:var(--sub)">${esc(u.username)}</div>
+                </div>
+              </div>
+            </td>
+            <td>
+              <div style="font-weight:500">${esc(u.org_name||"未分配")}</div>
+              <div style="color:var(--sub);font-size:11.5px">${esc(u.org_path||"")}</div>
+            </td>
+            <td>
+              <span class="badge ${u.role_code==='admin'?'b-pri':''}">${esc(u.role_name||"未分配")}</span>
+              <div style="color:var(--sub);font-size:11.5px;margin-top:2px">${esc(DATA_SCOPE_LABELS[u.data_scope]||u.data_scope)}</div>
+            </td>
+            <td class="mono" style="color:var(--sub)">${esc(u.key_prefix)}…</td>
+            <td class="tnum" style="color:var(--sub);white-space:nowrap">${u.last_login_at ? fmtShortTs(u.last_login_at) : "从未登录"}</td>
+            <td><span class="badge ${u.status==='active'?'b-ok':'b-err'}">${u.status==='active'?'正常':'停用'}</span></td>
+            <td style="text-align:right;white-space:nowrap">
+              <div style="display:inline-flex;gap:6px">
+                <button class="btn btn-sm" onclick="openMemberModal('${esc(u.user_id)}')">编辑</button>
+                <button class="btn btn-sm" onclick="openResetCredModal('${esc(u.user_id)}')">重置凭据</button>
+                ${isSelf ? "" : `<button class="btn btn-sm ${u.status==='active'?'btn-err':''}" onclick="toggleMemberStatus('${esc(u.user_id)}','${u.status==='active'?'disabled':'active'}')">${u.status==='active'?'停用':'启用'}</button>`}
+              </div>
+            </td>
+          </tr>`;
+        }).join("")}
+      </tbody></table>` : `<div class="empty">没有符合筛选条件的成员</div>`}</div>
+    </div>`;
+}
+function renderMembersKeepFocus(){
+  renderMembersPage();
+  const el = $("mem-search");
+  if(el){ el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+}
+function rolePreviewHtml(roleId){
+  const r = state.roles.find(x => x.role_id === roleId);
+  if(!r) return "";
+  return `<div style="padding:10px 12px;border-radius:10px;background:var(--content);border:1px solid var(--bd-soft);font-size:12px">
+    <div><b>${esc(r.name)}</b> · 数据范围：<code>${esc(DATA_SCOPE_LABELS[r.data_scope]||r.data_scope)}</code></div>
+    <div style="color:var(--sub);margin-top:4px">${esc(r.description || "权限由所选角色统一控制")}</div>
+  </div>`;
+}
+function openMemberModal(uid){
+  const u = uid ? state.users.find(x => x.user_id === uid) : null;
+  const defOrg = u ? (u.org_id || "") : (state.orgs[0] ? state.orgs[0].org_id : "");
+  const defRoleObj = state.roles.find(r => r.role_code === "member") || state.roles[0];
+  const defRole = u ? (u.role_id || "") : (defRoleObj ? defRoleObj.role_id : "");
+  openSysModal(
+    u ? `编辑成员 · ${u.display_name}` : "新建团队成员",
+    `
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div><label class="field-lbl">登录账号 *</label><input id="mm-uname" class="input mono" style="width:100%" value="${esc(u?.username||"")}" ${u?"disabled":""} placeholder="如 zhangsan"></div>
+        <div><label class="field-lbl">显示姓名 *</label><input id="mm-dname" class="input" style="width:100%" value="${esc(u?.display_name||"")}" placeholder="如 张三"></div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div><label class="field-lbl">所属组织 *</label><select id="mm-org" class="input" style="width:100%">${buildOrgOptionsHtml(defOrg)}</select></div>
+        <div><label class="field-lbl">关联角色 *</label><select id="mm-role" class="input" style="width:100%" onchange="$('mm-role-prev').innerHTML=rolePreviewHtml(this.value)">
+          ${state.roles.map(r => `<option value="${esc(r.role_id)}" ${defRole===r.role_id?'selected':''}>${esc(r.name)}</option>`).join("")}
+        </select></div>
+      </div>
+      <div id="mm-role-prev">${rolePreviewHtml(defRole)}</div>
+      ${!u ? `
+        <div style="border-top:1px solid var(--bd-soft);padding-top:10px;display:flex;flex-direction:column;gap:8px">
+          <div><label class="field-lbl">初始登录密码（留空则自动生成强密码）</label><input id="mm-pwd" class="input mono" style="width:100%" placeholder="至少 6 位，或留空自动生成"></div>
+          <label class="chk"><input id="mm-must-chg" type="checkbox" checked> 要求成员首次登录时修改初始密码</label>
+        </div>` : ""}
+    `,
+    `<button class="btn" onclick="closeModal('sys-modal')">取消</button><button class="btn btn-pri" onclick="submitMemberModal('${esc(uid||"")}')">${u?"保存修改":"创建并生成凭据"}</button>`
+  );
+}
+async function submitMemberModal(uid){
+  const username = $("mm-uname")?.value.trim() || "";
+  const display_name = $("mm-dname")?.value.trim() || "";
+  const org_id = $("mm-org")?.value || null;
+  const role_id = $("mm-role")?.value || null;
+  if(!display_name || (!uid && !username)){ toast("请填写账号和姓名", "err"); return; }
+  if(uid){
+    const r = await api(`/api/v1/admin/users/${uid}`, { method: "PATCH", body: JSON.stringify({ display_name, org_id, role_id }) });
+    if(!r.ok){ toast("更新失败：" + r.message, "err"); return; }
+    closeModal("sys-modal");
+    toast("成员信息已更新", "ok");
+    await loadMembers();
+  } else {
+    const password = $("mm-pwd")?.value.trim() || null;
+    const must_change_password = !!$("mm-must-chg")?.checked;
+    const r = await api("/api/v1/admin/users", { method: "POST", body: JSON.stringify({ username, display_name, org_id, role_id, password, must_change_password }) });
+    if(!r.ok){ toast("创建失败：" + r.message, "err"); return; }
+    await loadMembers();
+    showOneTimeCredsModal(`成员「${r.data.display_name}」已创建`, r.data.username, r.data.initial_password, r.data.issued_key);
+  }
+}
+function showOneTimeCredsModal(title, username, password, cliKey){
+  openSysModal(
+    title,
+    `
+      <div class="callout warn" style="padding:10px 12px"><div class="callout-desc" style="margin:0">以下明文凭据<b>仅展示这一次</b>，请复制发给对应成员。</div></div>
+      ${password ? `<div><div class="field-lbl">网页登录账号与密码</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 11px;border-radius:9px;background:var(--content);border:1px solid var(--bd)">
+          <code class="mono" style="border:none;background:none;padding:0">账号：${esc(username)}　密码：${esc(password)}</code>
+          <button class="btn btn-sm" onclick="copyText('账号：${esc(username)}\\n密码：${esc(password)}').then(()=>toast('已复制账号密码','ok'))">复制</button>
+        </div></div>` : ""}
+      ${cliKey ? `<div><div class="field-lbl">OpenCode / Bridge CLI 个人访问 Key</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 11px;border-radius:9px;background:var(--content);border:1px solid var(--bd)">
+          <code class="mono" style="border:none;background:none;padding:0;word-break:break-all">${esc(cliKey)}</code>
+          <button class="btn btn-sm" onclick="copyText('${esc(cliKey)}').then(()=>toast('已复制 CLI Key','ok'))">复制</button>
+        </div></div>` : ""}
+    `,
+    `<button class="btn btn-pri" onclick="closeModal('sys-modal')">我已保存</button>`
+  );
+}
+function openResetCredModal(uid){
+  const u = state.users.find(x => x.user_id === uid);
+  if(!u) return;
+  openSysModal(
+    `重置凭据 · ${u.display_name} (${u.username})`,
+    `
+      <div style="padding:12px;border-radius:10px;border:1px solid var(--bd);background:var(--content);display:flex;justify-content:space-between;align-items:center;gap:12px">
+        <div><div style="font-weight:600;font-size:12.5px">重置网页登录密码</div><div style="font-size:12px;color:var(--sub);margin-top:2px">生成临时密码并立即吊销其现有网页登录会话，不影响 CLI Key</div></div>
+        <button class="btn btn-sm" onclick="doAdminResetCred('${esc(uid)}','pwd')">重置密码</button>
+      </div>
+      <div style="padding:12px;border-radius:10px;border:1px solid var(--bd);background:var(--content);display:flex;justify-content:space-between;align-items:center;gap:12px">
+        <div><div style="font-weight:600;font-size:12.5px">重置 CLI 个人访问 Key</div><div style="font-size:12px;color:var(--sub);margin-top:2px">旧 sh_ Key 立即失效，成员需更新本机 config.json，不影响网页登录</div></div>
+        <button class="btn btn-sm" onclick="doAdminResetCred('${esc(uid)}','key')">重置 Key</button>
+      </div>
+    `,
+    `<button class="btn" onclick="closeModal('sys-modal')">关闭</button>`
+  );
+}
+async function doAdminResetCred(uid, kind){
+  const u = state.users.find(x => x.user_id === uid);
+  const body = kind === "pwd" ? { reset_password: true, must_change_password: true } : { reset_key: true };
+  const r = await api(`/api/v1/admin/users/${uid}`, { method: "PATCH", body: JSON.stringify(body) });
+  if(!r.ok){ toast("重置失败：" + r.message, "err"); return; }
+  await loadMembers();
+  showOneTimeCredsModal(
+    kind === "pwd" ? `已重置 ${u?.display_name||""} 的登录密码` : `已重置 ${u?.display_name||""} 的 CLI Key`,
+    u?.username || "",
+    r.data.temp_password || null,
+    r.data.issued_key || null
+  );
+}
+async function toggleMemberStatus(uid, nextStatus){
+  const r = await api(`/api/v1/admin/users/${uid}`, { method: "PATCH", body: JSON.stringify({ status: nextStatus }) });
+  if(!r.ok){ toast("操作失败：" + r.message, "err"); return; }
+  toast(nextStatus === "active" ? "已启用该成员账号" : "已停用该成员并吊销会话", "ok");
+  await loadMembers();
 }
 
 /* ===== PLATFORM SETTINGS ===== */
@@ -2911,7 +3600,7 @@ async function loadSettings(){
       `<span class="badge b-pri">数据库：${esc(s.db_engine)}</span>`,
       `<span class="badge ${s.auth_mode==="off"?"b-warn":"b-ok"}">认证模式：${esc(s.auth_mode)}</span>`,
       `<span class="badge">熔断阈值：连续失败 ${s.max_consecutive_failures} 次</span>`,
-      `<span class="badge tnum">${s.story_count} Story / ${s.track_count} Track / ${s.user_count} 成员</span>`
+      `<span class="badge tnum">${s.org_count||0} 组织 · ${s.role_count||0} 角色 · ${s.user_count||0} 成员 · ${s.story_count||0} Story</span>`
     ].join("");
   }
   if(pRes.ok){
@@ -2952,18 +3641,32 @@ async function saveProject(){
 
 /* ===== REFRESH LOOP ===== */
 async function refreshAll(manual=false){
-  const [meRes, stRes, mtRes, sysRes] = await Promise.all([
-    api("/api/v1/me"), api("/api/v1/board/stories"), api("/api/v1/metrics/overview" + metricsQS()), api("/api/v1/system/info")
+  const [meRes, stRes, mtRes, sysRes, orgRes] = await Promise.all([
+    api("/api/v1/me"), api("/api/v1/board/stories"), api("/api/v1/metrics/overview" + metricsQS()), api("/api/v1/system/info"), api("/api/v1/orgs")
   ]);
+  if(orgRes.ok){
+    state.orgs = orgRes.data || [];
+    syncMetricsOrgSelect();
+  }
   if(meRes.ok){
     state.me = meRes.data;
     const dname = meRes.data.display_name || meRes.data.username || "-";
     $("foot-user").textContent = dname;
     $("foot-avatar").textContent = dname.slice(0,1);
-    $("foot-role").textContent = (meRes.data.is_admin ? "管理员" : "成员") + (sysRes.ok && sysRes.data.auth_mode==="off" ? " · 免密模式" : "");
-    $("admin-nav-group").classList.toggle("hidden", !meRes.data.is_admin);
-    if((state.view==="members" || state.view==="settings") && !meRes.data.is_admin){
+    const roleOrg = [meRes.data.role_name, meRes.data.org_name].filter(Boolean).join(" · ");
+    $("foot-role").textContent = roleOrg + (sysRes.ok && sysRes.data.auth_mode==="off" ? " · 免密" : "");
+    const pOrgs = hasPerm("admin:orgs"), pRoles = hasPerm("admin:roles"), pUsers = hasPerm("admin:users"), pProj = hasPerm("admin:projects");
+    $("nav-orgs").classList.toggle("hidden", !pOrgs);
+    $("nav-roles").classList.toggle("hidden", !pRoles);
+    $("nav-members").classList.toggle("hidden", !pUsers);
+    $("nav-settings").classList.toggle("hidden", !pProj);
+    $("admin-nav-group").classList.toggle("hidden", !(pOrgs || pRoles || pUsers || pProj));
+    if(!canAccessView(state.view)){
       switchView("my");
+    }
+    if(meRes.data.must_change_password && !state.pwdPromptShown){
+      state.pwdPromptShown = true;
+      openAccountModal(true);
     }
   }
   if(stRes.ok) state.stories = stRes.data || [];
@@ -2975,6 +3678,8 @@ async function refreshAll(manual=false){
   if(state.view === "detail") renderDetailView();
   if(state.view === "efficiency") renderEfficiency();
   if(state.view === "monitor") renderMonitor();
+  if(state.view === "orgs" && manual) loadOrgsPage();
+  if(state.view === "roles" && manual) loadRolesPage();
   if(state.view === "members" && manual) loadMembers();
   if(state.view === "settings" && manual) loadSettings();
   if(manual) toast("已刷新最新数据", "ok");
@@ -2987,7 +3692,7 @@ async function refreshCurrent(manual=false){
 setInterval(() => {
   if(!$("auto-refresh").checked) return;
   if(state.view === "detail" && state.detailTab === "confirm") return;
-  if(state.view === "members" || state.view === "settings") return;
+  if(["orgs","roles","members","settings"].includes(state.view)) return;
   refreshAll(false);
   if(state.view === "detail") reloadDetail();
 }, 15000);
@@ -3001,9 +3706,6 @@ document.addEventListener("click", ev => {
   else if(act === "open-detail") openDetail(el.dataset.tid, el.dataset.tab || "overview");
   else if(act === "detail-tab") setDetailTab(el.dataset.tab);
   else if(act === "toggle-err") toggleErrFilter(el.dataset.code);
-  else if(act === "reset-key") resetUserKey(el.dataset.uid, el.dataset.uname);
-  else if(act === "toggle-admin") patchUser(el.dataset.uid, { is_admin: el.dataset.next === "true" });
-  else if(act === "toggle-status") patchUser(el.dataset.uid, { status: el.dataset.next });
   else if(act === "edit-project") editProject(el.dataset.key);
   else if(act === "pick-art"){
     const aid = el.dataset.aid || null;
@@ -3033,13 +3735,6 @@ document.addEventListener("click", ev => {
   else if(act === "copy-resume"){
     const cmd = el.dataset.cmd || "";
     copyText(cmd).then(ok => toast(ok ? `已复制：${cmd}` : `请手动复制：${cmd}`, ok ? "ok" : ""));
-  }
-});
-document.addEventListener("change", ev => {
-  const el = ev.target;
-  if(el && el.dataset && el.dataset.change === "toggle-gate"){
-    const u = state.users.find(x => x.user_id === el.dataset.uid);
-    toggleUserGate(el.dataset.uid, el.dataset.gate, el.checked, (u && u.allowed_gates) || []);
   }
 });
 

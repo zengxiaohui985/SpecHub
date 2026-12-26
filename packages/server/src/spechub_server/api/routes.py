@@ -15,10 +15,26 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from spechub_server.auth import (
+    ALL_PERMISSIONS,
+    LEGACY_KEY_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_DAYS,
+    VALID_DATA_SCOPES,
+    VALID_PERMISSION_CODES,
+    attach_user_context,
+    build_org_path_map,
+    compute_org_descendants,
+    create_user_session,
+    ensure_seed_data,
     generate_run_token,
+    generate_temp_password,
     generate_user_key,
     get_current_user,
+    hash_password,
+    revoke_session_token,
+    revoke_user_sessions,
     sha256_hex,
+    verify_password,
 )
 from spechub_server.config import settings
 from spechub_server.db import get_db
@@ -26,7 +42,9 @@ from spechub_server.models import (
     Artifact,
     Event,
     Gate,
+    Organization,
     Project,
+    Role,
     Run,
     SpecFinding,
     Story,
@@ -37,8 +55,11 @@ from spechub_server.models import (
 )
 from spechub_server.schemas import (
     ArtifactUploadReq,
+    ChangePasswordReq,
     ContractPublishCallbackReq,
+    CreateOrgReq,
     CreateProjectReq,
+    CreateRoleReq,
     CreateUserReq,
     DeliveryReceiptReq,
     DispatchReq,
@@ -53,6 +74,8 @@ from spechub_server.schemas import (
     SpecAckReq,
     TaskInitReq,
     ToolCallBatchReq,
+    UpdateOrgReq,
+    UpdateRoleReq,
     UpdateUserReq,
     UserEventReq,
     VerifyTokenReq,
@@ -107,54 +130,130 @@ async def auth_mode() -> dict[str, Any]:
     return {"ok": True, "data": {"auth_mode": settings.auth_mode}}
 
 
+def _serialize_me(user: User, org_path: str = "") -> dict[str, Any]:
+    return {
+        "user_id": str(user.id),
+        "username": user.username,
+        "display_name": user.display_name,
+        "org_id": str(user.org_id) if user.org_id else None,
+        "org_name": user.org_name,
+        "org_path": org_path or user.org_name,
+        "role_id": str(user.role_id) if user.role_id else None,
+        "role_code": user.role_code,
+        "role_name": user.role_name,
+        "data_scope": user.data_scope,
+        "permissions": user.permissions,
+        "is_admin": user.is_admin,
+        "key_prefix": user.key_prefix,
+        "must_change_password": bool(user.must_change_password),
+        "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
+    }
+
+
+def _require_perm(user: User, perm: str, msg: str = "") -> None:
+    if not user.has_perm(perm):
+        raise DomainError("ROLE_FORBIDDEN", msg or f"当前角色无权限执行此操作（需要 {perm}）。", status_code=403)
+
+
+async def _resolve_visible_org_ids(db: AsyncSession, user: User) -> set[uuid.UUID] | None:
+    """Return `None` for full-team visibility (`data_scope == 'all'`), or the set of visible org IDs."""
+    if user.data_scope == "all" or user.role_code == "admin":
+        return None
+    if user.data_scope == "org_and_children" and user.org_id is not None:
+        all_orgs = (await db.execute(select(Organization))).scalars().all()
+        return compute_org_descendants(list(all_orgs), user.org_id)
+    return set()
+
+
+def _track_visible_to_user(track: Track, user: User, visible_org_ids: set[uuid.UUID] | None) -> bool:
+    if track.owner_id == user.id:
+        return True
+    if visible_org_ids is None:
+        return True
+    return track.org_id is not None and track.org_id in visible_org_ids
+
+
+def _can_mutate_track_sync(track: Track, user: User, visible_org_ids: set[uuid.UUID] | None) -> bool:
+    if track.owner_id == user.id:
+        return user.has_perm("workflow:participate") or user.has_perm("workflow:manage_others")
+    if user.role_code == "admin":
+        return True
+    if not user.has_perm("workflow:manage_others"):
+        return False
+    if visible_org_ids is None:
+        return True
+    return track.org_id is not None and track.org_id in visible_org_ids
+
+
+async def _ensure_can_mutate_track(db: AsyncSession, user: User, track: Track) -> None:
+    """Standard RBAC check: owner with workflow:participate, or manager with workflow:manage_others in data_scope."""
+    visible_orgs = await _resolve_visible_org_ids(db, user)
+    if not _can_mutate_track_sync(track, user, visible_orgs):
+        raise DomainError(
+            "ROLE_FORBIDDEN",
+            "无权操作该需求：仅需求负责人（需具备参与研发流程权限）或可见组织范围内的管理者可执行。",
+            status_code=403,
+        )
+
+
 @router.post("/auth/login")
 async def auth_login(
     req: LoginReq,
     response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    raw_key = req.personal_key.strip()
-    if not raw_key:
-        raise DomainError("AUTH_KEY_INVALID", "请输入个人访问 Key（以 sh_ 开头）。", status_code=401)
-    k_hash = sha256_hex(raw_key)
-    user = (await db.execute(select(User).where(User.key_hash == k_hash))).scalar_one_or_none()
-    if user is None or user.status != "active":
-        raise DomainError("AUTH_KEY_INVALID", "个人 Key 无效或账号已停用。", status_code=401)
+    await ensure_seed_data(db)
+    user: User | None = None
+    if req.username is not None and req.username.strip():
+        uname = req.username.strip()
+        pwd = req.password or ""
+        if not pwd:
+            raise DomainError("AUTH_INVALID", "请输入登录密码。", status_code=401)
+        cand = (await db.execute(select(User).where(User.username == uname))).scalar_one_or_none()
+        if cand is None or cand.status != "active" or not verify_password(pwd, cand.password_hash):
+            raise DomainError("AUTH_INVALID", "账号或密码错误，或账号已停用。", status_code=401)
+        user = cand
+    elif req.personal_key is not None and req.personal_key.strip():
+        raw_key = req.personal_key.strip()
+        cand = (await db.execute(select(User).where(User.key_hash == sha256_hex(raw_key)))).scalar_one_or_none()
+        if cand is None or cand.status != "active":
+            raise DomainError("AUTH_KEY_INVALID", "个人 Key 无效或账号已停用。", status_code=401)
+        user = cand
+    else:
+        raise DomainError("AUTH_INVALID", "请输入账号和密码。", status_code=401)
+
+    user.last_login_at = utcnow()
+    sess_token = await create_user_session(db, user.id, ttl_days=SESSION_TTL_DAYS)
+    await db.commit()
+    await attach_user_context(db, user)
+    all_orgs = list((await db.execute(select(Organization))).scalars().all())
+    path_map = build_org_path_map(all_orgs)
+
     response.set_cookie(
-        key="spechub_key",
-        value=raw_key,
+        key=SESSION_COOKIE_NAME,
+        value=sess_token,
         httponly=True,
         samesite="lax",
+        max_age=SESSION_TTL_DAYS * 86400,
         path="/",
     )
-    return {
-        "ok": True,
-        "data": {
-            "user_id": str(user.id),
-            "username": user.username,
-            "display_name": user.display_name,
-            "allowed_gates": user.allowed_gates,
-            "is_admin": user.is_admin,
-        },
-    }
+    response.delete_cookie(key=LEGACY_KEY_COOKIE_NAME, path="/")
+    return {"ok": True, "data": _serialize_me(user, path_map.get(user.org_id, "") if user.org_id else "")}
 
 
 @router.post("/auth/logout")
-async def auth_logout(response: Response) -> dict[str, Any]:
-    response.delete_cookie(key="spechub_key", path="/")
+async def auth_logout(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    raw_sess = request.cookies.get(SESSION_COOKIE_NAME)
+    if raw_sess:
+        await revoke_session_token(db, raw_sess)
+        await db.commit()
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(key=LEGACY_KEY_COOKIE_NAME, path="/")
     return {"ok": True, "data": {"logged_out": True}}
-
-
-def _ensure_track_owner_or_admin(user: User, track: Track) -> None:
-    """Prevent cross-user mutations on someone else's or unowned Track unless caller is an admin."""
-    if user.is_admin:
-        return
-    if track.owner_id != user.id:
-        raise DomainError(
-            "ROLE_FORBIDDEN",
-            "仅该需求负责人或管理员可执行此操作。",
-            status_code=403,
-        )
 
 
 async def _lock_story_and_track(db: AsyncSession, track_id: str) -> tuple[Story, Track]:
@@ -228,43 +327,456 @@ _CUMULATIVE_USAGE_SOURCES = frozenset({"oc2_session_v2", "codex_jsonl"})
 
 
 @router.get("/me")
-async def get_me(user: User = Depends(get_current_user)) -> dict[str, Any]:
-    return {
-        "ok": True,
-        "data": {
-            "user_id": str(user.id),
-            "username": user.username,
-            "display_name": user.display_name,
-            "allowed_gates": user.allowed_gates,
-            "is_admin": user.is_admin,
-        },
-    }
+async def get_me(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    all_orgs = list((await db.execute(select(Organization))).scalars().all())
+    path_map = build_org_path_map(all_orgs)
+    return {"ok": True, "data": _serialize_me(user, path_map.get(user.org_id, "") if user.org_id else "")}
 
 
-# ==================== ADMIN & PROJECTS ====================
+@router.post("/me/password")
+async def change_my_password(
+    req: ChangePasswordReq,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if len(req.new_password.strip()) < 6:
+        raise DomainError("INVALID_PASSWORD", "新密码长度至少 6 位。")
+    if user.password_hash and not verify_password(req.old_password, user.password_hash):
+        raise DomainError("INVALID_PASSWORD", "当前密码不正确。", status_code=400)
+    db_user = (await db.execute(select(User).where(User.id == user.id))).scalar_one()
+    db_user.password_hash = hash_password(req.new_password.strip())
+    db_user.must_change_password = False
+    await revoke_user_sessions(db, db_user.id)
+    new_tok = await create_user_session(db, db_user.id, ttl_days=SESSION_TTL_DAYS)
+    await db.commit()
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=new_tok,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL_DAYS * 86400,
+        path="/",
+    )
+    return {"ok": True, "data": {"password_updated": True}}
 
 
-@router.get("/admin/users")
-async def list_users(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    if not user.is_admin:
-        raise DomainError("ROLE_FORBIDDEN", "需要管理员权限。", status_code=403)
-    rows = (await db.execute(select(User).order_by(User.created_at))).scalars().all()
+@router.post("/me/reset-key")
+async def reset_my_cli_key(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    db_user = (await db.execute(select(User).where(User.id == user.id))).scalar_one()
+    raw_key, k_hash, k_prefix = generate_user_key()
+    db_user.key_hash = k_hash
+    db_user.key_prefix = k_prefix
+    await db.commit()
+    return {"ok": True, "data": {"issued_key": raw_key, "key_prefix": k_prefix}}
+
+
+# ==================== SYSTEM MANAGEMENT: ORGS, ROLES, USERS & PROJECTS ====================
+
+
+@router.get("/orgs")
+async def list_orgs_for_users(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Read-only organization tree for filter dropdowns (respects user's data_scope)."""
+    all_orgs = list(
+        (await db.execute(select(Organization).order_by(Organization.sort_order, Organization.created_at))).scalars().all()
+    )
+    all_users = {u.id: u for u in (await db.execute(select(User))).scalars().all()}
+    path_map = build_org_path_map(all_orgs)
+    visible_orgs = await _resolve_visible_org_ids(db, user)
+
+    items = []
+    for o in all_orgs:
+        if visible_orgs is not None and o.id not in visible_orgs:
+            continue
+        desc_ids = compute_org_descendants(all_orgs, o.id)
+        direct_cnt = sum(1 for u in all_users.values() if u.org_id == o.id)
+        total_cnt = sum(1 for u in all_users.values() if u.org_id in desc_ids)
+        leader = all_users.get(o.leader_user_id) if o.leader_user_id else None
+        items.append(
+            {
+                "org_id": str(o.id),
+                "org_code": o.org_code,
+                "name": o.name,
+                "parent_id": str(o.parent_id) if o.parent_id else None,
+                "path": path_map.get(o.id, o.name),
+                "leader_user_id": str(o.leader_user_id) if o.leader_user_id else None,
+                "leader_name": leader.display_name if leader else "",
+                "sort_order": o.sort_order,
+                "status": o.status,
+                "direct_member_count": direct_cnt,
+                "total_member_count": total_cnt,
+                "created_at": o.created_at.isoformat(),
+            }
+        )
+    return {"ok": True, "data": items}
+
+
+@router.get("/admin/orgs")
+async def admin_list_orgs(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_perm(user, "admin:orgs", "需要组织架构管理权限。")
+    all_orgs = list(
+        (await db.execute(select(Organization).order_by(Organization.sort_order, Organization.created_at))).scalars().all()
+    )
+    all_users = {u.id: u for u in (await db.execute(select(User))).scalars().all()}
+    path_map = build_org_path_map(all_orgs)
     return {
         "ok": True,
         "data": [
             {
+                "org_id": str(o.id),
+                "org_code": o.org_code,
+                "name": o.name,
+                "parent_id": str(o.parent_id) if o.parent_id else None,
+                "path": path_map.get(o.id, o.name),
+                "leader_user_id": str(o.leader_user_id) if o.leader_user_id else None,
+                "leader_name": all_users[o.leader_user_id].display_name if (o.leader_user_id and o.leader_user_id in all_users) else "",
+                "sort_order": o.sort_order,
+                "status": o.status,
+                "direct_member_count": sum(1 for u in all_users.values() if u.org_id == o.id),
+                "total_member_count": sum(1 for u in all_users.values() if u.org_id in compute_org_descendants(all_orgs, o.id)),
+                "created_at": o.created_at.isoformat(),
+            }
+            for o in all_orgs
+        ],
+    }
+
+
+@router.post("/admin/orgs")
+async def admin_create_org(
+    req: CreateOrgReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_perm(user, "admin:orgs", "需要组织架构管理权限。")
+    code = req.org_code.strip()
+    name = req.name.strip()
+    if not code or not name:
+        raise DomainError("INVALID_ORG", "组织编码和组织名称不能为空。")
+    parent_uuid = _uuid(req.parent_id, "parent_id") if req.parent_id else None
+    if parent_uuid is not None:
+        parent = (await db.execute(select(Organization).where(Organization.id == parent_uuid))).scalar_one_or_none()
+        if not parent:
+            raise DomainError("NOT_FOUND", "指定的上级组织不存在。", status_code=404)
+    leader_uuid = _uuid(req.leader_user_id, "leader_user_id") if req.leader_user_id else None
+    if leader_uuid is not None:
+        leader = (await db.execute(select(User).where(User.id == leader_uuid))).scalar_one_or_none()
+        if not leader:
+            raise DomainError("NOT_FOUND", "指定的负责人不存在。", status_code=404)
+    org = Organization(
+        org_code=code,
+        name=name,
+        parent_id=parent_uuid,
+        leader_user_id=leader_uuid,
+        sort_order=req.sort_order,
+        status="active",
+    )
+    db.add(org)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise DomainError("ORG_EXISTS", f"组织编码 {code} 已存在。", status_code=409) from None
+    return {"ok": True, "data": {"org_id": str(org.id), "org_code": org.org_code, "name": org.name}}
+
+
+@router.patch("/admin/orgs/{org_id}")
+async def admin_update_org(
+    org_id: str,
+    req: UpdateOrgReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_perm(user, "admin:orgs", "需要组织架构管理权限。")
+    o_uuid = _uuid(org_id, "org_id")
+    org = (await db.execute(select(Organization).where(Organization.id == o_uuid))).scalar_one_or_none()
+    if not org:
+        raise DomainError("NOT_FOUND", "组织不存在。", status_code=404)
+    if req.name is not None:
+        if not req.name.strip():
+            raise DomainError("INVALID_ORG", "组织名称不能为空。")
+        org.name = req.name.strip()
+    if req.clear_parent:
+        org.parent_id = None
+    elif req.parent_id is not None:
+        new_pid = _uuid(req.parent_id, "parent_id")
+        all_orgs = list((await db.execute(select(Organization))).scalars().all())
+        if new_pid not in {x.id for x in all_orgs}:
+            raise DomainError("NOT_FOUND", "指定的上级组织不存在。", status_code=404)
+        if new_pid in compute_org_descendants(all_orgs, org.id):
+            raise DomainError("ORG_CYCLE", "不能将组织自身或其下级子组织设为上级组织。")
+        org.parent_id = new_pid
+    if req.clear_leader:
+        org.leader_user_id = None
+    elif req.leader_user_id is not None:
+        l_uuid = _uuid(req.leader_user_id, "leader_user_id")
+        if not (await db.execute(select(User.id).where(User.id == l_uuid))).scalar_one_or_none():
+            raise DomainError("NOT_FOUND", "指定的负责人不存在。", status_code=404)
+        org.leader_user_id = l_uuid
+    if req.sort_order is not None:
+        org.sort_order = req.sort_order
+    if req.status is not None:
+        org.status = req.status
+    await db.commit()
+    return {"ok": True, "data": {"org_id": str(org.id), "name": org.name, "parent_id": str(org.parent_id) if org.parent_id else None, "status": org.status}}
+
+
+@router.delete("/admin/orgs/{org_id}")
+async def admin_delete_org(
+    org_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_perm(user, "admin:orgs", "需要组织架构管理权限。")
+    o_uuid = _uuid(org_id, "org_id")
+    org = (await db.execute(select(Organization).where(Organization.id == o_uuid))).scalar_one_or_none()
+    if not org:
+        raise DomainError("NOT_FOUND", "组织不存在。", status_code=404)
+    child_cnt = int((await db.execute(select(func.count(Organization.id)).where(Organization.parent_id == o_uuid))).scalar_one())
+    if child_cnt > 0:
+        raise DomainError("ORG_IN_USE", f"该组织下仍有 {child_cnt} 个子组织，请先移除或调整子组织。", status_code=409)
+    user_cnt = int((await db.execute(select(func.count(User.id)).where(User.org_id == o_uuid))).scalar_one())
+    if user_cnt > 0:
+        raise DomainError("ORG_IN_USE", f"该组织下仍有 {user_cnt} 名成员，请先转移成员归属。", status_code=409)
+    track_cnt = int((await db.execute(select(func.count(Track.id)).where(Track.org_id == o_uuid))).scalar_one())
+    if track_cnt > 0:
+        raise DomainError("ORG_IN_USE", f"该组织已关联 {track_cnt} 条历史需求记录，不支持删除，可改为停用。", status_code=409)
+    await db.delete(org)
+    await db.commit()
+    return {"ok": True, "data": {"deleted": True, "org_id": org_id}}
+
+
+@router.get("/admin/permissions")
+async def admin_list_permissions(user: User = Depends(get_current_user)) -> dict[str, Any]:
+    _require_perm(user, "admin:roles", "需要角色权限管理权限。")
+    return {"ok": True, "data": list(ALL_PERMISSIONS)}
+
+
+@router.get("/admin/roles")
+async def admin_list_roles(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not (user.has_perm("admin:roles") or user.has_perm("admin:users")):
+        raise DomainError("ROLE_FORBIDDEN", "需要角色或成员管理权限。", status_code=403)
+    rows = (await db.execute(select(Role).order_by(desc(Role.is_system), Role.created_at))).scalars().all()
+    cnt_rows = (await db.execute(select(User.role_id, func.count(User.id)).group_by(User.role_id))).all()
+    cnt_map = {rid: int(c) for rid, c in cnt_rows if rid is not None}
+    return {
+        "ok": True,
+        "data": [
+            {
+                "role_id": str(r.id),
+                "role_code": r.role_code,
+                "name": r.name,
+                "description": r.description,
+                "is_system": r.is_system,
+                "data_scope": r.data_scope,
+                "permissions": list(r.permissions or []),
+                "status": r.status,
+                "member_count": cnt_map.get(r.id, 0),
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ],
+    }
+
+
+def _validate_permissions(perms: list[str]) -> list[str]:
+    cleaned = list(dict.fromkeys(str(p).strip() for p in perms if str(p).strip()))
+    unknown = [p for p in cleaned if p not in VALID_PERMISSION_CODES]
+    if unknown:
+        raise DomainError("INVALID_PERMISSION", f"存在未知权限码: {', '.join(unknown)}")
+    return cleaned
+
+
+@router.post("/admin/roles")
+async def admin_create_role(
+    req: CreateRoleReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_perm(user, "admin:roles", "需要角色权限管理权限。")
+    code = req.role_code.strip()
+    name = req.name.strip()
+    if not code or not name:
+        raise DomainError("INVALID_ROLE", "角色编码和角色名称不能为空。")
+    if req.data_scope not in VALID_DATA_SCOPES:
+        raise DomainError("INVALID_ROLE", f"不支持的数据范围: {req.data_scope}")
+    perms = _validate_permissions(req.permissions)
+    role = Role(
+        role_code=code,
+        name=name,
+        description=req.description.strip(),
+        is_system=False,
+        data_scope=req.data_scope,
+        permissions=perms,
+        status="active",
+    )
+    db.add(role)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise DomainError("ROLE_EXISTS", f"角色编码 {code} 已存在。", status_code=409) from None
+    return {
+        "ok": True,
+        "data": {
+            "role_id": str(role.id),
+            "role_code": role.role_code,
+            "name": role.name,
+            "data_scope": role.data_scope,
+            "permissions": role.permissions,
+        },
+    }
+
+
+@router.patch("/admin/roles/{role_id}")
+async def admin_update_role(
+    role_id: str,
+    req: UpdateRoleReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_perm(user, "admin:roles", "需要角色权限管理权限。")
+    r_uuid = _uuid(role_id, "role_id")
+    role = (await db.execute(select(Role).where(Role.id == r_uuid))).scalar_one_or_none()
+    if not role:
+        raise DomainError("NOT_FOUND", "角色不存在。", status_code=404)
+    if req.name is not None:
+        if not req.name.strip():
+            raise DomainError("INVALID_ROLE", "角色名称不能为空。")
+        role.name = req.name.strip()
+    if req.description is not None:
+        role.description = req.description.strip()
+    if req.data_scope is not None:
+        if role.role_code == "admin" and req.data_scope != "all":
+            raise DomainError("INVALID_OPERATION", "系统管理员角色的数据范围必须为全部组织。")
+        role.data_scope = req.data_scope
+    if req.permissions is not None:
+        perms = _validate_permissions(req.permissions)
+        if role.role_code == "admin" and not {"admin:roles", "admin:users"}.issubset(set(perms)):
+            raise DomainError("INVALID_OPERATION", "不可移除系统管理员的角色管理与成员管理权限，防止系统锁死。")
+        role.permissions = perms
+    if req.status is not None:
+        if role.role_code == "admin" and req.status != "active":
+            raise DomainError("INVALID_OPERATION", "不可停用系统管理员角色。")
+        role.status = req.status
+    await db.commit()
+    return {
+        "ok": True,
+        "data": {
+            "role_id": str(role.id),
+            "role_code": role.role_code,
+            "name": role.name,
+            "data_scope": role.data_scope,
+            "permissions": list(role.permissions or []),
+            "status": role.status,
+        },
+    }
+
+
+@router.delete("/admin/roles/{role_id}")
+async def admin_delete_role(
+    role_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_perm(user, "admin:roles", "需要角色权限管理权限。")
+    r_uuid = _uuid(role_id, "role_id")
+    role = (await db.execute(select(Role).where(Role.id == r_uuid))).scalar_one_or_none()
+    if not role:
+        raise DomainError("NOT_FOUND", "角色不存在。", status_code=404)
+    if role.is_system:
+        raise DomainError("INVALID_OPERATION", f"内置角色「{role.name}」不可删除。", status_code=400)
+    used_cnt = int((await db.execute(select(func.count(User.id)).where(User.role_id == r_uuid))).scalar_one())
+    if used_cnt > 0:
+        raise DomainError("ROLE_IN_USE", f"仍有 {used_cnt} 名成员关联此角色，请先调整成员角色。", status_code=409)
+    await db.delete(role)
+    await db.commit()
+    return {"ok": True, "data": {"deleted": True, "role_id": role_id}}
+
+
+@router.get("/admin/users")
+async def list_users(
+    q: str | None = Query(default=None),
+    org_id: str | None = Query(default=None),
+    role_id: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not (user.has_perm("admin:users") or user.has_perm("admin:orgs")):
+        raise DomainError("ROLE_FORBIDDEN", "需要成员或组织管理权限。", status_code=403)
+    all_orgs = list((await db.execute(select(Organization))).scalars().all())
+    org_by_id = {o.id: o for o in all_orgs}
+    org_paths = build_org_path_map(all_orgs)
+    all_roles = {r.id: r for r in (await db.execute(select(Role))).scalars().all()}
+    rows = (await db.execute(select(User).order_by(User.created_at))).scalars().all()
+
+    org_filter_set: set[uuid.UUID] | None = None
+    if org_id:
+        org_filter_set = compute_org_descendants(all_orgs, _uuid(org_id, "org_id"))
+    role_filter_uuid = _uuid(role_id, "role_id") if role_id else None
+    kw = (q or "").strip().lower()
+
+    out = []
+    for u in rows:
+        if kw and kw not in u.username.lower() and kw not in u.display_name.lower():
+            continue
+        if org_filter_set is not None and u.org_id not in org_filter_set:
+            continue
+        if role_filter_uuid is not None and u.role_id != role_filter_uuid:
+            continue
+        if status and u.status != status:
+            continue
+        r = all_roles.get(u.role_id) if u.role_id else None
+        o = org_by_id.get(u.org_id) if u.org_id else None
+        out.append(
+            {
                 "user_id": str(u.id),
                 "username": u.username,
                 "display_name": u.display_name,
+                "org_id": str(u.org_id) if u.org_id else None,
+                "org_name": o.name if o else "未分配组织",
+                "org_path": org_paths.get(u.org_id, "") if u.org_id else "",
+                "role_id": str(u.role_id) if u.role_id else None,
+                "role_code": r.role_code if r else "",
+                "role_name": r.name if r else "未分配角色",
+                "data_scope": r.data_scope if r else "self",
+                "permissions": list(r.permissions or []) if r else [],
+                "is_admin": bool(r and (r.role_code == "admin" or any(p.startswith("admin:") for p in (r.permissions or [])))),
                 "key_prefix": u.key_prefix,
-                "allowed_gates": u.allowed_gates,
-                "is_admin": u.is_admin,
+                "must_change_password": bool(u.must_change_password),
+                "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
                 "status": u.status,
                 "created_at": u.created_at.isoformat(),
             }
-            for u in rows
-        ],
-    }
+        )
+    return {"ok": True, "data": out}
+
+
+async def _resolve_role_for_user(db: AsyncSession, role_id: str | None, role_code: str | None, *, default_code: str | None = None) -> Role:
+    if role_id:
+        r = (await db.execute(select(Role).where(Role.id == _uuid(role_id, "role_id")))).scalar_one_or_none()
+        if not r:
+            raise DomainError("NOT_FOUND", "指定的角色不存在。", status_code=404)
+        return r
+    code = (role_code or default_code or "").strip()
+    if code:
+        r = (await db.execute(select(Role).where(Role.role_code == code))).scalar_one_or_none()
+        if not r:
+            raise DomainError("NOT_FOUND", f"角色编码 {code} 不存在。", status_code=404)
+        return r
+    raise DomainError("INVALID_ROLE", "必须为成员指定一个角色。")
 
 
 @router.post("/admin/users")
@@ -273,16 +785,33 @@ async def create_user(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    if not user.is_admin:
-        raise DomainError("ROLE_FORBIDDEN", "需要管理员权限。", status_code=403)
+    _require_perm(user, "admin:users", "需要成员管理权限。")
+    default_org, _ = await ensure_seed_data(db)
+    uname = req.username.strip()
+    dname = req.display_name.strip()
+    if not uname or not dname:
+        raise DomainError("INVALID_USER", "登录账号和显示姓名不能为空。")
+    if req.org_id:
+        org = (await db.execute(select(Organization).where(Organization.id == _uuid(req.org_id, "org_id")))).scalar_one_or_none()
+        if not org:
+            raise DomainError("NOT_FOUND", "指定的组织不存在。", status_code=404)
+    else:
+        org = default_org
+    role = await _resolve_role_for_user(db, req.role_id, req.role_code, default_code="member")
+
+    raw_pwd = (req.password or "").strip() or generate_temp_password()
+    if len(raw_pwd) < 6:
+        raise DomainError("INVALID_PASSWORD", "初始密码长度至少 6 位。")
     raw_key, k_hash, k_prefix = generate_user_key()
     new_u = User(
-        username=req.username,
-        display_name=req.display_name,
+        username=uname,
+        display_name=dname,
+        password_hash=hash_password(raw_pwd),
+        must_change_password=bool(req.must_change_password),
         key_hash=k_hash,
         key_prefix=k_prefix,
-        allowed_gates=req.allowed_gates,
-        is_admin=req.is_admin,
+        org_id=org.id,
+        role_id=role.id,
         status="active",
     )
     db.add(new_u)
@@ -290,13 +819,19 @@ async def create_user(
         await db.commit()
     except IntegrityError:
         await db.rollback()
-        raise DomainError("USER_EXISTS", f"用户名 {req.username} 已存在。", status_code=409) from None
+        raise DomainError("USER_EXISTS", f"用户名 {uname} 已存在。", status_code=409) from None
     return {
         "ok": True,
         "data": {
             "user_id": str(new_u.id),
             "username": new_u.username,
             "display_name": new_u.display_name,
+            "org_id": str(org.id),
+            "org_name": org.name,
+            "role_id": str(role.id),
+            "role_code": role.role_code,
+            "role_name": role.name,
+            "initial_password": raw_pwd,  # Shown only once!
             "issued_key": raw_key,  # Shown only once!
             "key_prefix": k_prefix,
         },
@@ -310,36 +845,59 @@ async def update_user(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    if not user.is_admin:
-        raise DomainError("ROLE_FORBIDDEN", "需要管理员权限。", status_code=403)
+    _require_perm(user, "admin:users", "需要成员管理权限。")
     target = (await db.execute(select(User).where(User.id == _uuid(user_id)))).scalar_one_or_none()
     if not target:
         raise DomainError("NOT_FOUND", "用户不存在。", status_code=404)
-    issued_key = None
+    issued_key: str | None = None
+    temp_password: str | None = None
     if req.display_name is not None:
-        target.display_name = req.display_name
-    if req.allowed_gates is not None:
-        target.allowed_gates = req.allowed_gates
-    if req.is_admin is not None:
-        if target.id == user.id and not req.is_admin:
-            raise DomainError("INVALID_OPERATION", "不可取消自己的管理员权限。", status_code=400)
-        target.is_admin = req.is_admin
+        if not req.display_name.strip():
+            raise DomainError("INVALID_USER", "显示姓名不能为空。")
+        target.display_name = req.display_name.strip()
+    if req.org_id is not None:
+        o_uuid = _uuid(req.org_id, "org_id")
+        if not (await db.execute(select(Organization.id).where(Organization.id == o_uuid))).scalar_one_or_none():
+            raise DomainError("NOT_FOUND", "指定的组织不存在。", status_code=404)
+        target.org_id = o_uuid
+    if req.role_id is not None or req.role_code is not None:
+        new_role = await _resolve_role_for_user(db, req.role_id, req.role_code)
+        if target.id == user.id and "admin:users" not in (new_role.permissions or []):
+            raise DomainError("INVALID_OPERATION", "不可将自己调整为无成员管理权限的角色。", status_code=400)
+        target.role_id = new_role.id
     if req.status is not None:
         if target.id == user.id and req.status != "active":
             raise DomainError("INVALID_OPERATION", "不可停用当前登录账号。", status_code=400)
         target.status = req.status
+        if req.status != "active":
+            await revoke_user_sessions(db, target.id)
+    if req.reset_password or (req.new_password is not None and req.new_password.strip()):
+        temp_password = (req.new_password or "").strip() or generate_temp_password()
+        if len(temp_password) < 6:
+            raise DomainError("INVALID_PASSWORD", "新密码长度至少 6 位。")
+        target.password_hash = hash_password(temp_password)
+        target.must_change_password = True if req.must_change_password is None else bool(req.must_change_password)
+        await revoke_user_sessions(db, target.id)
+    elif req.must_change_password is not None:
+        target.must_change_password = bool(req.must_change_password)
     if req.reset_key:
         issued_key, target.key_hash, target.key_prefix = generate_user_key()
     await db.commit()
+    await attach_user_context(db, target)
     return {
         "ok": True,
         "data": {
             "user_id": str(target.id),
+            "display_name": target.display_name,
+            "org_id": str(target.org_id) if target.org_id else None,
+            "org_name": target.org_name,
+            "role_id": str(target.role_id) if target.role_id else None,
+            "role_code": target.role_code,
+            "role_name": target.role_name,
             "status": target.status,
-            "is_admin": target.is_admin,
-            "allowed_gates": target.allowed_gates,
             "key_prefix": target.key_prefix,
             "issued_key": issued_key,
+            "temp_password": temp_password,
         },
     }
 
@@ -368,8 +926,7 @@ async def upsert_project(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    if not user.is_admin:
-        raise DomainError("ROLE_FORBIDDEN", "仅管理员可修改平台项目与仓库登记。", status_code=403)
+    _require_perm(user, "admin:projects", "需要平台配置权限才可修改项目与信任仓库登记。")
     proj = (await db.execute(select(Project).where(Project.project_key == req.project_key))).scalar_one_or_none()
     if proj is None:
         proj = Project(
@@ -407,6 +964,7 @@ async def task_init(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    _require_perm(user, "workflow:participate", "当前角色无权发起研发需求。")
     proj: Project | None = None
     if req.project_key:
         proj = (await db.execute(select(Project).where(Project.project_key == req.project_key))).scalar_one_or_none()
@@ -470,6 +1028,7 @@ async def task_init(
         stack_profile=stack_profile,
         flow_profile=req.flow_profile,
         owner_id=user.id,
+        org_id=user.org_id,
         current_stage=init_stage,
         status="active",
         version=1,
@@ -1417,7 +1976,7 @@ async def patch_git_meta(
     track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
     if not track:
         raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
-    _ensure_track_owner_or_admin(user, track)
+    await _ensure_can_mutate_track(db, user, track)
     if req.expected_version is not None:
         _check_cas(track, req.expected_version)
     if req.code_tree_sha is not None:
@@ -1443,7 +2002,7 @@ async def handle_user_event(
 ) -> dict[str, Any]:
     story, track = await _lock_story_and_track(db, track_id)
     _check_cas(track, req.expected_version)
-    _ensure_track_owner_or_admin(user, track)
+    await _ensure_can_mutate_track(db, user, track)
 
     if req.action in ("cancel_story", "cancel_track"):
         reason = str(req.payload.get("reason") or "用户取消")
@@ -1486,8 +2045,6 @@ async def handle_user_event(
         return {"ok": True, "data": {"status": track.status, "version": track.version}}
 
     if req.action == "approve_lint_exemption":
-        if not user.is_admin and "confirm_code" not in (user.allowed_gates or []):
-            raise DomainError("ROLE_FORBIDDEN", "仅管理员或拥有代码确认权限 (confirm_code) 的成员可批准规范豁免。", status_code=403)
         reason = str(req.payload.get("reason") or "").strip()
         f_ids = req.payload.get("finding_ids") or []
         if len(reason) < 4 or not f_ids:
@@ -1518,9 +2075,6 @@ async def handle_user_event(
         return {"ok": True, "data": {"exempted_rules": exempted_codes, "version": track.version}}
 
     if req.action == "reset_circuit_breaker":
-        allowed_g = set(user.allowed_gates or [])
-        if not user.is_admin and not (allowed_g & {"confirm_code", "git_authorize"}):
-            raise DomainError("ROLE_FORBIDDEN", "当前账号无代码确认或授权提交权限，无法解除熔断。", status_code=403)
         if story.status == "cancelled" or track.status == "cancelled":
             raise DomainError("STORY_CANCELLED", "已作废的需求或 Track 不能通过解除熔断重新激活。", status_code=409)
         if track.status != "blocked":
@@ -1564,8 +2118,6 @@ async def handle_user_event(
         return {"ok": True, "data": {"synced_contract_version": ver, "version": track.version}}
 
     if req.action == "complete_delivery":
-        if not user.is_admin and "git_authorize" not in (user.allowed_gates or []):
-            raise DomainError("ROLE_FORBIDDEN", "仅管理员或拥有提交确认权限 (git_authorize) 的成员可标记交付完成。", status_code=403)
         if story.status == "cancelled" or track.status != "active" or track.current_stage != "COMMIT_CONFIRMING":
             raise DomainError(
                 "STAGE_MISMATCH",
@@ -1878,9 +2430,7 @@ async def update_gate_scope(
     story, track, gate = await _lock_story_track_and_gate(db, gate_id)
     if gate.gate_type != "confirm_design_scope" or gate.status != "pending":
         raise DomainError("GATE_EXPIRED", "仅待处理的范围确认门禁 (confirm_design_scope) 允许更新仓库。", status_code=409)
-    if gate.gate_type not in (user.allowed_gates or []):
-        raise DomainError("ROLE_FORBIDDEN", f"当前用户无权修改门禁 {gate.gate_type}。", status_code=403)
-    _ensure_track_owner_or_admin(user, track)
+    await _ensure_can_mutate_track(db, user, track)
 
     cleaned = _normalize_repo_list(req.change_repos)
     if not cleaned:
@@ -1941,9 +2491,7 @@ async def confirm_gate(
     story, track, gate = await _lock_story_track_and_gate(db, gate_id)
 
     # Check authorization BEFORE idempotency so unauthorized users cannot probe gate state
-    if gate.gate_type not in (user.allowed_gates or []):
-        raise DomainError("ROLE_FORBIDDEN", f"当前用户无权确认门禁 {gate.gate_type}。", status_code=403)
-    _ensure_track_owner_or_admin(user, track)
+    await _ensure_can_mutate_track(db, user, track)
 
     # Strict idempotency: only return 200 if decision AND snapshot hash match (includes `deferred`!)
     if gate.status in ("approved", "rejected", "tweak", "deferred"):
@@ -1987,7 +2535,7 @@ async def confirm_gate(
     unlock_shared_req = bool(opts.get("unlock_shared_req"))
     if gate.gate_type == "confirm_design_scope" and req.decision == "reject" and unlock_shared_req:
         auth_hdr = (request.headers.get("authorization") or "").strip().lower()
-        has_cookie = bool(request.cookies.get("spechub_key"))
+        has_cookie = bool(request.cookies.get(SESSION_COOKIE_NAME) or request.cookies.get(LEGACY_KEY_COOKIE_NAME))
         sec_fetch_site = (request.headers.get("sec-fetch-site") or "").lower()
         if auth_hdr.startswith("bearer "):
             raise DomainError(
@@ -2172,7 +2720,7 @@ async def record_delivery_receipt(
 ) -> dict[str, Any]:
     """Attach verified commit/push execution receipt to an approved Gate #4 (`git_authorize`)."""
     _, track, gate = await _lock_story_track_and_gate(db, gate_id)
-    _ensure_track_owner_or_admin(user, track)
+    await _ensure_can_mutate_track(db, user, track)
     if gate.gate_type != "git_authorize" or gate.status != "approved":
         raise DomainError("GATE_NOT_APPROVED", "仅已批准的确认点④ (git_authorize) 允许写入交付执行回执。", status_code=409)
     receipt = {
@@ -2194,9 +2742,7 @@ async def reopen_commit_gate(
 ) -> dict[str, Any]:
     """Re-open a freshly pending Gate #4 (`git_authorize`) ONLY when the latest Gate #4 is `deferred`."""
     story, track = await _lock_story_and_track(db, track_id)
-    if "git_authorize" not in (user.allowed_gates or []):
-        raise DomainError("ROLE_FORBIDDEN", "当前用户无权恢复提交授权门禁 (git_authorize)。", status_code=403)
-    _ensure_track_owner_or_admin(user, track)
+    await _ensure_can_mutate_track(db, user, track)
     if story.status == "cancelled" or track.status != "active" or track.current_stage != "COMMIT_CONFIRMING":
         raise DomainError(
             "STAGE_MISMATCH",
@@ -2286,7 +2832,7 @@ async def report_gate_wake_receipt(
     if not gate:
         raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
     track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
-    _ensure_track_owner_or_admin(user, track)
+    await _ensure_can_mutate_track(db, user, track)
     gate_waiter.report_wake_result(
         str(track.id),
         str(gate.id),
@@ -2312,7 +2858,7 @@ async def get_or_wait_gate(
     if not gate:
         raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
     track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
-    _ensure_track_owner_or_admin(user, track)
+    await _ensure_can_mutate_track(db, user, track)
 
     if gate.status == "pending" and watcher_session.strip():
         gate_waiter.record_watcher(str(gate.id), str(track.id), watcher_session, watcher_title, watcher_ver)
@@ -2683,6 +3229,8 @@ async def system_info(
     story_cnt = int((await db.execute(select(func.count(Story.id)))).scalar_one())
     track_cnt = int((await db.execute(select(func.count(Track.id)))).scalar_one())
     user_cnt = int((await db.execute(select(func.count(User.id)))).scalar_one())
+    org_cnt = int((await db.execute(select(func.count(Organization.id)))).scalar_one())
+    role_cnt = int((await db.execute(select(func.count(Role.id)))).scalar_one())
     db_scheme = settings.database_url.split("://", 1)[0].split("+", 1)[0]
     return {
         "ok": True,
@@ -2694,17 +3242,25 @@ async def system_info(
             "story_count": story_cnt,
             "track_count": track_cnt,
             "user_count": user_cnt,
+            "org_count": org_cnt,
+            "role_count": role_cnt,
         },
     }
 
 
 @router.get("/board/stories")
 async def board_stories(
-    _: User = Depends(get_current_user),
+    org_id: str | None = Query(default=None),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     stories = (await db.execute(select(Story).order_by(desc(Story.updated_at)).limit(300))).scalars().all()
     all_users = {u.id: u for u in (await db.execute(select(User))).scalars().all()}
+    all_orgs = list((await db.execute(select(Organization).order_by(Organization.sort_order, Organization.created_at))).scalars().all())
+    org_by_id = {o.id: o for o in all_orgs}
+    org_paths = build_org_path_map(all_orgs)
+    visible_orgs = await _resolve_visible_org_ids(db, user)
+    filter_org_set = compute_org_descendants(all_orgs, _uuid(org_id, "org_id")) if org_id else None
     all_projects = {p.id: p for p in (await db.execute(select(Project))).scalars().all()}
     pending_gates_rows = (
         await db.execute(select(Gate).where(Gate.status == "pending"))
@@ -2757,7 +3313,13 @@ async def board_stories(
         tracks = (await db.execute(select(Track).where(Track.story_id == s.id).order_by(Track.created_at))).scalars().all()
         track_items = []
         for t in tracks:
+            if not _track_visible_to_user(t, user, visible_orgs):
+                continue
+            eff_org_id = t.org_id or (all_users[t.owner_id].org_id if (t.owner_id and t.owner_id in all_users) else None)
+            if filter_org_set is not None and eff_org_id not in filter_org_set:
+                continue
             owner = all_users.get(t.owner_id) if t.owner_id else None
+            t_org = org_by_id.get(eff_org_id) if eff_org_id else None
             pg = pending_by_track.get(t.id)
             dg = deferred_by_track.get(t.id) if (pg is None and t.current_stage == "COMMIT_CONFIRMING") else None
             pg_payload: dict[str, Any] | None = None
@@ -2774,6 +3336,10 @@ async def board_stories(
                     "stack_profile": t.stack_profile,
                     "owner_username": owner.username if owner else "",
                     "owner_display_name": owner.display_name if owner else "未分配",
+                    "org_id": str(eff_org_id) if eff_org_id else None,
+                    "org_name": t_org.name if t_org else "未分配组织",
+                    "org_path": org_paths.get(eff_org_id, "") if eff_org_id else "",
+                    "can_mutate": _can_mutate_track_sync(t, user, visible_orgs),
                     "current_stage": t.current_stage,
                     "status": t.status,
                     "version": t.version,
@@ -2820,6 +3386,8 @@ async def board_stories(
                     ),
                 }
             )
+        if not track_items and (visible_orgs is not None or filter_org_set is not None):
+            continue
         proj = all_projects.get(s.project_id) if s.project_id else None
         reg_repos = [
             str(entry.get("name") or "").strip()
@@ -2976,16 +3544,35 @@ async def track_trace(
 async def metrics_overview(
     since_hours: int | None = Query(default=None, ge=1, le=720),
     exclude_cancelled: bool = Query(default=False),
-    _: User = Depends(get_current_user),
+    org_id: str | None = Query(default=None),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     cutoff = (utcnow() - timedelta(hours=since_hours)) if since_hours else None
+
+    all_orgs = list((await db.execute(select(Organization).order_by(Organization.sort_order, Organization.created_at))).scalars().all())
+    org_paths = build_org_path_map(all_orgs)
+    all_users_map = {u.id: u for u in (await db.execute(select(User))).scalars().all()}
+    visible_orgs = await _resolve_visible_org_ids(db, user)
+    filter_org_set = compute_org_descendants(all_orgs, _uuid(org_id, "org_id")) if org_id else None
 
     all_stories = (await db.execute(select(Story))).scalars().all()
     cancelled_story_ids = {s.id for s in all_stories if s.status == "cancelled"}
     all_tracks = (await db.execute(select(Track))).scalars().all()
     if exclude_cancelled:
         all_tracks = [t for t in all_tracks if t.status != "cancelled" and t.story_id not in cancelled_story_ids]
+
+    def _eff_org_id(t: Track) -> uuid.UUID | None:
+        if t.org_id:
+            return t.org_id
+        if t.owner_id and t.owner_id in all_users_map:
+            return all_users_map[t.owner_id].org_id
+        return None
+
+    # Scope tracks by user data_scope & requested org_id
+    all_tracks = [t for t in all_tracks if _track_visible_to_user(t, user, visible_orgs)]
+    if filter_org_set is not None:
+        all_tracks = [t for t in all_tracks if _eff_org_id(t) in filter_org_set]
     valid_track_ids = {t.id for t in all_tracks}
 
     all_runs = (await db.execute(select(Run))).scalars().all()
@@ -2996,10 +3583,11 @@ async def metrics_overview(
         await db.execute(select(Event).where(Event.event_type == "run_paused_need_human"))
     ).scalars().all()
 
-    if exclude_cancelled:
-        all_stories = [s for s in all_stories if s.status != "cancelled"]
+    if exclude_cancelled or visible_orgs is not None or filter_org_set is not None:
+        valid_story_ids = {t.story_id for t in all_tracks}
+        all_stories = [s for s in all_stories if (not exclude_cancelled or s.status != "cancelled") and (s.id in valid_story_ids if (visible_orgs is not None or filter_org_set is not None) else True)]
         all_runs = [r for r in all_runs if r.track_id in valid_track_ids]
-        all_calls = [c for c in all_calls if c.track_id is None or c.track_id in valid_track_ids]
+        all_calls = [c for c in all_calls if (c.track_id in valid_track_ids) or (c.track_id is None and filter_org_set is None and visible_orgs is None)]
         all_gates = [g for g in all_gates if g.track_id in valid_track_ids]
         all_findings = [f for f in all_findings if f.track_id in valid_track_ids]
         need_human_events = [e for e in need_human_events if e.track_id in valid_track_ids]
@@ -3248,6 +3836,48 @@ async def metrics_overview(
         if t.status == "blocked"
     ]
 
+    # 7. Per-organization rollup summary (includes descendants for parent orgs)
+    runs_by_track: dict[uuid.UUID, list[Run]] = {}
+    for r in all_runs:
+        runs_by_track.setdefault(r.track_id, []).append(r)
+
+    orgs_summary: list[dict[str, Any]] = []
+    for o in all_orgs:
+        if visible_orgs is not None and o.id not in visible_orgs:
+            continue
+        if filter_org_set is not None and o.id not in filter_org_set:
+            continue
+        sub_ids = compute_org_descendants(all_orgs, o.id)
+        o_tracks = [t for t in all_tracks if _eff_org_id(t) in sub_ids]
+        o_done = [t for t in o_tracks if t.status == "completed"]
+        o_fp = sum(1 for t in o_done if t.rework_count == 0)
+        o_runs = [r for t in o_tracks for r in runs_by_track.get(t.id, [])]
+        o_tok = sum(int(r.total_tokens or 0) for r in o_runs)
+        o_inp = sum(int(r.input_tokens or 0) for r in o_runs)
+        o_cache = sum(int(r.cached_tokens or 0) for r in o_runs)
+        o_dur_list = [
+            sum(int(r.duration_ms or 0) for r in runs_by_track.get(t.id, []) if r.role != "orchestrator" and r.duration_ms is not None)
+            for t in o_tracks
+        ]
+        o_dur_nonzero = [d for d in o_dur_list if d > 0]
+        orgs_summary.append(
+            {
+                "org_id": str(o.id),
+                "org_code": o.org_code,
+                "org_name": o.name,
+                "org_path": org_paths.get(o.id, o.name),
+                "parent_id": str(o.parent_id) if o.parent_id else None,
+                "active_members": sum(1 for u in all_users_map.values() if u.status == "active" and u.org_id in sub_ids),
+                "total_tracks": len(o_tracks),
+                "active_tracks": sum(1 for t in o_tracks if t.status == "active"),
+                "completed_tracks": len(o_done),
+                "first_pass_rate": round(o_fp / len(o_done), 4) if o_done else None,
+                "total_tokens": o_tok,
+                "cache_hit_rate": round(o_cache / (o_inp + o_cache), 4) if (o_inp + o_cache) > 0 else 0.0,
+                "avg_ai_duration_ms": int(sum(o_dur_nonzero) / len(o_dur_nonzero)) if o_dur_nonzero else 0,
+            }
+        )
+
     return {
         "ok": True,
         "data": {
@@ -3265,6 +3895,7 @@ async def metrics_overview(
             "exempted_findings": sum(1 for f in all_findings if f.status == "exempted"),
             "stuck_runs": stuck_runs,
             "blocked_items": blocked_items,
+            "orgs_summary": orgs_summary,
             "models": models_list,
             "roles": roles_list,
             "tools": tools_list,

@@ -10,25 +10,71 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CreateOrgReq(StrictModel):
+    org_code: str
+    name: str
+    parent_id: str | None = None
+    leader_user_id: str | None = None
+    sort_order: int = 0
+
+
+class UpdateOrgReq(StrictModel):
+    name: str | None = None
+    parent_id: str | None = None
+    clear_parent: bool = False
+    leader_user_id: str | None = None
+    clear_leader: bool = False
+    sort_order: int | None = None
+    status: Literal["active", "disabled"] | None = None
+
+
+class CreateRoleReq(StrictModel):
+    role_code: str
+    name: str
+    description: str = ""
+    data_scope: Literal["all", "org_and_children", "self"] = "org_and_children"
+    permissions: list[str] = Field(default_factory=list)
+
+
+class UpdateRoleReq(StrictModel):
+    name: str | None = None
+    description: str | None = None
+    data_scope: Literal["all", "org_and_children", "self"] | None = None
+    permissions: list[str] | None = None
+    status: Literal["active", "disabled"] | None = None
+
+
 class CreateUserReq(StrictModel):
     username: str
     display_name: str
-    allowed_gates: list[str] = Field(
-        default_factory=lambda: ["confirm_design_scope", "confirm_design", "confirm_code", "git_authorize"]
-    )
-    is_admin: bool = False
+    org_id: str | None = None
+    role_id: str | None = None
+    role_code: str | None = None
+    password: str | None = None
+    must_change_password: bool = True
 
 
 class UpdateUserReq(StrictModel):
     display_name: str | None = None
-    allowed_gates: list[str] | None = None
-    is_admin: bool | None = None
-    status: str | None = None
+    org_id: str | None = None
+    role_id: str | None = None
+    role_code: str | None = None
+    status: Literal["active", "disabled"] | None = None
+    reset_password: bool = False
+    new_password: str | None = None
+    must_change_password: bool | None = None
     reset_key: bool = False
 
 
 class LoginReq(StrictModel):
-    personal_key: str
+    username: str | None = None
+    password: str | None = None
+    personal_key: str | None = None
+
+
+class ChangePasswordReq(StrictModel):
+    old_password: str
+    new_password: str
 
 
 class CreateProjectReq(StrictModel):

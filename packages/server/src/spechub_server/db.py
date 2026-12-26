@@ -43,6 +43,12 @@ async def init_db(engine: AsyncEngine | None = None) -> None:
     eng = engine or get_engine()
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    # Seed default root org, 4 built-in roles (系统管理员/总监/组长/组员), and default `admin` account
+    from spechub_server.auth import ensure_seed_data
+
+    factory = async_sessionmaker(eng, expire_on_commit=False, class_=AsyncSession)
+    async with factory() as session:
+        await ensure_seed_data(session)
 
 
 async def dispose_engine() -> None:

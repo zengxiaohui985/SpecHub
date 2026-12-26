@@ -43,7 +43,8 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def csrf_origin_guard(request: Request, call_next):
-        if request.method in ("POST", "PUT", "PATCH", "DELETE") and "spechub_key" in request.cookies:
+        has_auth_cookie = ("spechub_session" in request.cookies) or ("spechub_key" in request.cookies)
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and has_auth_cookie:
             origin = request.headers.get("origin")
             host = request.headers.get("host")
             if origin and host and urlparse(origin).netloc != host:
