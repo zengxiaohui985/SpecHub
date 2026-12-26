@@ -18,28 +18,34 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 _THEME_VARS = r"""
 :root{
-  --bg:#f4f6f9;--sidebar:#f8fafc;--card:#ffffff;--content:#f4f6fa;
-  --bd:#e2e7ee;--bd-soft:#edf1f5;--fg:#17202c;--sub:#64748b;--ph:#94a3b8;
-  --pri:#2563eb;--pri-fg:#ffffff;--pri-soft:rgba(37,99,235,.10);
-  --ok:#16a34a;--ok-soft:rgba(22,163,74,.11);--ok-bd:rgba(22,163,74,.30);
-  --warn:#d97706;--warn-soft:rgba(217,119,6,.12);--warn-bd:rgba(217,119,6,.36);
-  --err:#dc2626;--err-soft:rgba(220,38,38,.10);--err-bd:rgba(220,38,38,.32);
-  --pri-bd:rgba(37,99,235,.32);
-  --mut-soft:rgba(100,116,139,.12);
-  --c1:#3b82f6;--c2:#8b5cf6;--c3:#10b981;--c4:#f59e0b;
+  --bg:#eff1f5;--sidebar:#f7f8fa;--card:#ffffff;--content:#f5f7fa;
+  --recessed:#e6e9f0;--control:#ffffff;--hover:rgba(15,23,42,.04);--selected:rgba(29,78,216,.09);
+  --bd:#dce1ea;--bd-soft:#eaedf3;--fg:#111827;--fg-2:#374151;--sub:#556070;--ph:#626d7f;
+  --feature:#151c28;--feature-2:#1f293b;--feature-fg:#f8fafc;--feature-sub:#9fb0c8;--feature-line:rgba(255,255,255,.12);
+  --pri:#1d4ed8;--pri-hover:#1e40af;--pri-fg:#ffffff;--pri-soft:rgba(29,78,216,.09);--pri-bd:rgba(29,78,216,.32);
+  --ok:#15803d;--ok-soft:rgba(21,128,61,.10);--ok-bd:rgba(21,128,61,.28);
+  --warn:#b45309;--warn-soft:rgba(180,83,9,.10);--warn-bd:rgba(180,83,9,.32);
+  --err:#b91c1c;--err-soft:rgba(185,28,28,.09);--err-bd:rgba(185,28,28,.30);
+  --mut-soft:rgba(85,96,112,.11);
+  --c1:#1d4ed8;--c2:#6d28d9;--c3:#0f766e;--c4:#b45309;
   --shadow:0 1px 2px rgba(15,23,42,.04);
+  --shadow-ctrl:0 1px 2px rgba(15,23,42,.10),0 0 0 1px rgba(15,23,42,.06);
+  --ring:0 0 0 2px var(--card),0 0 0 4px var(--pri);
 }
 [data-theme="dark"]{
-  --bg:#0d1117;--sidebar:#11161f;--card:#161b22;--content:#0f141c;
-  --bd:#2b323d;--bd-soft:#212731;--fg:#e6edf3;--sub:#919dad;--ph:#606d7e;
-  --pri:#3b82f6;--pri-fg:#ffffff;--pri-soft:rgba(59,130,246,.16);
-  --ok:#22c55e;--ok-soft:rgba(34,197,94,.16);--ok-bd:rgba(34,197,94,.36);
-  --warn:#f59e0b;--warn-soft:rgba(245,158,11,.16);--warn-bd:rgba(245,158,11,.42);
-  --err:#ef4444;--err-soft:rgba(239,68,68,.16);--err-bd:rgba(239,68,68,.38);
-  --pri-bd:rgba(59,130,246,.38);
-  --mut-soft:rgba(145,157,173,.16);
-  --c1:#60a5fa;--c2:#a78bfa;--c3:#34d399;--c4:#fbbf24;
-  --shadow:none;
+  --bg:#0b0e14;--sidebar:#10141c;--card:#151a24;--content:#1a202c;
+  --recessed:#0e121a;--control:#232b3a;--hover:rgba(255,255,255,.045);--selected:rgba(96,165,250,.15);
+  --bd:#263042;--bd-soft:#1e2635;--fg:#f1f5f9;--fg-2:#cbd5e1;--sub:#94a3b8;--ph:#7b8aa0;
+  --feature:#1c2536;--feature-2:#253147;--feature-fg:#f8fafc;--feature-sub:#a7b7ce;--feature-line:rgba(255,255,255,.14);
+  --pri:#2563eb;--pri-hover:#3b82f6;--pri-fg:#ffffff;--pri-soft:rgba(59,130,246,.16);--pri-bd:rgba(96,165,250,.38);
+  --ok:#22c55e;--ok-soft:rgba(34,197,94,.14);--ok-bd:rgba(34,197,94,.34);
+  --warn:#f59e0b;--warn-soft:rgba(245,158,11,.15);--warn-bd:rgba(245,158,11,.38);
+  --err:#f87171;--err-soft:rgba(248,113,113,.14);--err-bd:rgba(248,113,113,.36);
+  --mut-soft:rgba(148,163,184,.15);
+  --c1:#60a5fa;--c2:#a78bfa;--c3:#2dd4bf;--c4:#fbbf24;
+  --shadow:0 1px 0 rgba(255,255,255,.03) inset;
+  --shadow-ctrl:0 1px 2px rgba(0,0,0,.35),0 0 0 1px rgba(255,255,255,.08);
+  --ring:0 0 0 2px var(--card),0 0 0 4px #60a5fa;
 }
 """
 
@@ -54,28 +60,39 @@ _LOGIN_HTML = (
     + _THEME_VARS
     + r"""
 *{box-sizing:border-box}
+:focus-visible{outline:none;box-shadow:var(--ring)!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;font-size:13px;padding:20px}
-.box{width:min(420px,100%);background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:28px 26px;box-shadow:0 12px 36px rgba(15,23,42,.08);display:flex;flex-direction:column;gap:18px}
+.box{width:min(420px,100%);background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:28px 26px;box-shadow:0 14px 40px rgba(15,23,42,.08);display:flex;flex-direction:column;gap:18px}
 .brand{display:flex;align-items:center;gap:12px}
-.logo{width:38px;height:38px;border-radius:10px;background:var(--pri);color:#fff;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.logo{width:38px;height:38px;border-radius:10px;background:var(--feature);color:var(--feature-fg);display:flex;align-items:center;justify-content:center;flex-shrink:0}
 h1{margin:0;font-size:19px;font-weight:700;line-height:1.2}
 .sub{font-size:12px;color:var(--sub);margin-top:2px}
-.note{padding:11px 13px;border-radius:10px;background:var(--pri-soft);color:var(--pri);font-size:12px;line-height:1.5}
-.err{padding:10px 12px;border-radius:9px;background:var(--err-soft);color:var(--err);font-size:12px;display:none}
-label{font-size:12px;font-weight:600;display:block;margin-bottom:6px}
-input{width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--bd);background:var(--content);color:var(--fg);font-size:13px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;outline:none}
+.note{padding:11px 13px;border-radius:10px;background:var(--pri-soft);border:1px solid var(--pri-bd);color:var(--pri);font-size:12px;line-height:1.55}
+.err{padding:10px 12px;border-radius:9px;background:var(--err-soft);border:1px solid var(--err-bd);color:var(--err);font-size:12px;display:none}
+label{font-size:12px;font-weight:600;display:block;margin-bottom:6px;color:var(--fg)}
+.pwd-wrap{position:relative;display:flex;align-items:center}
+input{width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--bd);background:var(--content);color:var(--fg);font-size:13px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;outline:none;transition:border-color .14s}
+.pwd-wrap input{padding-right:46px}
+input::placeholder{color:var(--ph)}
 input:focus{border-color:var(--pri)}
-.btn{width:100%;padding:10px 14px;border-radius:9px;border:1px solid var(--bd);background:var(--card);color:var(--fg);font-size:13px;font-weight:600;cursor:pointer}
+.pwd-eye{position:absolute;right:6px;border:none;background:transparent;color:var(--sub);cursor:pointer;padding:4px 7px;border-radius:6px;font-size:12px}
+.pwd-eye:hover{color:var(--fg);background:var(--hover)}
+.btn{width:100%;min-height:38px;padding:9px 14px;border-radius:9px;border:1px solid var(--bd);background:var(--card);color:var(--fg);font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;transition:background .14s,border-color .14s,opacity .14s}
+.btn:hover:not(:disabled){background:var(--content);border-color:var(--sub)}
+.btn:disabled{opacity:.55;cursor:not-allowed}
 .btn-pri{background:var(--pri);border-color:var(--pri);color:#fff}
-.btn-pri:hover{opacity:.93}
+.btn-pri:hover:not(:disabled){background:var(--pri-hover);border-color:var(--pri-hover)}
+.spin{width:13px;height:13px;border-radius:99px;border:2px solid currentColor;border-top-color:transparent;display:inline-block;animation:shSpin .7s linear infinite}
+@keyframes shSpin{to{transform:rotate(360deg)}}
 .foot{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--sub);padding-top:10px;border-top:1px solid var(--bd-soft)}
-.link-btn{border:none;background:none;color:var(--pri);cursor:pointer;font-size:12px;padding:0}
+.link-btn{border:none;background:none;color:var(--pri);cursor:pointer;font-size:12px;padding:2px 4px;border-radius:4px}
 </style>
 </head>
 <body>
 <div class="box">
   <div class="brand">
-    <div class="logo">
+    <div class="logo" aria-hidden="true">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7l9 5 9-5-9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg>
     </div>
     <div><h1>SpecHub</h1><div class="sub">规范驱动研发协作台</div></div>
@@ -83,29 +100,35 @@ input:focus{border-color:var(--pri)}
   <div id="mode-note" class="note" style="display:none">
     当前服务端为<b>本机单人免密模式（<code>auth_mode=off</code>）</b>，可直接进入看板；也可在下方使用团队账号密码（默认 <code>admin</code>）登录切换身份。
   </div>
-  <div id="err-box" class="err"></div>
+  <div id="err-box" class="err" role="alert" aria-live="assertive"></div>
   <form onsubmit="doLogin(event)" style="display:flex;flex-direction:column;gap:12px">
     <div>
-      <label for="uname-input">登录账号</label>
+      <label for="uname-input">登录账号 <span style="color:var(--err)">*</span></label>
       <input id="uname-input" type="text" placeholder="请输入账号（例如 admin）" autocomplete="username">
     </div>
     <div>
-      <label for="pwd-input">登录密码</label>
-      <input id="pwd-input" type="password" placeholder="请输入登录密码" autocomplete="current-password">
+      <label for="pwd-input">登录密码 <span style="color:var(--err)">*</span></label>
+      <div class="pwd-wrap">
+        <input id="pwd-input" type="password" placeholder="请输入登录密码" autocomplete="current-password">
+        <button type="button" class="pwd-eye" aria-label="显示或隐藏密码" onclick="togglePwd('pwd-input', this)">显示</button>
+      </div>
     </div>
-    <button type="submit" class="btn btn-pri">账号密码登录</button>
+    <button id="login-submit-btn" type="submit" class="btn btn-pri">账号密码登录</button>
   </form>
   <button id="guest-btn" class="btn" style="display:none" onclick="location.href='/board'">以本地开发者 (local-dev) 直接进入</button>
   <details style="border-top:1px solid var(--bd-soft);padding-top:10px">
     <summary style="font-size:12px;color:var(--sub);cursor:pointer;user-select:none">使用个人 CLI 访问 Key 登录（兼容方式）</summary>
     <form onsubmit="doKeyLogin(event)" style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
-      <input id="key-input" type="password" placeholder="sh_xxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="off">
-      <button type="submit" class="btn">使用访问 Key 登录</button>
+      <div class="pwd-wrap">
+        <input id="key-input" type="password" placeholder="sh_xxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="off">
+        <button type="button" class="pwd-eye" aria-label="显示或隐藏访问 Key" onclick="togglePwd('key-input', this)">显示</button>
+      </div>
+      <button id="key-submit-btn" type="submit" class="btn">使用访问 Key 登录</button>
     </form>
   </details>
   <div class="foot">
     <span>网页使用独立 HttpOnly 会话，与 CLI Key 隔离</span>
-    <button class="link-btn" onclick="toggleTheme()">切换深浅色</button>
+    <button type="button" class="link-btn" onclick="toggleTheme()">切换深浅色</button>
   </div>
 </div>
 <script>
@@ -113,6 +136,13 @@ function applyTheme(t){ document.documentElement.setAttribute("data-theme", t); 
 function toggleTheme(){
   const next = (document.documentElement.getAttribute("data-theme")||"light")==="dark" ? "light" : "dark";
   localStorage.setItem("spechub_theme", next); applyTheme(next);
+}
+function togglePwd(id, btn){
+  const el = document.getElementById(id);
+  if(!el) return;
+  const show = el.type === "password";
+  el.type = show ? "text" : "password";
+  btn.textContent = show ? "隐藏" : "显示";
 }
 const saved = localStorage.getItem("spechub_theme");
 const sysDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -125,21 +155,31 @@ fetch("/api/v1/auth/mode").then(r => r.json()).then(res => {
   }
 }).catch(()=>{});
 
-async function submitLoginPayload(payload){
+async function submitLoginPayload(payload, btnId){
   const errBox = document.getElementById("err-box");
+  const btn = document.getElementById(btnId);
+  const orig = btn ? btn.innerHTML : "";
   errBox.style.display = "none";
-  const r = await fetch("/api/v1/auth/login", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
-  });
-  const data = await r.json();
-  if(!data.ok){
-    errBox.textContent = data.message || "登录失败，请检查账号或密码。";
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 登录中…'; }
+  try{
+    const r = await fetch("/api/v1/auth/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await r.json();
+    if(!data.ok){
+      errBox.textContent = data.message || "登录失败，请检查账号或密码。";
+      errBox.style.display = "block";
+      return;
+    }
+    localStorage.removeItem("spechub_key");
+    location.href = "/board";
+  }catch(_e){
+    errBox.textContent = "网络异常，请稍后重试。";
     errBox.style.display = "block";
-    return;
+  }finally{
+    if(btn){ btn.disabled = false; btn.innerHTML = orig; }
   }
-  localStorage.removeItem("spechub_key");
-  location.href = "/board";
 }
 async function doLogin(e){
   e.preventDefault();
@@ -147,18 +187,22 @@ async function doLogin(e){
   const password = document.getElementById("pwd-input").value;
   if(!username || !password){
     const errBox = document.getElementById("err-box");
-    errBox.textContent = "请输入登录账号和密码"; errBox.style.display = "block"; return;
+    errBox.textContent = "请输入登录账号和密码"; errBox.style.display = "block";
+    (!username ? document.getElementById("uname-input") : document.getElementById("pwd-input")).focus();
+    return;
   }
-  await submitLoginPayload({ username, password });
+  await submitLoginPayload({ username, password }, "login-submit-btn");
 }
 async function doKeyLogin(e){
   e.preventDefault();
   const key = document.getElementById("key-input").value.trim();
   if(!key){
     const errBox = document.getElementById("err-box");
-    errBox.textContent = "请输入个人访问 Key（以 sh_ 开头）"; errBox.style.display = "block"; return;
+    errBox.textContent = "请输入个人访问 Key（以 sh_ 开头）"; errBox.style.display = "block";
+    document.getElementById("key-input").focus();
+    return;
   }
-  await submitLoginPayload({ personal_key: key });
+  await submitLoginPayload({ personal_key: key }, "key-submit-btn");
 }
 </script>
 </body>
@@ -180,6 +224,8 @@ _APP_HTML = (
     + _THEME_VARS
     + r"""
 *{box-sizing:border-box}
+:focus-visible{outline:none;box-shadow:var(--ring)!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 html,body{margin:0;padding:0;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;font-size:13px;line-height:1.5;-webkit-font-smoothing:antialiased}
 code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px}
 code{background:var(--content);border:1px solid var(--bd-soft);padding:1px 5px;border-radius:5px}
@@ -188,21 +234,23 @@ code{background:var(--content);border:1px solid var(--bd-soft);padding:1px 5px;b
 .app{display:flex;min-height:100vh}
 
 /* Sidebar */
-aside{width:224px;flex-shrink:0;background:var(--sidebar);border-right:1px solid var(--bd);display:flex;flex-direction:column;justify-content:space-between}
-.side-top{padding:16px 12px;display:flex;flex-direction:column;gap:16px}
-.brand{display:flex;align-items:center;gap:10px;padding:2px 6px;border:none;background:none;color:var(--fg);cursor:pointer;text-align:left;width:100%}
-.brand-logo{width:32px;height:32px;border-radius:9px;background:var(--pri);color:var(--pri-fg);display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.app>aside{width:228px;flex-shrink:0;background:var(--sidebar);border-right:1px solid var(--bd);display:flex;flex-direction:column;justify-content:space-between;position:sticky;top:0;height:100vh}
+.side-top{padding:16px 12px;display:flex;flex-direction:column;gap:14px;overflow-y:auto}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 6px;border:none;background:none;color:var(--fg);cursor:pointer;text-align:left;width:100%;border-radius:9px}
+.brand:hover{background:var(--hover)}
+.brand-logo{width:32px;height:32px;border-radius:9px;background:var(--feature);color:var(--feature-fg);display:flex;align-items:center;justify-content:center;flex-shrink:0}
 .brand-name{font-weight:700;font-size:14px;line-height:1.2}
 .brand-sub{font-size:12px;color:var(--sub);margin-top:1px}
-nav{display:flex;flex-direction:column;gap:3px}
-.nav-group{font-size:12px;color:var(--sub);padding:12px 10px 4px;opacity:.8}
-.nav-btn{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;border:none;background:transparent;color:var(--sub);font-size:13px;font-weight:500;cursor:pointer;text-align:left;transition:background .14s,color .14s}
-.nav-btn:hover{background:var(--content);color:var(--fg)}
-.nav-btn.active{background:var(--pri-soft);color:var(--pri);font-weight:600}
+nav{display:flex;flex-direction:column;gap:2px}
+.nav-group{font-size:12px;color:var(--sub);padding:12px 10px 4px;font-weight:600;letter-spacing:.02em}
+.nav-btn{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--fg-2);font-size:13px;font-weight:500;cursor:pointer;text-align:left;transition:background .14s,color .14s,border-color .14s;position:relative}
+.nav-btn:hover{background:var(--hover);color:var(--fg)}
+.nav-btn.active{background:var(--card);color:var(--fg);font-weight:600;border-color:var(--bd);box-shadow:var(--shadow-ctrl)}
+.nav-btn.active::before{content:"";position:absolute;left:0;top:7px;bottom:7px;width:3px;border-radius:0 3px 3px 0;background:var(--pri)}
 .nav-lbl{display:flex;align-items:center;gap:8px;min-width:0}
-.side-foot{padding:14px;border-top:1px solid var(--bd);display:flex;flex-direction:column;gap:10px;font-size:12px}
+.side-foot{padding:12px 14px;border-top:1px solid var(--bd);display:flex;flex-direction:column;gap:10px;font-size:12px}
 .user-row{display:flex;align-items:center;gap:9px;min-width:0}
-.avatar{width:28px;height:28px;border-radius:99px;background:var(--pri-soft);color:var(--pri);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;flex-shrink:0}
+.avatar{width:30px;height:30px;border-radius:99px;background:var(--feature);color:var(--feature-fg);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;flex-shrink:0}
 .user-meta{min-width:0;flex:1}
 .user-name{font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .user-role{color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -210,9 +258,9 @@ nav{display:flex;flex-direction:column;gap:3px}
 .dot-live{width:7px;height:7px;border-radius:99px;background:var(--ok);display:inline-block;margin-right:6px;animation:shPulse 2s ease-in-out infinite}
 @keyframes shPulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.22);opacity:.65}}
 
-/* Layout Shell */
+/* Layout Shell — Fluid full-width workspace (wide-screen utilization >= 88%) */
 .main-wrap{flex:1;min-width:0;display:flex;flex-direction:column}
-header{position:sticky;top:0;z-index:20;background:var(--card);border-bottom:1px solid var(--bd);padding:12px 28px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{position:sticky;top:0;z-index:20;background:var(--card);border-bottom:1px solid var(--bd);padding:11px 24px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .hdr-left{min-width:0}
 .hdr-title{font-size:16px;font-weight:700;margin:0;line-height:1.25}
 .hdr-sub{font-size:12px;color:var(--sub);margin:2px 0 0}
@@ -220,23 +268,32 @@ header{position:sticky;top:0;z-index:20;background:var(--card);border-bottom:1px
 .crumb-back{border:none;background:none;padding:0;color:var(--sub);font-size:12px;font-weight:500;cursor:pointer}
 .crumb-back:hover{color:var(--pri)}
 .hdr-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-main{padding:24px 28px 48px;max-width:1280px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:22px;min-width:0}
+main{padding:20px 24px 48px;max-width:1920px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:18px;min-width:0}
 
-/* Controls */
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--card);color:var(--fg);font-size:12px;font-weight:500;cursor:pointer;text-decoration:none;white-space:nowrap;transition:border-color .14s,background .14s}
-.btn:hover{border-color:var(--pri)}
-.btn-sm{padding:4px 9px;font-size:12px}
+/* Controls — Tactile recessed segments & crisp buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--bd);background:var(--card);color:var(--fg);font-size:12px;font-weight:500;cursor:pointer;text-decoration:none;white-space:nowrap;transition:border-color .14s,background .14s,transform .1s}
+.btn:hover:not(:disabled){border-color:var(--sub);background:var(--content)}
+.btn:active:not(:disabled){transform:scale(.98)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-sm{min-height:28px;padding:0 10px;font-size:12px}
 .btn-pri{background:var(--pri);border-color:var(--pri);color:var(--pri-fg);font-weight:600}
-.btn-pri:hover{opacity:.92;border-color:var(--pri)}
+.btn-pri:hover:not(:disabled){background:var(--pri-hover);border-color:var(--pri-hover)}
 .btn-err-solid{background:var(--err);border-color:var(--err);color:#fff;font-weight:600}
+.btn-err-solid:hover:not(:disabled){opacity:.92;background:var(--err)}
 .btn-err-ghost{color:var(--err);border-color:transparent;background:transparent}
-.btn-err-ghost:hover{text-decoration:underline;border-color:transparent}
-.btn-err{color:var(--err)}
-.btn-err:hover{border-color:var(--err-bd);background:var(--err-soft)}
+.btn-err-ghost:hover:not(:disabled){text-decoration:underline;border-color:transparent;background:transparent}
+.btn-err{color:var(--err);border-color:var(--err-bd)}
+.btn-err:hover:not(:disabled){border-color:var(--err);background:var(--err-soft)}
 .btn-ok{background:var(--ok);border-color:var(--ok);color:#fff;font-weight:600}
 .btn-link{border:none;background:none;padding:0;color:var(--sub);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
 .btn-link:hover{color:var(--fg)}
-.input,select,textarea{padding:7px 11px;border-radius:8px;border:1px solid var(--bd);background:var(--content);color:var(--fg);font-size:12px;font-family:inherit;outline:none}
+.spin{width:12px;height:12px;border-radius:99px;border:2px solid currentColor;border-top-color:transparent;display:inline-block;animation:shSpin .7s linear infinite}
+@keyframes shSpin{to{transform:rotate(360deg)}}
+.pwd-wrap{position:relative;display:flex;align-items:center}
+.pwd-wrap .input{padding-right:48px}
+.pwd-eye{position:absolute;right:5px;border:none;background:transparent;color:var(--sub);cursor:pointer;padding:3px 7px;border-radius:6px;font-size:12px}
+.pwd-eye:hover{color:var(--fg);background:var(--hover)}
+.input,select,textarea{padding:7px 11px;border-radius:8px;border:1px solid var(--bd);background:var(--content);color:var(--fg);font-size:12px;font-family:inherit;outline:none;transition:border-color .14s}
 .input:focus,select:focus,textarea:focus{border-color:var(--pri)}
 .input::placeholder,textarea::placeholder{color:var(--ph)}
 textarea{width:100%;resize:vertical;line-height:1.6}
@@ -293,21 +350,77 @@ textarea{width:100%;resize:vertical;line-height:1.6}
 .mline.done{background:var(--ok)}
 .mini-lbl{font-size:12px;color:var(--sub)}
 
-/* Toolbar */
-.toolbar{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+/* Toolbar & Recessed Segmented Controls */
+.toolbar{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;box-shadow:var(--shadow)}
 .tb-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:0}
-.seg{display:flex;gap:2px;background:var(--content);border:1px solid var(--bd);border-radius:8px;padding:2px}
-.pill{padding:5px 11px;border-radius:6px;border:none;background:transparent;color:var(--sub);font-size:12px;cursor:pointer;font-weight:500;white-space:nowrap}
+.seg{display:inline-flex;gap:2px;background:var(--recessed);border-radius:9px;padding:3px;box-shadow:inset 0 1px 2px rgba(15,23,42,.08)}
+.pill{padding:5px 11px;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--sub);font-size:12px;cursor:pointer;font-weight:500;white-space:nowrap;transition:background .14s,color .14s,box-shadow .14s}
 .pill:hover{color:var(--fg)}
-.pill.active{background:var(--pri-soft);color:var(--pri);font-weight:600}
+.pill.active{background:var(--control);color:var(--fg);font-weight:600;box-shadow:var(--shadow-ctrl)}
 
-/* Team Kanban & Grouped Story List */
+/* Deep-ink Feature Card, Continuous Review Bar, Org Chips, Trend Chart, Monitor Strip */
+.feature-card{background:var(--feature);color:var(--feature-fg);border-radius:14px;padding:20px 22px;display:flex;flex-direction:column;justify-content:space-between;gap:14px;box-shadow:0 6px 20px rgba(15,23,42,.12)}
+.feature-card .f-lbl{font-size:12px;color:var(--feature-sub);font-weight:500}
+.feature-card .f-val{font-size:32px;font-weight:700;line-height:1.1;letter-spacing:-.02em}
+.feature-card .f-sub{font-size:12px;color:var(--feature-sub)}
+.feature-card .f-div{height:1px;background:var(--feature-line)}
+.feature-card .f-btn{background:#ffffff;color:#111827;border:none;border-radius:8px;padding:8px 14px;font-size:12px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:opacity .14s}
+.feature-card .f-btn:hover{opacity:.92}
+
+.review-nav{background:var(--feature);color:var(--feature-fg);border-radius:12px;padding:10px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.review-nav .rn-btn{background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);color:#fff;border-radius:7px;padding:5px 11px;font-size:12px;cursor:pointer}
+.review-nav .rn-btn:hover:not(:disabled){background:rgba(255,255,255,.18)}
+.review-nav .rn-btn:disabled{opacity:.4;cursor:not-allowed}
+
+.scope-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.org-chip{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:9px;border:1px solid var(--bd);background:var(--card);color:var(--fg-2);font-size:12px;cursor:pointer;transition:background .14s,border-color .14s}
+.org-chip:hover{border-color:var(--sub);background:var(--content)}
+.org-chip.active{background:var(--selected);border-color:var(--pri);color:var(--fg);font-weight:600}
+.org-chip .chk-mark{width:14px;height:14px;border-radius:4px;border:1px solid var(--bd);display:inline-flex;align-items:center;justify-content:center;font-size:10px;flex-shrink:0}
+.org-chip.active .chk-mark{background:var(--pri);border-color:var(--pri);color:#fff}
+
+.stat-strip{background:var(--card);border:1px solid var(--bd);border-radius:12px;box-shadow:var(--shadow);display:grid;grid-template-columns:repeat(4,minmax(0,1fr));overflow:hidden}
+.stat-cell{padding:12px 16px;border-right:1px solid var(--bd-soft);display:flex;flex-direction:column;gap:2px}
+.stat-cell:last-child{border-right:none}
+.stat-k{font-size:12px;color:var(--sub)}
+.stat-v{font-size:20px;font-weight:700;color:var(--fg)}
+
+.alert-card{background:var(--card);border:1px solid var(--err-bd);border-left:4px solid var(--err);border-radius:11px;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.alert-card.warn{border-color:var(--warn-bd);border-left-color:var(--warn)}
+
+.sort-th button{border:none;background:none;color:inherit;font-weight:600;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;padding:0}
+.sort-th button:hover{color:var(--fg)}
+tr.drill-row{cursor:pointer;transition:background .12s}
+tr.drill-row:hover{background:var(--hover)}
+tr.drill-row.active-row{background:var(--selected)}
+.drill-ind{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--sub);white-space:nowrap}
+tr.drill-row.active-row .drill-ind{color:var(--pri);font-weight:600}
+
+/* Accessible Texture Token Stacked Bar */
+.tok-row{display:flex;flex-direction:column;gap:6px;padding:10px 0;border-bottom:1px solid var(--bd-soft)}
+.tok-row:last-child{border-bottom:none;padding-bottom:0}
+.tok-bar{height:14px;border-radius:5px;background:var(--recessed);overflow:hidden;display:flex;gap:1px}
+.seg-in{background:var(--c1)}
+.seg-out{background:repeating-linear-gradient(45deg,var(--c2),var(--c2) 4px,rgba(255,255,255,.32) 4px,rgba(255,255,255,.32) 7px)}
+.seg-cache{background:repeating-linear-gradient(-45deg,var(--c3),var(--c3) 3px,rgba(255,255,255,.28) 3px,rgba(255,255,255,.28) 6px)}
+.tok-inline{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--sub)}
+.swatch{width:10px;height:10px;border-radius:3px;display:inline-block;margin-right:5px;vertical-align:-1px}
+
+/* Pure SVG Trend Chart */
+.chart-svg{width:100%;height:190px;display:block}
+.chart-tip{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:8px 12px;border-radius:8px;background:var(--content);border:1px solid var(--bd-soft);font-size:12px;margin-top:8px}
+
+/* Subtle Loading Skeleton */
+.skel{border-radius:10px;background:linear-gradient(90deg,var(--content) 25%,var(--bd-soft) 50%,var(--content) 75%);background-size:200% 100%;animation:shSkel 1.4s ease infinite;min-height:68px}
+@keyframes shSkel{0%{background-position:200% 0}100%{background-position:-200% 0}}
+
+/* Team Kanban & Grouped Story List — Fluid 5-Column Grid */
 .sel-wrap{position:relative;display:inline-flex;align-items:center}
 .sel-wrap select{appearance:none;-webkit-appearance:none;padding:7px 28px 7px 11px;cursor:pointer}
 .sel-wrap::after{content:"▾";position:absolute;right:10px;pointer-events:none;font-size:12px;color:var(--sub)}
 .toolbar-sep{width:100%;height:1px;background:var(--bd-soft);margin:2px 0}
-.kanban{display:flex;gap:14px;overflow-x:auto;padding-bottom:8px;align-items:stretch}
-.kcol{background:var(--content);border:1px solid var(--bd);border-radius:16px;flex:1;min-width:232px;display:flex;flex-direction:column;overflow:hidden}
+.kanban{display:grid;grid-template-columns:repeat(5,minmax(224px,1fr));gap:12px;overflow-x:auto;padding-bottom:8px;align-items:stretch}
+.kcol{background:var(--content);border:1px solid var(--bd);border-radius:14px;min-width:224px;display:flex;flex-direction:column;overflow:hidden}
 .kcol-hdr{background:var(--card);border-bottom:1px solid var(--bd);padding:12px 14px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-shrink:0}
 .kcol-hdr-left{display:flex;align-items:center;gap:10px;min-width:0}
 .kcol-idx{width:24px;height:24px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:700;flex-shrink:0}
@@ -392,25 +505,36 @@ details.dbg>summary::-webkit-details-marker{display:none}
 details.dbg[open]>summary{color:var(--fg);margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--bd)}
 .dbg-row{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--sub);padding:3px 0;flex-wrap:wrap}
 
-/* Artifacts split reader */
-.art-grid{display:grid;grid-template-columns:236px minmax(0,1fr);gap:14px;align-items:start}
-@media (max-width:960px){.art-grid{grid-template-columns:1fr}}
-.art-list{display:flex;flex-direction:column;gap:8px}
-.art-group-title{font-size:11.5px;font-weight:600;color:var(--sub);padding:2px 2px 0;display:flex;justify-content:space-between;align-items:center}
+/* Artifacts Full-Width Document Studio (Stage-Grouped Chinese Navigation) */
+.tab-body.flush{padding:0;gap:0}
+.art-studio{display:grid;grid-template-columns:272px minmax(0,1fr);min-height:660px}
+@media (max-width:960px){.art-studio{grid-template-columns:1fr}}
+.art-nav{background:var(--sidebar);border-right:1px solid var(--bd);padding:16px 12px;display:flex;flex-direction:column;justify-content:flex-start;gap:14px;overflow-y:auto;width:100%;height:auto;position:static}
+@media (max-width:960px){.art-nav{border-right:none;border-bottom:1px solid var(--bd);max-height:none}}
+.stage-grp{display:flex;flex-direction:column;gap:4px}
+.stage-hdr{display:flex;align-items:center;justify-content:space-between;padding:0 8px 4px;font-size:12px;font-weight:700;color:var(--sub)}
+.stage-num{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:5px;background:var(--recessed);color:var(--fg-2);font-size:12px;font-weight:700;margin-right:6px}
+.doc-item{width:100%;text-align:left;padding:10px 11px;border-radius:9px;border:1px solid transparent;background:transparent;color:var(--fg);cursor:pointer;display:flex;flex-direction:column;gap:4px;transition:background .12s,border-color .12s;position:relative}
+.doc-item:hover{background:var(--hover)}
+.doc-item.active{background:var(--card);border-color:var(--bd);box-shadow:var(--shadow-ctrl)}
+.doc-item.active::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:3px;border-radius:0 3px 3px 0;background:var(--pri)}
+.doc-item-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.doc-item-title{font-size:13px;font-weight:600;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.doc-item-sub{font-size:12px;color:var(--sub);display:flex;align-items:center;justify-content:space-between;gap:6px}
 .art-item{width:100%;text-align:left;padding:10px 11px;border-radius:10px;border:1px solid var(--bd);background:var(--content);color:var(--fg);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:border-color .14s}
 .art-item.active{background:var(--pri-soft);border-color:var(--pri-bd)}
-details.art-receipts{border:1px solid var(--bd);border-radius:10px;background:var(--content);padding:8px 10px}
-details.art-receipts>summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--sub);user-select:none;list-style-position:inside}
-details.art-receipts[open]>summary{color:var(--fg);margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--bd)}
-.art-receipts-list{display:flex;flex-direction:column;gap:6px;max-height:300px;overflow:auto}
-.art-view{border:1px solid var(--bd);border-radius:12px;background:var(--content);padding:14px 16px;min-width:0}
-.art-head{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid var(--bd);flex-wrap:wrap}
-.art-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.art-main{display:flex;flex-direction:column;min-width:0;background:var(--card)}
+.art-header{padding:16px 22px 14px;border-bottom:1px solid var(--bd-soft);display:flex;flex-direction:column;gap:12px}
+.art-cn-title{font-size:17px;font-weight:700;margin:0;line-height:1.3;display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--fg)}
+.art-meta-line{font-size:12px;color:var(--sub);margin-top:4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.art-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .art-toolbar .spacer{flex:1 1 auto}
-.art-ver-banner{border:1px solid var(--warn-bd);background:var(--warn-soft);color:var(--fg);border-radius:8px;padding:7px 10px;font-size:12px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.art-frame{width:100%;height:72vh;min-height:460px;border:1px solid var(--bd);border-radius:8px;background:#fff;display:block}
+.art-body-wrap{padding:14px 20px 18px;display:flex;flex-direction:column;gap:10px;flex:1;min-width:0}
+.art-ver-banner{border:1px solid var(--warn-bd);background:var(--warn-soft);color:var(--warn);border-radius:9px;padding:9px 13px;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.art-frame{width:100%;height:72vh;min-height:500px;border:1px solid var(--bd);border-radius:10px;background:var(--card);display:block}
 .art-chk{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--sub);cursor:pointer;user-select:none}
-pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;color:var(--fg);max-height:72vh;overflow:auto;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px}
+.art-foot{padding:9px 22px;border-top:1px solid var(--bd-soft);background:var(--content);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--sub)}
+pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.65;color:var(--fg);max-height:72vh;overflow:auto;background:var(--content);border:1px solid var(--bd);border-radius:10px;padding:14px 16px}
 pre.code-doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6;color:var(--fg);background:var(--content);border:1px solid var(--bd);border-radius:10px;padding:12px}
 
 /* Token stacked bars & tables */
@@ -444,22 +568,25 @@ td.num,th.num{text-align:right}
 .sys-strip{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .alert-item{padding:11px 14px;border-radius:10px;background:var(--err-soft);border:1px solid var(--err-bd);display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;color:var(--err);flex-wrap:wrap}
 .alert-item.warn{background:var(--warn-soft);border-color:var(--warn-bd);color:var(--warn)}
-.modal-bg{position:fixed;inset:0;z-index:60;background:rgba(15,23,42,.42);display:none;align-items:center;justify-content:center;padding:16px}
-.modal-bg.open{display:flex}
-.modal{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:22px;width:min(480px,96vw);display:flex;flex-direction:column;gap:14px;box-shadow:0 20px 50px rgba(0,0,0,.25)}
+.modal-bg{position:fixed;inset:0;z-index:60;background:rgba(15,23,42,.48);backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;padding:16px;opacity:0;pointer-events:none;transition:opacity .18s ease}
+.modal-bg.open{opacity:1;pointer-events:auto}
+.modal{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:22px;width:min(480px,96vw);display:flex;flex-direction:column;gap:14px;box-shadow:0 20px 50px rgba(0,0,0,.25);transform:scale(.96);transition:transform .18s ease}
+.modal-bg.open .modal{transform:scale(1)}
 .toast{position:fixed;bottom:20px;right:20px;z-index:80;background:var(--card);border:1px solid var(--bd);border-left:4px solid var(--pri);border-radius:10px;padding:10px 14px;box-shadow:0 10px 30px rgba(0,0,0,.18);font-size:12px;font-weight:500;max-width:380px}
 .toast.err{border-left-color:var(--err)}.toast.ok{border-left-color:var(--ok)}
 .chev{display:inline-block;transition:transform .14s}
 .chev.open{transform:rotate(90deg)}
 
-@media (max-width:1024px){
+@media (max-width:1180px){
   .span-8,.span-4,.span-7,.span-6,.span-5{grid-column:span 12}
   .rail{position:static}
   .kpi-4,.kpi-5{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .kanban{grid-template-columns:repeat(5,260px)}
 }
 @media (max-width:760px){
   .app{flex-direction:column}
-  aside{width:100%;border-right:none;border-bottom:1px solid var(--bd)}
+  .app>aside{width:100%;height:auto;position:static;border-right:none;border-bottom:1px solid var(--bd)}
+  .stat-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
   .side-top{padding:10px 12px;gap:10px}
   .nav-group{display:none}
   nav{flex-direction:row;overflow-x:auto;padding-bottom:2px}
@@ -593,12 +720,15 @@ td.num,th.num{text-align:right}
       <!-- SHARED ANALYTICS FILTER BAR -->
       <div id="analytics-filter-bar" class="toolbar hidden">
         <div class="tb-left">
-          <div class="seg">
+          <div class="seg" role="group" aria-label="统计时间范围">
             <button class="pill active" data-since="" onclick="setWindow('')">全部时间</button>
+            <button class="pill" data-since="720" onclick="setWindow('720')">近 30 天</button>
+            <button class="pill" data-since="168" onclick="setWindow('168')">近 7 天</button>
             <button class="pill" data-since="24" onclick="setWindow('24')">近 24 小时</button>
             <button class="pill" data-since="1" onclick="setWindow('1')">近 1 小时</button>
           </div>
-          <span class="sel-wrap"><select id="metrics-org-sel" onchange="state.metricsOrgId=this.value;loadMetricsOnly()"></select></span>
+          <span class="sel-wrap"><select id="metrics-org-sel" aria-label="按组织筛选" onchange="state.metricsOrgId=this.value;syncHash();loadMetricsOnly()"></select></span>
+          <button id="btn-clr-morg" class="btn btn-sm hidden" onclick="state.metricsOrgId='';syncMetricsOrgSelect();syncHash();loadMetricsOnly()">恢复全部组织 ×</button>
           <label class="chk" style="margin-left:6px">
             <input type="checkbox" id="excl-cancel" onchange="loadMetricsOnly()"> 排除已作废需求
           </label>
@@ -606,50 +736,59 @@ td.num,th.num{text-align:right}
         <span id="analytics-hint" style="font-size:12px;color:var(--sub)"></span>
       </div>
 
-      <!-- VIEW: EFFICIENCY METRICS -->
+      <!-- VIEW: EFFICIENCY METRICS (Analytical Chain: Deep-ink Anchor + Pure-SVG Trend + Sortable Org Drilldown + Textured Breakdown) -->
       <section id="view-efficiency" class="hidden" style="display:flex;flex-direction:column;gap:16px">
-        <div id="eff-kpis" class="kpi-5"></div>
-        <div class="card">
-          <div class="sec-hdr"><div><h2 class="sec-title">各组织研发效能对比</h2><p class="sec-sub">父组织自动汇总全部下级子组织；点击组织行可筛选该组织明细</p></div></div>
-          <div id="eff-orgs-table" class="table-wrap"></div>
-        </div>
-        <div class="two-col">
-          <div class="card span-6">
-            <div class="sec-hdr"><div><h2 class="sec-title">模型 Token 构成对比</h2><p class="sec-sub">输入 / 输出 / 缓存命中分布与命中率</p></div></div>
+        <div id="eff-hero" class="two-col" style="align-items:stretch"></div>
+        <div class="two-col" style="align-items:start">
+          <div class="card span-7">
+            <div class="sec-hdr"><div><h2 class="sec-title">各组织研发效能对比</h2><p class="sec-sub">父组织自动汇总全部下级子组织；点击表头排序，点击组织行锁定筛选作用域</p></div></div>
+            <div id="eff-orgs-table" class="table-wrap"></div>
+          </div>
+          <div class="card span-5">
+            <div class="sec-hdr"><div><h2 class="sec-title">模型 Token 构成对比</h2><p class="sec-sub">实色=输入 / 斜纹=输出 / 反斜纹=缓存命中，直接标出明细不靠悬停</p></div></div>
             <div id="chart-models"></div>
           </div>
+        </div>
+        <div class="two-col">
           <div class="card span-6">
             <div class="sec-hdr"><div><h2 class="sec-title">各角色阶段均耗与成本</h2><p class="sec-sub">含总指挥主会话成本，辅助选型 Flash 与强模型</p></div></div>
             <div id="roles-table" class="table-wrap"></div>
           </div>
-        </div>
-        <div class="two-col">
           <div class="card span-6">
             <div class="sec-hdr"><div><h2 class="sec-title">确认节点决策与等待耗时</h2><p class="sec-sub">统计通过、退回与微调比例及人均等待时长</p></div></div>
             <div id="gates-table" class="table-wrap"></div>
           </div>
-          <div class="card span-6">
-            <div class="sec-hdr"><div><h2 class="sec-title">规范扫描与误报豁免率</h2><p class="sec-sub">高豁免率规则需优先调优减少误报</p></div></div>
-            <div id="rules-table" class="table-wrap"></div>
-          </div>
+        </div>
+        <div class="card">
+          <div class="sec-hdr"><div><h2 class="sec-title">规范扫描与误报豁免率</h2><p class="sec-sub">高豁免率规则需优先调优减少误报</p></div></div>
+          <div id="rules-table" class="table-wrap"></div>
         </div>
       </section>
 
-      <!-- VIEW: RUNTIME MONITORING -->
+      <!-- VIEW: RUNTIME MONITORING (Alerts-First Triage) -->
       <section id="view-monitor" class="hidden" style="display:flex;flex-direction:column;gap:16px">
-        <div id="mon-kpis" class="kpi-4"></div>
-        <div id="mon-alerts" style="display:flex;flex-direction:column;gap:8px"></div>
-        <div class="two-col">
+        <div id="mon-kpis" class="stat-strip"></div>
+        <div class="two-col" style="align-items:start">
+          <div class="card span-7">
+            <div class="sec-hdr"><div><h2 class="sec-title">需要立即介入的运行告警</h2><p class="sec-sub">熔断保护与长时在途任务优先置顶，支持直达现场处置</p></div></div>
+            <div id="mon-alerts" style="display:flex;flex-direction:column;gap:10px"></div>
+          </div>
           <div class="card span-5">
             <div class="sec-hdr">
-              <div><h2 class="sec-title">错误码分布排行</h2><p class="sec-sub">点击任一错误码筛选下方异常流水</p></div>
-              <button id="btn-clr-err" class="btn btn-sm hidden" onclick="clearErrFilter()">清除筛选</button>
+              <div><h2 class="sec-title">错误码分布排行</h2><p class="sec-sub">点击任一错误码联动过滤下方异常流水</p></div>
+              <button id="btn-clr-err" class="btn btn-sm hidden" onclick="clearErrFilter()">清除筛选 ×</button>
             </div>
             <div id="chart-errors"></div>
           </div>
+        </div>
+        <div class="two-col" style="align-items:start">
           <div class="card span-7">
+            <div class="sec-hdr"><div><h2 class="sec-title">最近异常与拦截流水</h2><p id="err-filter-lbl" class="sec-sub">全部错误码</p></div></div>
+            <div id="recent-errors-table" class="table-wrap"></div>
+          </div>
+          <div class="card span-5">
             <div class="sec-hdr">
-              <div><h2 class="sec-title">MCP 工具调用热力榜</h2><p class="sec-sub">按异常数 / 调用量 / P95 响应耗时排序</p></div>
+              <div><h2 class="sec-title">MCP 工具调用热力榜</h2><p class="sec-sub">按异常数 / 调用量 / P95 排序</p></div>
               <div class="seg">
                 <button class="pill active" data-sort="errors" onclick="setToolSort('errors')">异常</button>
                 <button class="pill" data-sort="calls" onclick="setToolSort('calls')">调用</button>
@@ -658,10 +797,6 @@ td.num,th.num{text-align:right}
             </div>
             <div id="tools-table" class="table-wrap"></div>
           </div>
-        </div>
-        <div class="card">
-          <div class="sec-hdr"><div><h2 class="sec-title">最近异常与拦截流水</h2><p id="err-filter-lbl" class="sec-sub">全部错误码</p></div></div>
-          <div id="recent-errors-table" class="table-wrap"></div>
         </div>
       </section>
 
@@ -705,11 +840,11 @@ td.num,th.num{text-align:right}
 </div>
 
 <!-- NEW STORY GUIDE MODAL -->
-<div id="guide-modal" class="modal-bg" onclick="if(event.target===this)closeModal('guide-modal')">
+<div id="guide-modal" class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="guide-modal-title" onclick="if(event.target===this)closeModal('guide-modal')">
   <div class="modal">
     <div style="display:flex;justify-content:space-between;align-items:center">
-      <h2 style="margin:0;font-size:15px;font-weight:700">在终端发起一条新需求</h2>
-      <button class="btn btn-sm" onclick="closeModal('guide-modal')">关闭</button>
+      <h2 id="guide-modal-title" style="margin:0;font-size:15px;font-weight:700">在终端发起一条新需求</h2>
+      <button class="btn btn-sm" aria-label="关闭说明弹窗" onclick="closeModal('guide-modal')">关闭</button>
     </div>
     <p style="margin:0;font-size:12px;color:var(--sub);line-height:1.6">打开 OpenCode 2.x 并切换到 <code>spechub</code>，发送下面任意一句话即可。创建后会自动同步到这里：</p>
     <pre class="code-doc">用 spechub 做禅道需求 #78155
@@ -720,18 +855,18 @@ td.num,th.num{text-align:right}
 </div>
 
 <!-- DYNAMIC SYSTEM MODAL -->
-<div id="sys-modal" class="modal-bg" onclick="if(event.target===this && !state.modalLocked)closeModal('sys-modal')">
+<div id="sys-modal" class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="sys-modal-title" onclick="if(event.target===this && !state.modalLocked)closeModal('sys-modal')">
   <div class="modal" style="width:min(540px,96vw);max-height:88vh;overflow:auto">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
       <h2 id="sys-modal-title" style="margin:0;font-size:15px;font-weight:700">-</h2>
-      <button id="sys-modal-x" class="btn btn-sm" onclick="closeModal('sys-modal')">关闭</button>
+      <button id="sys-modal-x" class="btn btn-sm" aria-label="关闭弹窗" onclick="closeModal('sys-modal')">关闭</button>
     </div>
     <div id="sys-modal-body" style="display:flex;flex-direction:column;gap:12px"></div>
     <div id="sys-modal-foot" style="display:flex;justify-content:flex-end;gap:8px;padding-top:8px;border-top:1px solid var(--bd-soft)"></div>
   </div>
 </div>
 
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
 <script>
 const INITIAL_VIEW = "__INITIAL_VIEW__";
@@ -860,7 +995,7 @@ const state = {
   selectedArtifactId: null,
   selectedVersionId: null,
   artifactViewMode: null,
-  receiptsOpen: false,
+  showArtTechPath: false,
   showCodeFindings: true,
   showFixedFindingsOnCode: false,
   artifactBodyCache: {},
@@ -874,6 +1009,12 @@ const state = {
   toolSort: "errors",
   errFilter: null,
   sinceHours: "",
+  effTrendMetric: "tracks", // tracks | tokens
+  effTrendIdx: -1,
+  effOrgSortKey: "total_tracks",
+  effOrgSortAsc: false,
+  bootLoaded: false,
+  pendingConfirmCb: null,
   lastIssuedKey: ""
 };
 
@@ -933,13 +1074,22 @@ function toast(msg, kind=""){
   clearTimeout(toast._t);
   toast._t = setTimeout(() => el.classList.add("hidden"), 3200);
 }
+function isDarkTheme(){
+  return (document.documentElement.getAttribute("data-theme") || "light") === "dark";
+}
 function applyTheme(t){
   document.documentElement.setAttribute("data-theme", t);
-  $("theme-btn").textContent = t === "dark" ? "浅色模式" : "深色模式";
+  const tb = $("theme-btn");
+  if(tb) tb.textContent = t === "dark" ? "浅色 · 白透黑" : "深色 · 黑透白";
 }
 function toggleTheme(){
-  const next = (document.documentElement.getAttribute("data-theme")||"light")==="dark" ? "light" : "dark";
+  const next = isDarkTheme() ? "light" : "dark";
   localStorage.setItem("spechub_theme", next); applyTheme(next);
+  if(state.view === "detail" && state.detailTab === "artifacts"){
+    const found = findTrack(state.selectedTrackId);
+    const active = resolveActiveArtifact(state.artifactsData || []);
+    if(found && active) mountArtifactPreview(found.story, found.track, state.traceData, active);
+  }
 }
 function initTheme(){
   const saved = localStorage.getItem("spechub_theme");
@@ -948,6 +1098,97 @@ function initTheme(){
 }
 function openModal(id){ $(id).classList.add("open"); }
 function closeModal(id){ $(id).classList.remove("open"); }
+function togglePwdField(id, btn){
+  const el = $(id); if(!el) return;
+  const show = el.type === "password";
+  el.type = show ? "text" : "password";
+  if(btn) btn.textContent = show ? "隐藏" : "显示";
+}
+async function withBtnLoading(btn, fn){
+  if(!btn) return await fn();
+  if(btn.disabled) return;
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = `<span class="spin"></span> 处理中…`;
+  try { return await fn(); }
+  finally { btn.disabled = false; btn.innerHTML = orig; }
+}
+function openConfirmModal({ title, desc, warn="", okText="确认执行", danger=true, onConfirm }){
+  state.pendingConfirmCb = onConfirm;
+  openSysModal(
+    title,
+    `<p style="margin:0;font-size:13px;color:var(--fg-2);line-height:1.6">${esc(desc)}</p>`
+    + (warn ? `<div class="callout err" style="padding:10px 12px"><div class="callout-desc" style="margin:0;color:var(--err)">${esc(warn)}</div></div>` : ""),
+    `<button class="btn" onclick="closeModal('sys-modal')">取消（Esc）</button>`
+    + `<button id="sys-confirm-ok" class="btn ${danger?'btn-err-solid':'btn-pri'}" onclick="runSysConfirm(this)">${esc(okText)}</button>`,
+    false
+  );
+}
+async function runSysConfirm(btn){
+  const cb = state.pendingConfirmCb;
+  if(!cb) return;
+  await withBtnLoading(btn, async () => {
+    await cb();
+  });
+}
+function syncHash(){
+  let h = `#/${state.view}`;
+  if(state.view === "detail" && state.selectedTrackId){
+    h = `#/detail/${encodeURIComponent(state.selectedTrackId)}?tab=${encodeURIComponent(state.detailTab || "overview")}`;
+  } else if(state.view === "team" && state.teamOrgId && state.teamOrgId !== "all"){
+    h = `#/team?org=${encodeURIComponent(state.teamOrgId)}`;
+  } else if((state.view === "efficiency" || state.view === "monitor") && state.metricsOrgId){
+    h = `#/${state.view}?org=${encodeURIComponent(state.metricsOrgId)}`;
+  }
+  try{
+    if(location.hash !== h){
+      if(location.protocol === "http:" || location.protocol === "https:"){
+        history.pushState(null, "", h);
+      } else {
+        location.hash = h;
+      }
+    }
+  }catch(_e){
+    try{ location.hash = h; }catch(_e2){}
+  }
+}
+function parseHashRoute(){
+  let raw = "";
+  try{ raw = (location.hash || "").replace(/^#\/?/, ""); }catch(_e){ return null; }
+  if(!raw) return null;
+  const [path, qs] = raw.split("?");
+  const segs = path.split("/");
+  const params = new URLSearchParams(qs || "");
+  if(segs[0] === "detail" && segs[1]){
+    return { view: "detail", trackId: decodeURIComponent(segs[1]), tab: params.get("tab") || "overview" };
+  }
+  if(["my","team","efficiency","monitor","orgs","roles","members","settings"].includes(segs[0])){
+    return { view: segs[0], org: params.get("org") || "" };
+  }
+  return null;
+}
+function applyHashRoute(fromNavEvent=false){
+  const r = parseHashRoute();
+  if(!r) return false;
+  if(r.view === "detail" && r.trackId){
+    state.selectedTrackId = r.trackId;
+    state.detailTab = r.tab || "overview";
+    switchView("detail", true);
+    if(findTrack(r.trackId)) reloadDetail();
+    return true;
+  }
+  if(r.view === "team"){
+    state.teamOrgId = r.org || "all";
+  } else if(r.view === "efficiency" || r.view === "monitor"){
+    if(r.org !== state.metricsOrgId){
+      state.metricsOrgId = r.org || "";
+      syncMetricsOrgSelect();
+      if(fromNavEvent) loadMetricsOnly();
+    }
+  }
+  switchView(r.view, true);
+  return true;
+}
 
 async function api(path, opts={}){
   const r = await fetch(path, { ...opts, headers: { "Content-Type":"application/json", ...(opts.headers||{}) }, credentials: "same-origin" });
@@ -1119,16 +1360,86 @@ function parseSummaryPoints(text){
   return [raw];
 }
 function artifactMeta(a, story){
-  const p = a.rel_path || "";
-  const name = p.split("/").pop() || p;
-  if(p === "01-requirement/req.md"){
-    return story.req_status === "confirmed"
-      ? { name, label: `原始需求（v${a.version} · 已锁定只读）`, badge: "原始事实", cls: "b-ok" }
-      : { name, label: `需求原文（v${a.version} · 待确认锁定）`, badge: "需求原文", cls: "b-warn" };
+  const p = String((a && a.rel_path) || "").replace(/\\/g, "/");
+  const lower = p.toLowerCase();
+  const rawName = p.split("/").pop() || p;
+  const baseNoExt = rawName.replace(/\.[^.]+$/, "");
+  const ext = (rawName.includes(".") ? rawName.split(".").pop() : "").toLowerCase();
+  const hasZh = /[\u4e00-\u9fa5]/.test(baseNoExt);
+  const scope = a && a.track_id ? (lower.includes("/frontend/") ? "前端" : "后端") : "全端共享";
+
+  if(lower === "01-requirement/req.md"){
+    const locked = story && story.req_status === "confirmed";
+    return {
+      stage: 1, scope, name: "需求说明书",
+      shortDesc: locked ? "已锁定只读 · 共享基线" : "待确认锁定 · 共享基线",
+      label: locked ? "原始需求基线（已锁定只读）" : "需求原文（待确认）",
+      badge: locked ? "已锁定" : "待确认", cls: locked ? "b-ok" : "b-warn"
+    };
   }
-  if(name === "01-scope-decisions.md") return { name, label: `本端范围裁剪（v${a.version}）`, badge: "本端专属", cls: "b-pri" };
-  if(name === "raw-source.md") return { name, label: "原始需求来源备份", badge: "只读备份", cls: "" };
-  return { name, label: `${p} · v${a.version}`, badge: a.track_id ? "本端" : "共享", cls: a.track_id ? "b-pri" : "" };
+  if(lower === "01-requirement/raw-source.md" || rawName.toLowerCase() === "raw-source.md"){
+    return { stage: 1, scope, name: "原始需求来源备份", shortDesc: "外部单据抓取原稿", label: "原始需求来源备份", badge: "只读备份", cls: "" };
+  }
+  if(lower === "01-requirement/clarifications.md" || rawName.toLowerCase() === "clarifications.md"){
+    return { stage: 1, scope, name: "需求补充澄清记录", shortDesc: "后续沟通追加口径", label: "需求补充澄清记录", badge: "补充澄清", cls: "b-pri" };
+  }
+  if(lower.endsWith("/01-scope-decisions.md") || rawName.toLowerCase() === "01-scope-decisions.md"){
+    return { stage: 2, scope, name: "本端范围确认单", shortDesc: "仓库清单与范围裁剪口径", label: "本端范围确认单", badge: "范围确认", cls: "b-pri" };
+  }
+  if(lower === "02-design/design.md" || lower.endsWith("/02-design/design.md") || rawName.toLowerCase() === "design.md"){
+    return { stage: 2, scope, name: "技术设计方案", shortDesc: "改动清单、接口与回滚方案", label: "技术设计方案", badge: "设计方案", cls: "b-pri" };
+  }
+  if(ext === "sql" || lower.endsWith("/ddl.sql") || lower === "02-design/ddl.sql"){
+    const cn = hasZh ? baseNoExt : "数据库变更脚本";
+    return { stage: 2, scope, name: cn, shortDesc: "表结构与索引变更语句", label: cn, badge: "数据库脚本", cls: "b-warn" };
+  }
+  if(lower.includes("contract") || lower.includes("openapi") || (lower.includes("api") && (ext === "json" || ext === "yaml" || ext === "yml" || ext === "md"))){
+    const cn = hasZh ? baseNoExt : "接口契约文档";
+    return { stage: 2, scope, name: cn, shortDesc: "前后端联调接口定义", label: cn, badge: "接口契约", cls: "b-pri" };
+  }
+  if(lower.includes("03-review/") || lower.includes("review")){
+    const cn = hasZh ? baseNoExt : "独立代码评审报告";
+    return { stage: 3, scope, name: cn, shortDesc: "变更范围、风险与规范复核", label: cn, badge: "代码评审", cls: "b-ok" };
+  }
+  if(ext === "diff" || ext === "patch"){
+    const cn = hasZh ? baseNoExt : "代码变更差异";
+    return { stage: 3, scope, name: cn, shortDesc: "逐行增删变更对比", label: cn, badge: "变更差异", cls: "" };
+  }
+  if(lower.includes("03-development/") || lower.includes("self-check") || lower.includes("test")){
+    const cn = hasZh ? baseNoExt : "开发自检说明";
+    return { stage: 3, scope, name: cn, shortDesc: "实现要点与自测验证", label: cn, badge: "开发自检", cls: "" };
+  }
+  if(lower.includes("04-delivery/") || lower.includes("delivery") || lower.includes("release")){
+    const cn = hasZh ? baseNoExt : "交付与合入说明";
+    return { stage: 4, scope, name: cn, shortDesc: "上线影响评估与合入摘要", label: cn, badge: "交付说明", cls: "b-ok" };
+  }
+  if(lower.startsWith("01-requirement/")){
+    const cn = hasZh ? baseNoExt : "需求补充附件";
+    return { stage: 1, scope, name: cn, shortDesc: "需求阶段归档资料", label: cn, badge: "需求资料", cls: "" };
+  }
+  if(lower.includes("02-design/")){
+    const cn = hasZh ? baseNoExt : "设计补充文档";
+    return { stage: 2, scope, name: cn, shortDesc: "方案设计阶段归档资料", label: cn, badge: "设计资料", cls: "b-pri" };
+  }
+  const extCnMap = { md: "说明文档", html: "网页预览文档", json: "结构化数据文档", yaml: "配置文档", yml: "配置文档", xml: "接口配置文档", sh: "自动化脚本" };
+  const fallbackName = hasZh ? baseNoExt : (extCnMap[ext] || "研发过程文档");
+  return { stage: 5, scope, name: fallbackName, shortDesc: `${scope} · 第 ${a.version} 版`, label: fallbackName, badge: a.track_id ? scope : "共享", cls: a.track_id ? "b-pri" : "" };
+}
+function downloadTextFile(filename, content){
+  try{
+    const blob = new Blob([String(content ?? "")], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return true;
+  }catch(_e){
+    return false;
+  }
 }
 function fmtBytes(n){
   const b = Number(n || 0);
@@ -1169,29 +1480,28 @@ function splitAndSortArtifacts(arts){
   return { docs, receipts };
 }
 function resolveActiveArtifact(arts){
-  const list = arts || [];
-  if(!list.length) return null;
+  const { docs } = splitAndSortArtifacts(arts || []);
+  if(!docs.length) return null;
   if(state.selectedArtifactId){
-    const hit = list.find(a => a.artifact_id === state.selectedArtifactId);
+    const hit = docs.find(a => a.artifact_id === state.selectedArtifactId);
     if(hit) return hit;
   }
-  const { docs, receipts } = splitAndSortArtifacts(list);
-  return docs[0] || receipts[0] || list[0];
+  return docs[0];
 }
 function artVerCacheKey(storyId, trackId, relPath){
   return `${storyId}::${trackId || ""}::${relPath || ""}`;
 }
 function artifactTypeSpec(relPath){
   const p = String(relPath || "").toLowerCase();
-  if(p.endsWith(".md") || p.endsWith(".markdown")) return { kind: "md", defaultMode: "preview", labels: ["渲染预览", "查看源码"] };
-  if(p.endsWith(".html") || p.endsWith(".htm")) return { kind: "html", defaultMode: "preview", labels: ["渲染预览", "查看源码"] };
-  if(p.endsWith(".json")) return { kind: "json", defaultMode: "preview", labels: ["格式化", "查看源码"] };
-  if(p.endsWith(".sql")) return { kind: "code", lang: "sql", defaultMode: "preview", labels: ["高亮预览", "查看源码"], copyLabel: "复制 SQL" };
-  if(p.endsWith(".yaml") || p.endsWith(".yml")) return { kind: "code", lang: "yaml", defaultMode: "preview", labels: ["高亮预览", "查看源码"] };
-  if(p.endsWith(".xml") || p.endsWith(".xsd") || p.endsWith(".wsdl")) return { kind: "code", lang: "xml", defaultMode: "preview", labels: ["高亮预览", "查看源码"] };
-  if(p.endsWith(".toml") || p.endsWith(".ini") || p.endsWith(".properties") || p.endsWith(".conf")) return { kind: "code", lang: "ini", defaultMode: "preview", labels: ["高亮预览", "查看源码"] };
-  if(p.endsWith(".sh") || p.endsWith(".bash")) return { kind: "code", lang: "bash", defaultMode: "preview", labels: ["高亮预览", "查看源码"] };
-  if(p.endsWith(".diff") || p.endsWith(".patch")) return { kind: "diff", defaultMode: "preview", labels: ["着色预览", "查看源码"] };
+  if(p.endsWith(".md") || p.endsWith(".markdown")) return { kind: "md", defaultMode: "preview", labels: ["阅读视图", "原始文本"] };
+  if(p.endsWith(".html") || p.endsWith(".htm")) return { kind: "html", defaultMode: "preview", labels: ["阅读视图", "原始文本"] };
+  if(p.endsWith(".json")) return { kind: "json", defaultMode: "preview", labels: ["格式化视图", "原始文本"] };
+  if(p.endsWith(".sql")) return { kind: "code", lang: "sql", defaultMode: "preview", labels: ["高亮阅读", "原始文本"], copyLabel: "复制脚本" };
+  if(p.endsWith(".yaml") || p.endsWith(".yml")) return { kind: "code", lang: "yaml", defaultMode: "preview", labels: ["高亮阅读", "原始文本"] };
+  if(p.endsWith(".xml") || p.endsWith(".xsd") || p.endsWith(".wsdl")) return { kind: "code", lang: "xml", defaultMode: "preview", labels: ["高亮阅读", "原始文本"] };
+  if(p.endsWith(".toml") || p.endsWith(".ini") || p.endsWith(".properties") || p.endsWith(".conf")) return { kind: "code", lang: "ini", defaultMode: "preview", labels: ["高亮阅读", "原始文本"] };
+  if(p.endsWith(".sh") || p.endsWith(".bash")) return { kind: "code", lang: "bash", defaultMode: "preview", labels: ["高亮阅读", "原始文本"] };
+  if(p.endsWith(".diff") || p.endsWith(".patch")) return { kind: "diff", defaultMode: "preview", labels: ["差异视图", "原始文本"] };
   return { kind: "text", defaultMode: "source", labels: null };
 }
 function copyText(text){
@@ -1220,29 +1530,64 @@ function fallbackCopyText(text){
   }
 }
 const _HLJS_GITHUB_CSS = `pre code.hljs{display:block;overflow-x:auto;padding:1em}code.hljs{padding:3px 5px}.hljs{color:#24292e;background:#fff}.hljs-doctag,.hljs-keyword,.hljs-meta .hljs-keyword,.hljs-template-tag,.hljs-template-variable,.hljs-type,.hljs-variable.language_{color:#d73a49}.hljs-title,.hljs-title.class_,.hljs-title.class_.inherited__,.hljs-title.function_{color:#6f42c1}.hljs-attr,.hljs-attribute,.hljs-literal,.hljs-meta,.hljs-number,.hljs-operator,.hljs-selector-attr,.hljs-selector-class,.hljs-selector-id,.hljs-variable{color:#005cc5}.hljs-meta .hljs-string,.hljs-regexp,.hljs-string{color:#032f62}.hljs-built_in,.hljs-symbol{color:#e36209}.hljs-code,.hljs-comment,.hljs-formula{color:#6a737d}.hljs-name,.hljs-quote,.hljs-selector-pseudo,.hljs-selector-tag{color:#22863a}.hljs-subst{color:#24292e}.hljs-section{color:#005cc5;font-weight:700}.hljs-bullet{color:#735c0f}.hljs-emphasis{color:#24292e;font-style:italic}.hljs-strong{color:#24292e;font-weight:700}.hljs-addition{color:#22863a;background-color:#f0fff4}.hljs-deletion{color:#b31d28;background-color:#ffeef0}`;
+const _HLJS_DARK_CSS = `pre code.hljs{display:block;overflow-x:auto;padding:1em}code.hljs{padding:3px 5px}.hljs{color:#e2e8f0;background:#151a24}.hljs-doctag,.hljs-keyword,.hljs-meta .hljs-keyword,.hljs-template-tag,.hljs-template-variable,.hljs-type,.hljs-variable.language_{color:#ff7b72}.hljs-title,.hljs-title.class_,.hljs-title.class_.inherited__,.hljs-title.function_{color:#d2a8ff}.hljs-attr,.hljs-attribute,.hljs-literal,.hljs-meta,.hljs-number,.hljs-operator,.hljs-selector-attr,.hljs-selector-class,.hljs-selector-id,.hljs-variable{color:#79c0ff}.hljs-meta .hljs-string,.hljs-regexp,.hljs-string{color:#a5d6ff}.hljs-built_in,.hljs-symbol{color:#ffa657}.hljs-code,.hljs-comment,.hljs-formula{color:#8b949e}.hljs-name,.hljs-quote,.hljs-selector-pseudo,.hljs-selector-tag{color:#7ee787}.hljs-subst{color:#e2e8f0}.hljs-section{color:#79c0ff;font-weight:700}.hljs-bullet{color:#f2cc60}.hljs-emphasis{color:#e2e8f0;font-style:italic}.hljs-strong{color:#e2e8f0;font-weight:700}.hljs-addition{color:#7ee787;background-color:rgba(46,160,67,.18)}.hljs-deletion{color:#ffa198;background-color:rgba(248,81,73,.18)}`;
 const _PREVIEW_LIMIT_TRIGGER = 5000000;
 const _PREVIEW_LIMIT_SLICE = 2000000;
 function buildMdDocHtml(mdText){
-  const body = (window.marked && typeof window.marked.parse === "function")
+  const dark = isDarkTheme();
+  let body = (window.marked && typeof window.marked.parse === "function")
     ? window.marked.parse(mdText || "", { gfm: true, breaks: false })
     : `<pre>${esc(mdText || "")}</pre>`;
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
-body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;max-width:960px;margin:0 auto;padding:20px 28px;color:#1f2328;line-height:1.65;font-size:14px;word-wrap:break-word;background:#fff}
-h1,h2,h3,h4{line-height:1.3;margin:1.3em 0 .6em;font-weight:600}
-h1{font-size:22px;border-bottom:1px solid #d0d7de;padding-bottom:8px}
-h2{font-size:18px;border-bottom:1px solid #eaecef;padding-bottom:6px}
-table{border-collapse:collapse;width:100%;margin:12px 0;display:block;overflow-x:auto}
-th,td{border:1px solid #d0d7de;padding:6px 12px;text-align:left}
-th{background:#f6f8fa}
-pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto;font-size:12.5px;line-height:1.5}
-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:rgba(175,184,193,.2);padding:2px 5px;border-radius:4px;font-size:12.5px}
+  // Inject pure-HTML anchor IDs on headings for zero-JS TOC inside sandbox="" iframe
+  const tocItems = [];
+  body = body.replace(/<h([1-3])([^>]*)>([\s\S]*?)<\/h\1>/gi, (m, lvl, attrs, inner) => {
+    const plain = inner.replace(/<[^>]+>/g, "").trim();
+    if(!plain) return m;
+    const id = "sec-" + tocItems.length;
+    tocItems.push({ lvl: Number(lvl), id, text: plain });
+    return `<h${lvl}${attrs} id="${id}">${inner}</h${lvl}>`;
+  });
+  const bg = dark ? "#151a24" : "#ffffff";
+  const fg = dark ? "#e2e8f0" : "#1f2328";
+  const fg2 = dark ? "#cbd5e1" : "#374151";
+  const bd = dark ? "#263042" : "#dce1ea";
+  const soft = dark ? "#1a202c" : "#f5f7fa";
+  const sub = dark ? "#94a3b8" : "#556070";
+  const lnk = dark ? "#60a5fa" : "#1d4ed8";
+  const hasToc = tocItems.length >= 2;
+  const tocHtml = hasToc
+    ? `<aside class="md-toc" aria-label="本文目录"><div class="toc-title">本文目录</div>${tocItems.map(it => `<a class="toc-a lvl-${it.lvl}" href="#${it.id}">${esc(it.text)}</a>`).join("")}</aside>`
+    : "";
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><base href="about:srcdoc"><style>
+html{scroll-behavior:smooth}
+*{box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;padding:0;color:${fg};line-height:1.72;font-size:14px;word-wrap:break-word;background:${bg}}
+.layout{display:grid;grid-template-columns:${hasToc ? "minmax(0,1fr) 216px" : "minmax(0,1fr)"};max-width:1160px;margin:0 auto;align-items:start}
+.prose{padding:24px 32px 44px;min-width:0;max-width:860px}
+.md-toc{position:sticky;top:0;max-height:100vh;overflow-y:auto;padding:22px 16px;border-left:1px solid ${bd};font-size:12px}
+.toc-title{font-weight:700;color:${sub};margin-bottom:8px;padding:0 6px}
+.toc-a{display:block;padding:5px 8px;border-radius:6px;color:${sub};text-decoration:none;line-height:1.45;margin-bottom:2px}
+.toc-a:hover{background:${soft};color:${fg}}
+.toc-a.lvl-3{padding-left:18px;font-size:12px}
+h1,h2,h3,h4{line-height:1.35;margin:1.35em 0 .6em;font-weight:700;color:${fg};scroll-margin-top:20px}
+h1:target,h2:target,h3:target{color:${lnk}}
+h1{font-size:21px;border-bottom:1px solid ${bd};padding-bottom:8px;margin-top:0}
+h2{font-size:17px;border-bottom:1px solid ${bd};padding-bottom:6px}
+h3{font-size:15px}
+p,li{color:${fg2}}
+table{border-collapse:collapse;width:100%;margin:14px 0;display:block;overflow-x:auto;font-size:13px}
+th,td{border:1px solid ${bd};padding:7px 12px;text-align:left}
+th{background:${soft};color:${fg};font-weight:600}
+pre{background:${soft};border:1px solid ${bd};padding:13px 15px;border-radius:8px;overflow:auto;font-size:12.5px;line-height:1.58}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:${soft};padding:2px 5px;border-radius:4px;font-size:12.5px}
 pre code{background:none;padding:0}
-blockquote{margin:12px 0;padding:0 14px;color:#57606a;border-left:4px solid #d0d7de}
+blockquote{margin:12px 0;padding:8px 14px;color:${sub};background:${soft};border-left:3px solid ${lnk};border-radius:0 8px 8px 0}
 img{max-width:100%}
-a{color:#0969da;text-decoration:none}
-hr{border:0;border-top:1px solid #d0d7de;margin:20px 0}
+a{color:${lnk};text-decoration:none}
+hr{border:0;border-top:1px solid ${bd};margin:20px 0}
 input[type="checkbox"]{margin-right:6px}
-</style></head><body>${body}</body></html>`;
+@media (max-width:820px){.layout{grid-template-columns:1fr}.md-toc{display:none}.prose{padding:18px 20px 32px}}
+</style></head><body><div class="layout"><article class="prose">${body}</article>${tocHtml}</div></body></html>`;
 }
 function splitHighlightedLines(html){
   const lines = String(html || "").split(/\r?\n/);
@@ -1304,25 +1649,45 @@ function buildCodeDocHtml(text, lang, fileFindings, showFindings, showFixed){
     }).join("");
     return `<div class="${cls}">${lineHtml || " "}</div>${notes}`;
   }).join("");
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
-${_HLJS_GITHUB_CSS}
-html,body{margin:0;padding:0;background:#fff;color:#24292e}
+  const dark = isDarkTheme();
+  const hlCss = dark ? _HLJS_DARK_CSS : _HLJS_GITHUB_CSS;
+  const bg = dark ? "#151a24" : "#ffffff";
+  const fg = dark ? "#e2e8f0" : "#24292e";
+  const lnFg = dark ? "#64748b" : "#8c959f";
+  const errBg = dark ? "rgba(248,113,113,.16)" : "#ffebe9";
+  const errFg = dark ? "#fca5a5" : "#cf222e";
+  const warnBg = dark ? "rgba(245,158,11,.16)" : "#fff8c5";
+  const warnFg = dark ? "#fcd34d" : "#9a6700";
+  const okBg = dark ? "rgba(34,197,94,.16)" : "#dafbe1";
+  const noteErrBg = dark ? "rgba(248,113,113,.14)" : "#fff5f5";
+  const noteErrBd = dark ? "rgba(248,113,113,.4)" : "#ff8182";
+  const noteErrFg = dark ? "#fecaca" : "#a40e26";
+  const noteWarnBg = dark ? "rgba(245,158,11,.14)" : "#fffbeb";
+  const noteWarnBd = dark ? "rgba(245,158,11,.4)" : "#d4a72c";
+  const noteWarnFg = dark ? "#fde68a" : "#7d4e00";
+  const noteOkBg = dark ? "rgba(34,197,94,.14)" : "#f0fff4";
+  const noteOkBd = dark ? "rgba(34,197,94,.4)" : "#4ac26b";
+  const noteOkFg = dark ? "#bbf7d0" : "#116329";
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><base href="about:srcdoc"><style>
+${hlCss}
+html,body{margin:0;padding:0;background:${bg};color:${fg}}
 .codebox{counter-reset:ln;margin:0;padding:12px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;overflow-x:auto;min-width:100%;box-sizing:border-box}
 .ln{counter-increment:ln;white-space:pre;min-height:1.55em;padding-right:16px;min-width:max-content}
-.ln::before{content:counter(ln);display:inline-block;width:3.4em;padding-right:1em;text-align:right;color:#8c959f;user-select:none;-webkit-user-select:none}
-.ln.f-err{background:#ffebe9}
-.ln.f-err::before{color:#cf222e;font-weight:700}
-.ln.f-warn{background:#fff8c5}
-.ln.f-warn::before{color:#9a6700;font-weight:700}
-.ln.f-ok{background:#dafbe1}
-.finding-note{margin:2px 16px 4px 4.4em;padding:5px 10px;border-radius:6px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word;border:1px solid #d0d7de}
-.finding-note.f-err{background:#fff5f5;border-color:#ff8182;color:#a40e26}
-.finding-note.f-warn{background:#fffbeb;border-color:#d4a72c;color:#7d4e00}
-.finding-note.f-ok{background:#f0fff4;border-color:#4ac26b;color:#116329}
+.ln::before{content:counter(ln);display:inline-block;width:3.4em;padding-right:1em;text-align:right;color:${lnFg};user-select:none;-webkit-user-select:none}
+.ln.f-err{background:${errBg}}
+.ln.f-err::before{color:${errFg};font-weight:700}
+.ln.f-warn{background:${warnBg}}
+.ln.f-warn::before{color:${warnFg};font-weight:700}
+.ln.f-ok{background:${okBg}}
+.finding-note{margin:2px 16px 4px 4.4em;padding:5px 10px;border-radius:6px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word;border:1px solid ${lnFg}}
+.finding-note.f-err{background:${noteErrBg};border-color:${noteErrBd};color:${noteErrFg}}
+.finding-note.f-warn{background:${noteWarnBg};border-color:${noteWarnBd};color:${noteWarnFg}}
+.finding-note.f-ok{background:${noteOkBg};border-color:${noteOkBd};color:${noteOkFg}}
 .fn-rule{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600}
 </style></head><body><div class="codebox hljs">${bodyHtml}</div></body></html>`;
 }
 function buildDiffDocHtml(text){
+  const dark = isDarkTheme();
   const lines = String(text || "").split(/\r?\n/);
   const bodyHtml = lines.map(raw => {
     let cls = "ln";
@@ -1332,15 +1697,25 @@ function buildDiffDocHtml(text){
     else if(raw.startsWith("-")) cls = "ln d-del";
     return `<div class="${cls}">${esc(raw) || " "}</div>`;
   }).join("");
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
-html,body{margin:0;padding:0;background:#fff;color:#24292e}
+  const bg = dark ? "#151a24" : "#ffffff";
+  const fg = dark ? "#e2e8f0" : "#24292e";
+  const lnFg = dark ? "#64748b" : "#8c959f";
+  const metaBg = dark ? "#1a202c" : "#f6f8fa";
+  const hunkBg = dark ? "rgba(59,130,246,.18)" : "#ddf4ff";
+  const hunkFg = dark ? "#93c5fd" : "#0969da";
+  const addBg = dark ? "rgba(34,197,94,.16)" : "#e6ffec";
+  const addFg = dark ? "#86efac" : "#116329";
+  const delBg = dark ? "rgba(248,113,113,.16)" : "#ffebe9";
+  const delFg = dark ? "#fca5a5" : "#a40e26";
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><base href="about:srcdoc"><style>
+html,body{margin:0;padding:0;background:${bg};color:${fg}}
 .codebox{counter-reset:ln;margin:0;padding:12px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;overflow-x:auto}
 .ln{counter-increment:ln;white-space:pre;min-height:1.55em;padding-right:16px;min-width:max-content}
-.ln::before{content:counter(ln);display:inline-block;width:3.4em;padding-right:1em;text-align:right;color:#8c959f;user-select:none;-webkit-user-select:none}
-.ln.d-meta{background:#f6f8fa;font-weight:600;color:#24292e}
-.ln.d-hunk{background:#ddf4ff;color:#0969da}
-.ln.d-add{background:#e6ffec;color:#116329}
-.ln.d-del{background:#ffebe9;color:#a40e26}
+.ln::before{content:counter(ln);display:inline-block;width:3.4em;padding-right:1em;text-align:right;color:${lnFg};user-select:none;-webkit-user-select:none}
+.ln.d-meta{background:${metaBg};font-weight:600;color:${fg}}
+.ln.d-hunk{background:${hunkBg};color:${hunkFg}}
+.ln.d-add{background:${addBg};color:${addFg}}
+.ln.d-del{background:${delBg};color:${delFg}}
 </style></head><body><div class="codebox">${bodyHtml}</div></body></html>`;
 }
 
@@ -1352,12 +1727,13 @@ function canAccessView(v){
   if(v === "settings") return hasPerm("admin:projects");
   return true;
 }
-function switchView(v){
+function switchView(v, skipHash=false){
   if(state.me && !canAccessView(v)){
     toast("当前角色无权访问此管理页面", "err"); v = "my";
   }
   if(v !== "detail") state.prevView = v;
   state.view = v;
+  if(!skipHash) syncHash();
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.view === (v === "detail" ? state.prevView : v)));
   $("view-my").classList.toggle("hidden", v !== "my");
   $("view-team").classList.toggle("hidden", v !== "team");
@@ -1418,22 +1794,38 @@ function updateNavBadges(){
   eb.classList.toggle("hidden", alertCnt === 0);
 }
 
-/* ===== VIEW 1: 我的需求 (ACTION-FIRST OUTER PAGE) ===== */
+/* ===== VIEW 1: 我的需求 (ACTION-FIRST MODERN-REFINED OUTER PAGE) ===== */
+function getMyActionableList(){
+  const list = [];
+  state.stories.forEach(s => (s.tracks||[]).forEach(t => {
+    if(isMyTrack(t) && t.status !== "cancelled" && (!!t.pending_gate || t.status === "blocked")){
+      list.push({ s, t });
+    }
+  }));
+  return list;
+}
 function renderMyView(){
+  if(!state.bootLoaded && !state.stories.length){
+    $("view-my").innerHTML = `<div class="two-col"><div class="skel span-5" style="min-height:136px"></div><div class="skel span-7" style="min-height:136px"></div></div><div class="skel"></div><div class="skel"></div>`;
+    return;
+  }
   const items = [];
   state.stories.forEach(s => (s.tracks||[]).forEach(t => { if(isMyTrack(t)) items.push({ s, t }); }));
   const needMe    = items.filter(x => x.t.status !== "cancelled" && (!!x.t.pending_gate || x.t.status === "blocked" || isWaitingResume(x.t)));
+  const actionable = getMyActionableList();
+  const firstAct  = actionable[0] || needMe[0] || null;
   const running   = items.filter(x => x.t.status === "active" && !x.t.pending_gate && !isWaitingResume(x.t));
   const completed = items.filter(x => x.t.status === "completed");
   const cancelled = items.filter(x => x.t.status === "cancelled");
+  const myFirstPass = completed.length ? Math.round((completed.filter(x => !x.t.rework_count).length / completed.length) * 100) : null;
 
   const rowHtml = ({ s, t }, mode) => {
     const sm = statusMeta(t);
     const repo = (t.change_repos||[]).length ? t.change_repos.join(", ") : "";
     const btnCls = mode === "warn" ? (t.status === "blocked" ? "btn btn-err-solid" : (t.pending_gate ? "btn btn-pri" : "btn")) : "btn";
-    const btnLbl = t.status === "blocked" ? "去处理" : (t.pending_gate ? "去确认 →" : (isWaitingResume(t) ? "查看续跑" : "查看详情"));
+    const btnLbl = t.status === "blocked" ? "去处理" : (t.pending_gate ? "立即复核 →" : (isWaitingResume(t) ? "查看续跑" : "查看详情"));
     const targetTab = (t.pending_gate || t.status === "blocked") ? "confirm" : "overview";
-    return `<div class="row-card ${mode==='warn'?'warn':(t.status==='cancelled'?'muted':'')}" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="overview">
+    return `<div class="row-card ${mode==='warn'?'warn':(t.status==='cancelled'?'muted':'')}" tabindex="0" role="button" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="${esc(targetTab)}">
       <div class="row-main">
         <div class="row-top">
           <span class="badge ${sm.cls}"><span class="dot" style="background:${sm.dot}"></span>${esc(sm.label)}</span>
@@ -1461,19 +1853,52 @@ function renderMyView(){
         : `<div class="empty">${emptyTxt}</div>`}
     </div>`;
 
+  const nextHint = firstAct
+    ? `下一条：${esc(firstAct.s.story_key)} · ${esc(statusMeta(firstAct.t).label)}`
+    : "当前没有积压待拍板，所有需求均在自动推进";
+  const nextTab = firstAct && (firstAct.t.pending_gate || firstAct.t.status === "blocked") ? "confirm" : "overview";
+
   $("view-my").innerHTML = `
-    <div class="kpi-3">
-      <button class="kpi clickable" onclick="document.getElementById('grp-need')?.scrollIntoView({behavior:'smooth'})">
-        <div class="kpi-lbl">等你处理</div>
-        <div class="kpi-val tnum" style="color:${needMe.length?'var(--warn)':'var(--fg)'}">${needMe.length}</div>
-      </button>
-      <button class="kpi clickable" onclick="document.getElementById('grp-run')?.scrollIntoView({behavior:'smooth'})">
-        <div class="kpi-lbl">AI 执行中</div>
-        <div class="kpi-val tnum">${running.length}</div>
-      </button>
-      <div class="kpi">
-        <div class="kpi-lbl">已完成</div>
-        <div class="kpi-val tnum">${completed.length}</div>
+    <div class="two-col" style="align-items:stretch">
+      <div class="feature-card span-5">
+        <div>
+          <div class="f-lbl">当前需要你拍板</div>
+          <div style="display:flex;align-items:baseline;gap:10px;margin-top:6px">
+            <span class="f-val tnum">${needMe.length}</span>
+            <span class="f-sub">条需求等待确认或接手</span>
+          </div>
+        </div>
+        <div class="f-div"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div class="f-sub" style="min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${nextHint}</div>
+          ${firstAct ? `<button class="f-btn" data-act="open-detail" data-tid="${esc(firstAct.t.track_id)}" data-tab="${nextTab}">${actionable.length > 1 ? "开始连续复核 →" : "进入复核 →"}</button>` : ""}
+        </div>
+      </div>
+      <div class="card span-7" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px">
+        <div class="sec-hdr" style="margin:0">
+          <div>
+            <h2 class="sec-title">本人交付节奏概览</h2>
+            <p class="sec-sub">进入详情后顶部支持「上一条 / 下一条待确认」连续复核</p>
+          </div>
+          <button class="btn btn-sm" onclick="switchView('efficiency')">查看效能趋势 →</button>
+        </div>
+        <div class="kpi-3">
+          <button class="kpi clickable" style="background:var(--content);border-color:var(--bd-soft)" onclick="document.getElementById('grp-run')?.scrollIntoView({behavior:'smooth'})">
+            <div class="kpi-lbl">AI 执行中</div>
+            <div class="kpi-val tnum">${running.length}</div>
+            <div class="kpi-sub">后台自动推进</div>
+          </button>
+          <div class="kpi" style="background:var(--content);border-color:var(--bd-soft)">
+            <div class="kpi-lbl">已完成交付</div>
+            <div class="kpi-val tnum">${completed.length}</div>
+            <div class="kpi-sub" style="color:${myFirstPass!==null?'var(--ok)':'var(--sub)'}">${myFirstPass!==null ? `一次通过率 ${myFirstPass}%` : "暂无归档"}</div>
+          </div>
+          <div class="kpi" style="background:var(--content);border-color:var(--bd-soft)">
+            <div class="kpi-lbl">本人累计需求</div>
+            <div class="kpi-val tnum">${items.length - cancelled.length}</div>
+            <div class="kpi-sub">${cancelled.length ? `另 ${cancelled.length} 条已作废` : "状态均有效"}</div>
+          </div>
+        </div>
       </div>
     </div>
     ${section("grp-need", "需要你处理", "var(--warn)", needMe, "warn", "当前没有等你拍板的需求")}
@@ -1623,29 +2048,50 @@ function renderTeamView(){
     const avgDur = durs.length ? Math.round(durs.reduce((a,b)=>a+b, 0) / durs.length) : 0;
     return { o, total: items.length, active: live.filter(x => x.t.status==="active"||x.t.status==="blocked").length, done: done.length, fp, tok, avgDur };
   });
+  const orgChipsHtml = state.orgs.length > 0 ? `
+    <div class="scope-strip" role="group" aria-label="快速按组织筛选看板">
+      <button class="org-chip ${state.teamOrgId==='all'?'active':''}" onclick="state.teamOrgId='all';syncHash();renderTeamView()">
+        <span class="chk-mark" aria-hidden="true">${state.teamOrgId==='all'?'✓':''}</span>
+        <span>全部组织</span>
+        <span class="badge tnum">${allInRangePairs.length} 条</span>
+      </button>
+      ${orgStatsList.slice(0, 8).map(r => {
+        const act = state.teamOrgId === r.o.org_id;
+        return `<button class="org-chip ${act?'active':''}" onclick="state.teamOrgId=(state.teamOrgId==='${esc(r.o.org_id)}'?'all':'${esc(r.o.org_id)}');syncHash();renderTeamView()">
+          <span class="chk-mark" aria-hidden="true">${act?'✓':''}</span>
+          <span>${esc(r.o.name)}</span>
+          <span class="badge tnum">${r.active} 在途 / ${r.done} 完成</span>
+        </button>`;
+      }).join("")}
+    </div>` : "";
+
   const orgStatsHtml = (state.teamShowOrgStats && state.orgs.length > 0) ? `
     <div class="card" style="padding:14px 16px">
       <div class="sec-hdr" style="margin-bottom:10px">
-        <div><h2 class="sec-title">按组织统计对比</h2><p class="sec-sub">父组织自动汇总下级子组织数据；点击任意组织行快速筛选看板</p></div>
-        ${state.teamOrgId !== "all" ? `<button class="btn btn-sm" onclick="state.teamOrgId='all';renderTeamView()">查看全部组织</button>` : ""}
+        <div><h2 class="sec-title">按组织统计对比</h2><p class="sec-sub">父组织自动汇总下级子组织数据；点击任意组织行锁定看板筛选范围</p></div>
+        ${state.teamOrgId !== "all" ? `<button class="btn btn-sm" onclick="state.teamOrgId='all';syncHash();renderTeamView()">恢复全部组织 ×</button>` : ""}
       </div>
-      <div class="table-wrap"><table><thead><tr><th>组织名称</th><th class="num">成员数</th><th class="num">需求数</th><th class="num">进行中 / 已完成</th><th class="num">一次通过率</th><th class="num">累计 Token</th><th class="num">均 AI 耗时</th></tr></thead><tbody>
-        ${orgStatsList.map(r => `<tr style="cursor:pointer;${state.teamOrgId===r.o.org_id?'background:var(--pri-soft)':''}" onclick="state.teamOrgId='${esc(r.o.org_id)}';renderTeamView()">
-          <td><span style="padding-left:${r.o.depth*14}px;font-weight:${r.o.depth===0?700:600}">${r.o.depth?'└ ':''}${esc(r.o.name)}</span></td>
-          <td class="num tnum">${r.o.total_member_count||0}</td>
-          <td class="num tnum" style="font-weight:600">${r.total}</td>
-          <td class="num tnum">${r.active} / <span style="color:var(--ok)">${r.done}</span></td>
-          <td class="num tnum">${r.fp!==null ? r.fp+"%" : "-"}</td>
-          <td class="num mono tnum">${fmtTok(r.tok)}</td>
-          <td class="num tnum">${r.avgDur ? fmtDur(r.avgDur) : "-"}</td>
-        </tr>`).join("")}
+      <div class="table-wrap"><table><thead><tr><th>组织名称</th><th class="num">成员数</th><th class="num">需求数</th><th class="num">进行中 / 已完成</th><th class="num">一次通过率</th><th class="num">累计 Token</th><th class="num">均 AI 耗时</th><th class="num">筛选</th></tr></thead><tbody>
+        ${orgStatsList.map(r => {
+          const act = state.teamOrgId === r.o.org_id;
+          return `<tr class="drill-row ${act?'active-row':''}" tabindex="0" onclick="state.teamOrgId=(state.teamOrgId==='${esc(r.o.org_id)}'?'all':'${esc(r.o.org_id)}');syncHash();renderTeamView()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();state.teamOrgId=(state.teamOrgId==='${esc(r.o.org_id)}'?'all':'${esc(r.o.org_id)}');syncHash();renderTeamView();}">
+            <td><span style="padding-left:${r.o.depth*14}px;font-weight:${r.o.depth===0?700:600}">${r.o.depth?'└ ':''}${esc(r.o.name)}</span></td>
+            <td class="num tnum">${r.o.total_member_count||0}</td>
+            <td class="num tnum" style="font-weight:600">${r.total}</td>
+            <td class="num tnum">${r.active} / <span style="color:var(--ok)">${r.done}</span></td>
+            <td class="num tnum">${r.fp!==null ? r.fp+"%" : "-"}</td>
+            <td class="num mono tnum">${fmtTok(r.tok)}</td>
+            <td class="num tnum">${r.avgDur ? fmtDur(r.avgDur) : "-"}</td>
+            <td class="num"><span class="drill-ind">${act ? "✓ 已聚焦" : "筛选 →"}</span></td>
+          </tr>`;
+        }).join("")}
       </tbody></table></div>
     </div>` : "";
 
   const toolbar = `<div class="toolbar">
     <div class="tb-left">
       <input id="team-search" class="input" style="min-width:170px;max-width:240px;flex:1" value="${esc(state.teamSearch)}" placeholder="搜索需求标题、单号、仓库、组织…" oninput="state.teamSearch=this.value;renderTeamViewKeepFocus()">
-      ${state.orgs.length ? `<span class="sel-wrap"><select onchange="state.teamOrgId=this.value;renderTeamView()">${buildOrgOptionsHtml(state.teamOrgId, "全部组织")}</select></span>` : ""}
+      ${state.orgs.length ? `<span class="sel-wrap"><select aria-label="按组织筛选" onchange="state.teamOrgId=this.value;syncHash();renderTeamView()">${buildOrgOptionsHtml(state.teamOrgId, "全部组织")}</select></span>` : ""}
       <span class="sel-wrap"><select onchange="state.teamSide=this.value;renderTeamView()">
         <option value="all" ${state.teamSide==="all"?"selected":""}>全部端</option>
         <option value="backend" ${state.teamSide==="backend"?"selected":""}>仅后端</option>
@@ -1721,7 +2167,7 @@ function renderTeamView(){
           ${cards.length ? cards.map(({ s, t }) => {
             const sm = statusMeta(t);
             const ownerName = t.owner_display_name || t.owner_username || "未分配";
-            return `<div class="kcard ${t.status==='cancelled'?'muted':''}" style="border-left:3px solid ${sm.dot}" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="overview">
+            return `<div class="kcard ${t.status==='cancelled'?'muted':''}" style="border-left:3px solid ${sm.dot}" tabindex="0" role="button" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="overview">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
                 <span class="mono" style="color:var(--sub);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.story_key)}</span>
                 <span class="badge badge-sq ${sideKey(t)==='frontend'?'b-pri':''}">${sideLabel(t)}</span>
@@ -1743,11 +2189,15 @@ function renderTeamView(){
         </div>
       </div>`;
     }).join("");
-    $("view-team").innerHTML = `${kpiHtml}${toolbar}${orgStatsHtml}<div class="kanban">${html}</div>`;
+    const prevScrolls = [...document.querySelectorAll("#view-team .kcol-body")].map(el => el.scrollTop);
+    $("view-team").innerHTML = `${kpiHtml}${toolbar}${orgChipsHtml}${orgStatsHtml}<div class="kanban">${html}</div>`;
+    document.querySelectorAll("#view-team .kcol-body").forEach((el, i) => {
+      if(prevScrolls[i]) el.scrollTop = prevScrolls[i];
+    });
     return;
   }
 
-  $("view-team").innerHTML = `${kpiHtml}${toolbar}${orgStatsHtml}` + (filteredStories.length ? filteredStories.map(({ story: s, tracks }) => {
+  $("view-team").innerHTML = `${kpiHtml}${toolbar}${orgChipsHtml}${orgStatsHtml}` + (filteredStories.length ? filteredStories.map(({ story: s, tracks }) => {
     const sTok = tracks.reduce((a, t) => a + (t.total_tokens||0), 0);
     const sDur = tracks.reduce((a, t) => a + (t.ai_duration_ms||0), 0);
     const multi = tracks.length > 1;
@@ -1763,7 +2213,7 @@ function renderTeamView(){
       </div>
       ${tracks.map(t => {
         const sm = statusMeta(t);
-        return `<div class="sgroup-row" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="overview">
+        return `<div class="sgroup-row" tabindex="0" role="button" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="overview">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:0">
             <span class="badge badge-sq ${sideKey(t)==='frontend'?'b-pri':''}">${sideLabel(t)}</span>
             <span style="font-weight:500">${esc(t.owner_display_name||t.owner_username)}</span>
@@ -1795,7 +2245,7 @@ async function openDetail(trackId, tab="overview"){
   state.selectedArtifactId = null;
   state.selectedVersionId = null;
   state.artifactViewMode = null;
-  state.receiptsOpen = false;
+  state.showArtTechPath = false;
   state.showCodeFindings = true;
   state.showFixedFindingsOnCode = false;
   state.artifactBodyCache = {};
@@ -1882,19 +2332,33 @@ async function ensureArtifactVersions(storyId, trackId, relPath){
     }
   }
 }
+function toggleArtTechPath(){
+  state.showArtTechPath = !state.showArtTechPath;
+  const btn = $("art-tech-btn"), code = $("art-tech-path");
+  if(btn) btn.textContent = state.showArtTechPath ? "隐藏存储路径" : "开发者信息（存储路径）";
+  if(code) code.classList.toggle("hidden", !state.showArtTechPath);
+}
 function mountArtifactPreview(story, track, tr, latestArt){
   const slot = $("art-preview-slot");
-  const headBadge = $("art-head-badge");
+  const headMeta = $("art-head-meta");
+  const tbSlot = $("art-toolbar-slot");
   if(!slot || !latestArt) return;
-  slot.innerHTML = "";
+  if(tbSlot) tbSlot.innerHTML = "";
 
+  const meta = artifactMeta(latestArt, story);
   const vk = artVerCacheKey(story.story_id, latestArt.track_id, latestArt.rel_path);
   const versions = state.artifactVersionsCache[vk] || null;
   const targetId = state.selectedVersionId || latestArt.artifact_id;
   const verMeta = (versions && versions.find(v => v.artifact_id === targetId)) || latestArt;
   const isHistorical = targetId !== latestArt.artifact_id;
-  if(headBadge){
-    headBadge.textContent = `${artifactMeta(latestArt, story).badge} · v${verMeta.version}${verMeta.size_bytes != null ? " · " + fmtBytes(verMeta.size_bytes) : ""}`;
+  if(headMeta){
+    const parts = [
+      `归属：${meta.scope}`,
+      `第 ${verMeta.version} 版`,
+      verMeta.size_bytes != null ? `大小 ${fmtBytes(verMeta.size_bytes)}` : "",
+      verMeta.created_at ? `更新于 ${fmtShortTs(verMeta.created_at)}` : ""
+    ].filter(Boolean);
+    headMeta.textContent = parts.join(" · ");
   }
 
   ensureArtifactVersions(story.story_id, latestArt.track_id, latestArt.rel_path);
@@ -1914,10 +2378,14 @@ function mountArtifactPreview(story, track, tr, latestArt){
   const bar = document.createElement("div");
   bar.className = "art-toolbar";
   if(spec.labels){
-    const mkBtn = (label, m) => {
+    const seg = document.createElement("div");
+    seg.className = "seg";
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "视图切换");
+    const mkPill = (label, m) => {
       const b = document.createElement("button");
       b.type = "button";
-      b.className = "btn btn-sm" + (mode === m ? " btn-pri" : "");
+      b.className = "pill" + (mode === m ? " active" : "");
       b.textContent = label;
       b.addEventListener("click", () => {
         state.artifactViewMode = m;
@@ -1925,8 +2393,9 @@ function mountArtifactPreview(story, track, tr, latestArt){
       });
       return b;
     };
-    bar.appendChild(mkBtn(spec.labels[0], "preview"));
-    bar.appendChild(mkBtn(spec.labels[1], "source"));
+    seg.appendChild(mkPill(spec.labels[0], "preview"));
+    seg.appendChild(mkPill(spec.labels[1], "source"));
+    bar.appendChild(seg);
   }
 
   if(spec.kind === "code" && fileFindings.length){
@@ -1972,53 +2441,98 @@ function mountArtifactPreview(story, track, tr, latestArt){
   sp.className = "spacer";
   bar.appendChild(sp);
 
-  // Version dropdown
-  const selWrap = document.createElement("span");
-  selWrap.className = "sel-wrap";
-  const verSel = document.createElement("select");
-  verSel.id = "art-version-select";
-  verSel.className = "sel";
-  verSel.style.cssText = "height:28px;font-size:12px;padding:0 26px 0 8px";
+  // Version dropdown (Chinese phrasing)
   const verList = versions && versions.length ? versions : [latestArt];
-  verList.forEach(v => {
-    const opt = document.createElement("option");
-    opt.value = v.artifact_id;
-    const isLat = v.artifact_id === latestArt.artifact_id;
-    opt.textContent = `v${v.version}${isLat ? "（最新）" : ""}`;
-    if(v.artifact_id === targetId) opt.selected = true;
-    verSel.appendChild(opt);
-  });
-  verSel.addEventListener("change", () => {
-    const chosen = verSel.value;
-    state.selectedVersionId = (chosen === latestArt.artifact_id) ? null : chosen;
-    mountArtifactPreview(story, track, tr, latestArt);
-  });
-  selWrap.appendChild(verSel);
-  bar.appendChild(selWrap);
+  if(verList.length > 1){
+    const selWrap = document.createElement("span");
+    selWrap.className = "sel-wrap";
+    const verSel = document.createElement("select");
+    verSel.id = "art-version-select";
+    verSel.setAttribute("aria-label", "切换历史版本");
+    verSel.style.cssText = "height:28px;font-size:12px;padding:0 26px 0 9px";
+    verList.forEach(v => {
+      const opt = document.createElement("option");
+      opt.value = v.artifact_id;
+      const isLat = v.artifact_id === latestArt.artifact_id;
+      opt.textContent = `第 ${v.version} 版${isLat ? "（最新）" : ""}`;
+      if(v.artifact_id === targetId) opt.selected = true;
+      verSel.appendChild(opt);
+    });
+    verSel.addEventListener("change", () => {
+      const chosen = verSel.value;
+      state.selectedVersionId = (chosen === latestArt.artifact_id) ? null : chosen;
+      mountArtifactPreview(story, track, tr, latestArt);
+    });
+    selWrap.appendChild(verSel);
+    bar.appendChild(selWrap);
+  } else {
+    const onlyBadge = document.createElement("span");
+    onlyBadge.className = "badge";
+    onlyBadge.textContent = `仅第 ${latestArt.version} 版`;
+    bar.appendChild(onlyBadge);
+  }
+
+  const hasText = cached && typeof cached.content_text === "string";
 
   // HTTP-safe copy button (lives in parent DOM, works even when iframe has sandbox="")
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
   copyBtn.className = "btn btn-sm";
-  copyBtn.textContent = spec.copyLabel || "复制内容";
-  copyBtn.disabled = !(cached && typeof cached.content_text === "string");
+  copyBtn.textContent = spec.copyLabel || "复制全文";
+  copyBtn.disabled = !hasText;
   copyBtn.addEventListener("click", async () => {
-    if(!(cached && typeof cached.content_text === "string")) return;
+    if(!hasText) return;
     const ok = await copyText(cached.content_text);
-    toast(ok ? "已复制原文到剪贴板" : "复制失败，请切换源码手动复制", ok ? "ok" : "err");
+    toast(ok ? `已复制「${meta.name}」全文到剪贴板` : "复制失败，请切换原始文本手动复制", ok ? "ok" : "err");
   });
   bar.appendChild(copyBtn);
-  slot.appendChild(bar);
+
+  // Download button
+  const dlBtn = document.createElement("button");
+  dlBtn.type = "button";
+  dlBtn.className = "btn btn-sm";
+  dlBtn.textContent = "下载文件";
+  dlBtn.disabled = !hasText;
+  dlBtn.addEventListener("click", () => {
+    if(!hasText) return;
+    const rawName = String(latestArt.rel_path || "").split("/").pop() || "document.txt";
+    const ext = rawName.includes(".") ? "." + rawName.split(".").pop() : ".txt";
+    const dlName = `${meta.name}-第${verMeta.version}版${ext}`;
+    const ok = downloadTextFile(dlName, cached.content_text);
+    toast(ok ? `已开始下载：${dlName}` : "下载失败，请先复制全文保存", ok ? "ok" : "err");
+  });
+  bar.appendChild(dlBtn);
+
+  if(tbSlot) tbSlot.appendChild(bar);
+
+  // Skip tearing down and recreating iframe/pre if body render signature is identical (preserves scroll position!)
+  const renderSig = [
+    targetId,
+    verMeta.sha256 || "",
+    hasText ? "ready" : (cached && cached._error ? "err" : "loading"),
+    mode,
+    isHistorical ? "hist" : "lat",
+    isDarkTheme() ? "dark" : "light",
+    state.showCodeFindings ? "1" : "0",
+    state.showFixedFindingsOnCode ? "1" : "0",
+    fileFindings.length
+  ].join("|");
+  if(tbSlot && slot.dataset.renderSig === renderSig && slot.childElementCount > 0){
+    return;
+  }
+  slot.innerHTML = "";
+  slot.dataset.renderSig = renderSig;
+  if(!tbSlot) slot.appendChild(bar);
 
   if(isHistorical){
     const banner = document.createElement("div");
     banner.className = "art-ver-banner";
     const msg = document.createElement("span");
-    msg.textContent = `正在查看历史版本 v${verMeta.version}，最新为 v${latestArt.version}`;
+    msg.textContent = `当前正在查看 第 ${verMeta.version} 版（历史版本），最新为 第 ${latestArt.version} 版`;
     const backBtn = document.createElement("button");
     backBtn.type = "button";
     backBtn.className = "btn btn-sm";
-    backBtn.textContent = "回到最新版";
+    backBtn.textContent = "切回最新版";
     backBtn.addEventListener("click", () => {
       state.selectedVersionId = null;
       mountArtifactPreview(story, track, tr, latestArt);
@@ -2030,8 +2544,8 @@ function mountArtifactPreview(story, track, tr, latestArt){
 
   if(!cached){
     const loading = document.createElement("div");
-    loading.className = "empty";
-    loading.textContent = "正在加载产物内容...";
+    loading.className = "skel";
+    loading.style.minHeight = "260px";
     slot.appendChild(loading);
     ensureArtifactBody(targetId);
     return;
@@ -2051,7 +2565,7 @@ function mountArtifactPreview(story, track, tr, latestArt){
   if(isTruncated && mode === "preview"){
     const warn = document.createElement("div");
     warn.className = "art-ver-banner";
-    warn.textContent = `文件过大（${fmtBytes(fullText.length)} 字符），预览仅展示前 200 万字符，可切换「查看源码」查看更多。`;
+    warn.textContent = `文档内容较大（${fmtBytes(fullText.length)} 字符），预览仅展示前 200 万字符，可切换「原始文本」查看更多。`;
     slot.appendChild(warn);
   }
 
@@ -2061,7 +2575,7 @@ function mountArtifactPreview(story, track, tr, latestArt){
     // Security red line: empty sandbox — never add allow-same-origin or allow-scripts.
     frame.setAttribute("sandbox", "");
     frame.setAttribute("referrerpolicy", "no-referrer");
-    frame.setAttribute("title", latestArt.rel_path || "产物预览");
+    frame.setAttribute("title", meta.name || "文档预览");
     // Assign via DOM property `srcdoc`, never interpolate into HTML string templates.
     if(spec.kind === "html"){
       frame.srcdoc = previewText;
@@ -2086,6 +2600,7 @@ function mountArtifactPreview(story, track, tr, latestArt){
 }
 function setDetailTab(tab){
   state.detailTab = tab;
+  syncHash();
   renderDetailView();
 }
 function renderMiniBar(inT, outT, cacheT){
@@ -2538,9 +3053,9 @@ function renderDetailView(){
           const hit = arts.find(a => a.rel_path === rp || a.rel_path.endsWith("/" + rp) || a.rel_path.endsWith(rp));
           if(hit && hit.artifact_id) docLinks.push(`<button class="btn btn-sm" data-act="pick-art-open" data-aid="${esc(hit.artifact_id)}">${esc(label)} →</button>`);
         };
-        if(isScope) tryDocLink("01-requirement/req.md", "查看需求原文 req.md");
-        tryDocLink(payload.design_doc || "02-design/design.md", "查看设计方案 design.md");
-        if(payload.review_report) tryDocLink(payload.review_report, "查看评审报告");
+        if(isScope) tryDocLink("01-requirement/req.md", "查看需求说明书");
+        tryDocLink(payload.design_doc || "02-design/design.md", "查看技术设计方案");
+        if(payload.review_report) tryDocLink(payload.review_report, "查看独立代码评审报告");
         if(docLinks.length){
           ctxBlocks.push(`<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"><span style="font-size:12px;color:var(--sub)">关联文档：</span>${docLinks.join("")}</div>`);
         }
@@ -2682,10 +3197,10 @@ function renderDetailView(){
           </div>` : ""}
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:14px;border-top:1px solid var(--bd-soft)">
             <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button class="btn btn-pri" onclick="submitGateDecision('approve')">✓ ${isScope ? "确认通过，进入方案设计" : (isCode ? "确认通过，进入提交与交付" : "确认通过")}</button>
-              ${isCode && tweakAllowed ? `<button class="btn" onclick="submitGateDecision('tweak')">轻量微调（免重评）</button>` : ""}
-              ${pg.gate_type === "git_authorize" ? `<button class="btn" onclick="submitGateDecision('defer')">暂缓提交（保留进度）</button>` : ""}
-              <button class="btn" onclick="submitGateDecision('reject')">${isScope ? "退回重新提取" : (pg.gate_type === "git_authorize" ? "退回重出交付" : "退回修改")}</button>
+              <button class="btn btn-pri" onclick="submitGateDecision('approve', this)">${isScope ? "确认通过，进入方案设计" : (isCode ? "确认通过，进入提交与交付" : "确认通过")}</button>
+              ${isCode && tweakAllowed ? `<button class="btn" onclick="submitGateDecision('tweak', this)">轻量微调（免重评）</button>` : ""}
+              ${pg.gate_type === "git_authorize" ? `<button class="btn" onclick="submitGateDecision('defer', this)">暂缓提交（保留进度）</button>` : ""}
+              <button class="btn" onclick="submitGateDecision('reject', this)">${isScope ? "退回重新提取" : (pg.gate_type === "git_authorize" ? "退回重出交付" : "退回修改")}</button>
             </div>
             <button class="btn btn-err-ghost" onclick="submitCancelStory()">作废该需求</button>
           </div>
@@ -2698,41 +3213,79 @@ function renderDetailView(){
       </tbody></table></div>` : `<div class="empty">当前没有待你确认的事项。</div>`;
     }
   } else if(state.detailTab === "artifacts"){
-    if(!arts.length){
-      leftHtml = `<div class="empty">暂无已同步的文档产物。</div>`;
+    if(!_docArts.length){
+      leftHtml = `<div style="padding:28px 20px"><div class="empty">当前尚无已同步的研发文档产物（系统内部执行回执已自动过滤）。</div></div>`;
     } else {
-      activeArt = resolveActiveArtifact(arts);
+      activeArt = resolveActiveArtifact(_docArts);
       const curMeta = artifactMeta(activeArt, s);
-      const renderItemBtn = a => {
-        const am = artifactMeta(a, s);
-        const isAct = activeArt && a.artifact_id === activeArt.artifact_id;
-        return `<button type="button" class="art-item ${isAct?'active':''}" data-act="pick-art" data-aid="${esc(a.artifact_id)}">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-            <span class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.rel_path)}">${esc(am.name)}</span>
-            <span class="badge badge-sq ${am.cls}">${esc(am.badge)}</span>
-          </div>
-          <div style="font-size:11.5px;color:var(--sub);display:flex;justify-content:space-between;gap:6px">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(am.label)}</span>
-            <span style="flex-shrink:0">${a.size_bytes != null ? fmtBytes(a.size_bytes) : ""}</span>
-          </div>
-        </button>`;
+      // Disambiguate duplicate Chinese titles within the same list (e.g. multiple SQL scripts)
+      const nameTotals = {};
+      _docArts.forEach(a => { const n = artifactMeta(a, s).name; nameTotals[n] = (nameTotals[n] || 0) + 1; });
+      const nameSeq = {};
+      const displayTitleOf = a => {
+        const n = artifactMeta(a, s).name;
+        if((nameTotals[n] || 0) <= 1) return n;
+        nameSeq[n] = (nameSeq[n] || 0) + 1;
+        return `${n}（${nameSeq[n]}）`;
       };
-      const isActiveReceipt = activeArt && isReceiptArtifact(activeArt);
-      leftHtml = `<div class="art-grid">
-        <div class="art-list">
-          <div class="art-group-title"><span>文档与报告</span><span>${_docArts.length}</span></div>
-          ${_docArts.length ? _docArts.map(renderItemBtn).join("") : `<div class="empty" style="padding:12px">暂无文档类产物</div>`}
-          ${_receiptArts.length ? `<details class="art-receipts" id="art-receipts-group" ${(state.receiptsOpen || isActiveReceipt) ? "open" : ""}>
-            <summary>运行回执（${_receiptArts.length}）</summary>
-            <div class="art-receipts-list">${_receiptArts.map(renderItemBtn).join("")}</div>
-          </details>` : ""}
-        </div>
-        <div class="art-view">
-          <div class="art-head">
-            <span class="mono" style="font-weight:600;word-break:break-all">${esc(activeArt.rel_path)}</span>
-            <span id="art-head-badge" class="badge ${curMeta.cls}">${esc(curMeta.badge)} · v${activeArt.version}${activeArt.size_bytes != null ? " · " + fmtBytes(activeArt.size_bytes) : ""}</span>
+      const titleById = {};
+      _docArts.forEach(a => { titleById[a.artifact_id] = displayTitleOf(a); });
+
+      const stagesDef = [
+        [1, "一", "需求基线"],
+        [2, "二", "方案设计"],
+        [3, "三", "代码评审"],
+        [4, "四", "交付产物"],
+        [5, "五", "其他文档"]
+      ];
+      const stageGroupsHtml = stagesDef.map(([stNum, cnIdx, stLbl]) => {
+        const grpList = _docArts.filter(a => artifactMeta(a, s).stage === stNum);
+        if(!grpList.length) return "";
+        return `<div class="stage-grp">
+          <div class="stage-hdr">
+            <span><span class="stage-num">${cnIdx}</span>${stLbl}</span>
+            <span class="tnum">${grpList.length}</span>
           </div>
-          <div id="art-preview-slot"></div>
+          ${grpList.map(a => {
+            const am = artifactMeta(a, s);
+            const isAct = activeArt && a.artifact_id === activeArt.artifact_id;
+            const dTitle = titleById[a.artifact_id] || am.name;
+            return `<button type="button" class="doc-item ${isAct?'active':''}" data-act="pick-art" data-aid="${esc(a.artifact_id)}">
+              <div class="doc-item-top">
+                <span class="doc-item-title">${esc(dTitle)}</span>
+                ${am.badge ? `<span class="badge badge-sq ${am.cls}">${esc(am.badge)}</span>` : ""}
+              </div>
+              <div class="doc-item-sub">
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(am.shortDesc)}</span>
+                <span class="tnum" style="flex-shrink:0">${a.size_bytes != null ? fmtBytes(a.size_bytes) : ""}</span>
+              </div>
+            </button>`;
+          }).join("")}
+        </div>`;
+      }).join("");
+
+      const activeTitle = titleById[activeArt.artifact_id] || curMeta.name;
+      leftHtml = `<div class="art-studio">
+        <aside class="art-nav" aria-label="文档阶段目录">${stageGroupsHtml}</aside>
+        <div class="art-main">
+          <div class="art-header">
+            <div>
+              <h3 class="art-cn-title">
+                <span>${esc(activeTitle)}</span>
+                ${curMeta.badge ? `<span class="badge ${curMeta.cls}">${esc(curMeta.badge)}</span>` : ""}
+              </h3>
+              <div id="art-head-meta" class="art-meta-line tnum">归属：${esc(curMeta.scope)} · 第 ${activeArt.version} 版${activeArt.size_bytes != null ? " · 大小 " + fmtBytes(activeArt.size_bytes) : ""}</div>
+            </div>
+            <div id="art-toolbar-slot"></div>
+          </div>
+          <div id="art-preview-slot" class="art-body-wrap"></div>
+          <div class="art-foot">
+            <span>安全隔离渲染 · 支持章节目录跳转、深浅色同步与离线下载</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <button id="art-tech-btn" type="button" class="btn btn-sm" style="min-height:24px;padding:0 8px" onclick="toggleArtTechPath()">${state.showArtTechPath ? "隐藏存储路径" : "开发者信息（存储路径）"}</button>
+              <code id="art-tech-path" class="mono ${state.showArtTechPath ? '' : 'hidden'}">${esc(activeArt.rel_path)}</code>
+            </div>
+          </div>
         </div>
       </div>`;
     }
@@ -2763,12 +3316,32 @@ function renderDetailView(){
   const tabs = [
     { k: "overview",  lbl: "进展总览" },
     { k: "confirm",   lbl: t.pending_gate ? (GATE_SHORT[t.pending_gate.gate_type] || "待确认") : (t.status==="blocked"?"暂停处理":"确认记录"), dot: !!t.pending_gate || t.status==="blocked" },
-    { k: "artifacts", lbl: `文档与产物${docArtsCount ? ` (${docArtsCount})` : (arts.length ? ` (${arts.length})` : "")}` },
+    { k: "artifacts", lbl: `文档与产物${docArtsCount ? ` (${docArtsCount})` : ""}` },
     { k: "findings",  lbl: "规范检查" },
     { k: "metrics",   lbl: "耗时与消耗" }
   ];
+  const isArtFull = state.detailTab === "artifacts";
+
+  const actionable = getMyActionableList();
+  const actIdx = actionable.findIndex(x => x.t.track_id === t.track_id);
+  const prevAct = actIdx > 0 ? actionable[actIdx - 1] : null;
+  const nextAct = actIdx >= 0 && actIdx < actionable.length - 1 ? actionable[actIdx + 1] : null;
+  const reviewBarHtml = actionable.length > 0 ? `
+    <div class="review-nav">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <button class="rn-btn" data-act="switch-view" data-view="${esc(state.prevView||'my')}">← 返回${state.prevView==='team'?'团队看板':'我的需求'}</button>
+        <span style="font-size:12px;color:var(--feature-sub)">连续复核队列：${actIdx >= 0 ? `第 <b>${actIdx + 1}</b> / ${actionable.length} 条待你处理` : `当前查看历史或运行中需求（另有 ${actionable.length} 条待你处理）`}</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${actIdx >= 0 ? `
+          <button class="rn-btn" ${prevAct ? `data-act="open-detail" data-tid="${esc(prevAct.t.track_id)}" data-tab="confirm"` : "disabled"}>← 上一条待确认</button>
+          <button class="rn-btn" ${nextAct ? `data-act="open-detail" data-tid="${esc(nextAct.t.track_id)}" data-tab="confirm"` : "disabled"}>下一条待确认 →</button>
+        ` : `<button class="rn-btn" data-act="open-detail" data-tid="${esc(actionable[0].t.track_id)}" data-tab="confirm">跳转待我确认 →</button>`}
+      </div>
+    </div>` : "";
 
   root.innerHTML = `
+    ${reviewBarHtml}
     <div class="detail-head">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <span class="badge ${sm.cls}"><span class="dot" style="background:${sm.dot}"></span>${esc(sm.label)}</span>
@@ -2782,16 +3355,19 @@ function renderDetailView(){
     ${callout}
 
     <div class="detail-grid">
-      <div class="span-8 detail-main">
-        <div class="tabs">
-          ${tabs.map(tb => `<button class="tab-btn ${state.detailTab===tb.k?'active':''}" data-act="detail-tab" data-tab="${esc(tb.k)}">
-            <span>${tb.lbl}</span>${tb.dot ? `<span class="dot" style="background:${t.status==='blocked'?'var(--err)':'var(--warn)'}"></span>` : ""}
-          </button>`).join("")}
+      <div class="${isArtFull ? 'span-12' : 'span-8'} detail-main">
+        <div class="tabs" style="justify-content:space-between;align-items:center">
+          <div style="display:flex;gap:22px">
+            ${tabs.map(tb => `<button class="tab-btn ${state.detailTab===tb.k?'active':''}" data-act="detail-tab" data-tab="${esc(tb.k)}">
+              <span>${tb.lbl}</span>${tb.dot ? `<span class="dot" style="background:${t.status==='blocked'?'var(--err)':'var(--warn)'}"></span>` : ""}
+            </button>`).join("")}
+          </div>
+          ${isArtFull ? `<span style="font-size:12px;color:var(--ok);white-space:nowrap">● 已展开全宽沉浸阅读</span>` : ""}
         </div>
-        <div class="tab-body">${leftHtml}</div>
+        <div class="tab-body ${isArtFull ? 'flush' : ''}">${leftHtml}</div>
       </div>
 
-      <div class="span-4 rail">
+      ${isArtFull ? "" : `<div class="span-4 rail">
         <div class="card" style="display:flex;flex-direction:column;gap:12px">
           <div style="font-size:12px;font-weight:600;color:var(--fg)">基本信息</div>
           <div class="kv-row"><span class="kv-k">负责人</span><span class="kv-v" style="font-weight:500">${esc(t.owner_display_name||t.owner_username)}</span></div>
@@ -2839,14 +3415,10 @@ function renderDetailView(){
             </div>
           `}
         </div>
-      </div>
+      </div>`}
     </div>
   `;
   if(state.detailTab === "artifacts" && activeArt){
-    const recGrp = $("art-receipts-group");
-    if(recGrp){
-      recGrp.addEventListener("toggle", () => { state.receiptsOpen = recGrp.open; });
-    }
     mountArtifactPreview(s, t, tr, activeArt);
   }
 }
@@ -2882,110 +3454,135 @@ async function rerunTestAnalysis(trackId, expectedVersion, btn){
   }catch(e){ alert("请求失败: " + e); }
   finally{ if(btn) btn.disabled = false; }
 }
-async function submitGateDecision(decision){
+async function submitGateDecision(decision, btn=null){
   const found = findTrack(state.selectedTrackId);
   if(!found || !found.track.pending_gate) return;
   let pg = found.track.pending_gate;
   const notes = ($("cf-notes")?.value || "").trim();
   if((decision === "reject" || decision === "tweak") && !notes){
-    toast("退回或微调时必须填写具体意见", "err"); return;
+    toast("退回或微调时必须填写具体意见", "err");
+    $("cf-notes")?.focus();
+    return;
   }
-  const options = {};
-  if(pg.gate_type === "confirm_design_scope" && decision === "approve"){
-    const chkBox = $("cf-repos-checks");
-    const repos = chkBox
-      ? [...chkBox.querySelectorAll("input[data-repo-chk]:checked")].map(el => el.dataset.repoChk).filter(Boolean)
-      : ($("cf-repos")?.value || "").split(",").map(s => s.trim()).filter(Boolean);
-    if(!repos.length){ toast("请至少选择或填写 1 个拟修改仓库名", "err"); return; }
-    const frozen = Array.isArray((pg.payload||{}).change_repos) ? pg.payload.change_repos : [];
-    const norm = arr => [...new Set(arr.map(x => String(x).trim()).filter(Boolean))].sort().join("|");
-    if(norm(repos) !== norm(frozen)){
-      const up = await api(`/api/v1/gates/${pg.gate_id}/update-scope`, {
-        method: "POST",
-        body: JSON.stringify({ change_repos: repos })
-      });
-      if(!up.ok){ toast("更新仓库快照失败：" + up.message, "err"); return; }
-      pg = { ...pg, gate_id: up.data.gate_id, payload: up.data.payload, payload_sha256: up.data.payload_sha256 };
+  await withBtnLoading(btn, async () => {
+    const options = {};
+    if(pg.gate_type === "confirm_design_scope" && decision === "approve"){
+      const chkBox = $("cf-repos-checks");
+      const repos = chkBox
+        ? [...chkBox.querySelectorAll("input[data-repo-chk]:checked")].map(el => el.dataset.repoChk).filter(Boolean)
+        : ($("cf-repos")?.value || "").split(",").map(s => s.trim()).filter(Boolean);
+      if(!repos.length){ toast("请至少选择或填写 1 个拟修改仓库名", "err"); return; }
+      const frozen = Array.isArray((pg.payload||{}).change_repos) ? pg.payload.change_repos : [];
+      const norm = arr => [...new Set(arr.map(x => String(x).trim()).filter(Boolean))].sort().join("|");
+      if(norm(repos) !== norm(frozen)){
+        const up = await api(`/api/v1/gates/${pg.gate_id}/update-scope`, {
+          method: "POST",
+          body: JSON.stringify({ change_repos: repos })
+        });
+        if(!up.ok){ toast("更新仓库快照失败：" + up.message, "err"); return; }
+        pg = { ...pg, gate_id: up.data.gate_id, payload: up.data.payload, payload_sha256: up.data.payload_sha256 };
+      }
+      if(notes) options.scope_notes = notes;
     }
-    if(notes) options.scope_notes = notes;
-  }
-  if(pg.gate_type === "confirm_design_scope" && decision === "reject" && $("cf-unlock-req")?.checked){
-    options.unlock_shared_req = true;
-  }
-  const r = await api(`/api/v1/gates/${pg.gate_id}/confirm`, {
-    method: "POST",
-    body: JSON.stringify({ decision, payload_sha256: pg.payload_sha256, comment: notes || null, channel: "web", options })
+    if(pg.gate_type === "confirm_design_scope" && decision === "reject" && $("cf-unlock-req")?.checked){
+      options.unlock_shared_req = true;
+    }
+    const r = await api(`/api/v1/gates/${pg.gate_id}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ decision, payload_sha256: pg.payload_sha256, comment: notes || null, channel: "web", options })
+    });
+    if(!r.ok){
+      if(r.code === "GATE_ALREADY_DECIDED" || r.code === "GATE_EXPIRED"){
+        toast(r.message || "该确认已被他人处理，已为你刷新最新状态", "err");
+        await refreshAll(false);
+        await reloadDetail();
+        return;
+      }
+      toast("操作失败：" + r.message, "err"); return;
+    }
+    if(Array.isArray(r.data.warnings) && r.data.warnings.length){
+      state.lastWarningsByTrack[found.track.track_id] = r.data.warnings.map(String);
+      toast(r.data.warnings.join("；"), "err");
+    } else {
+      delete state.lastWarningsByTrack[found.track.track_id];
+    }
+    if(decision === "defer"){
+      toast("已暂缓提交，当前代码与交付进度已保留", "ok");
+    } else if(r.data.auto_wake_active){
+      const wt = r.data.auto_wake_session_title ? `「${r.data.auto_wake_session_title}」` : "";
+      toast(`已确认，正在向 OpenCode 会话${wt}投递唤醒指令…`, "ok");
+      setTimeout(() => { if(state.view === "detail"){ refreshAll(false); reloadDetail(); } }, 3500);
+      setTimeout(() => { if(state.view === "detail"){ refreshAll(false); reloadDetail(); } }, 16500);
+    } else if(!(Array.isArray(r.data.warnings) && r.data.warnings.length)) {
+      toast(`已推进至 ${STAGE_TEXT[r.data.next_stage] || r.data.next_stage}`, "ok");
+    }
+    state.detailTab = "overview";
+    syncHash();
+    await refreshAll(false);
+    await reloadDetail();
   });
-  if(!r.ok){
-    if(r.code === "GATE_ALREADY_DECIDED" || r.code === "GATE_EXPIRED"){
-      toast(r.message || "该确认已被他人处理，已为你刷新最新状态", "err");
-      await refreshAll(false);
-      await reloadDetail();
-      return;
-    }
-    toast("操作失败：" + r.message, "err"); return;
-  }
-  if(Array.isArray(r.data.warnings) && r.data.warnings.length){
-    state.lastWarningsByTrack[found.track.track_id] = r.data.warnings.map(String);
-    toast(r.data.warnings.join("；"), "err");
-  } else {
-    delete state.lastWarningsByTrack[found.track.track_id];
-  }
-  if(decision === "defer"){
-    toast("已暂缓提交，当前代码与交付进度已保留", "ok");
-  } else if(r.data.auto_wake_active){
-    const wt = r.data.auto_wake_session_title ? `「${r.data.auto_wake_session_title}」` : "";
-    toast(`已确认，正在向 OpenCode 会话${wt}投递唤醒指令…`, "ok");
-    setTimeout(() => { if(state.view === "detail"){ refreshAll(false); reloadDetail(); } }, 3500);
-    setTimeout(() => { if(state.view === "detail"){ refreshAll(false); reloadDetail(); } }, 16500);
-  } else if(!(Array.isArray(r.data.warnings) && r.data.warnings.length)) {
-    toast(`已推进至 ${STAGE_TEXT[r.data.next_stage] || r.data.next_stage}`, "ok");
-  }
-  state.detailTab = "overview";
-  await refreshAll(false);
-  await reloadDetail();
 }
-async function reopenCommitGate(){
+async function reopenCommitGate(btn=null){
   const found = findTrack(state.selectedTrackId); if(!found) return;
-  const r = await api(`/api/v1/tracks/${found.track.track_id}/reopen-commit-gate`, { method: "POST" });
-  if(!r.ok){ toast("恢复提交确认失败：" + r.message, "err"); return; }
-  toast("已重新开启提交授权确认", "ok");
-  state.detailTab = "confirm";
-  await refreshAll(false);
-  await reloadDetail();
+  await withBtnLoading(btn, async () => {
+    const r = await api(`/api/v1/tracks/${found.track.track_id}/reopen-commit-gate`, { method: "POST" });
+    if(!r.ok){ toast("恢复提交确认失败：" + r.message, "err"); return; }
+    toast("已重新开启提交授权确认", "ok");
+    state.detailTab = "confirm";
+    syncHash();
+    await refreshAll(false);
+    await reloadDetail();
+  });
 }
-async function submitResetBreaker(){
+async function submitResetBreaker(btn=null){
   const found = findTrack(state.selectedTrackId); if(!found) return;
   const t = found.track;
-  const r = await api(`/api/v1/tracks/${t.track_id}/user-events`, {
-    method: "POST",
-    body: JSON.stringify({ expected_version: t.version, action: "reset_circuit_breaker", payload: { reason: "网页端人工确认解除暂停" } })
+  await withBtnLoading(btn, async () => {
+    const r = await api(`/api/v1/tracks/${t.track_id}/user-events`, {
+      method: "POST",
+      body: JSON.stringify({ expected_version: t.version, action: "reset_circuit_breaker", payload: { reason: "网页端人工确认解除暂停" } })
+    });
+    if(!r.ok){ toast("解除失败：" + r.message, "err"); return; }
+    toast("已解除暂停并恢复", "ok");
+    state.detailTab = "overview";
+    syncHash();
+    await refreshAll(false);
+    await reloadDetail();
   });
-  if(!r.ok){ toast("解除失败：" + r.message, "err"); return; }
-  toast("已解除暂停并恢复", "ok");
-  state.detailTab = "overview";
-  await refreshAll(false);
-  await reloadDetail();
 }
 async function submitCancelStory(){
   const found = findTrack(state.selectedTrackId); if(!found) return;
   const { story, track } = found;
-  if(!confirm(`确认作废需求 ${story.story_key} 吗？`)) return;
-  const r = await api(`/api/v1/tracks/${track.track_id}/user-events`, {
-    method: "POST",
-    body: JSON.stringify({ expected_version: track.version, action: "cancel_story", payload: { reason: "网页端人工取消" } })
+  openConfirmModal({
+    title: `作废需求 ${story.story_key}？`,
+    desc: "作废后该需求将移出待办与活跃看板，历史 Token 消耗和确认记录仍会保留用于复盘统计。",
+    warn: "作废后不可直接恢复，请确认不再需要继续推进当前交付流。",
+    okText: "确认作废",
+    danger: true,
+    onConfirm: async () => {
+      const r = await api(`/api/v1/tracks/${track.track_id}/user-events`, {
+        method: "POST",
+        body: JSON.stringify({ expected_version: track.version, action: "cancel_story", payload: { reason: "网页端人工取消" } })
+      });
+      if(!r.ok){ toast("作废失败：" + r.message, "err"); return; }
+      closeModal("sys-modal");
+      toast(`需求 ${story.story_key} 已作废`, "ok");
+      await refreshAll(false);
+      switchView(state.prevView || "my");
+    }
   });
-  if(!r.ok){ toast("作废失败：" + r.message, "err"); return; }
-  toast(`需求 ${story.story_key} 已作废`, "ok");
-  await refreshAll(false);
-  switchView(state.prevView || "my");
 }
 
 /* ===== ANALYTICS (EFFICIENCY & MONITOR) ===== */
 function setToolSort(s){ state.toolSort = s; document.querySelectorAll("[data-sort]").forEach(p => p.classList.toggle("active", p.dataset.sort===s)); renderMonitor(); }
 function clearErrFilter(){ state.errFilter = null; renderMonitor(); }
 function toggleErrFilter(code){ state.errFilter = state.errFilter===code ? null : code; renderMonitor(); }
-function setWindow(h){ state.sinceHours = h; document.querySelectorAll("[data-since]").forEach(p => p.classList.toggle("active", p.dataset.since===h)); loadMetricsOnly(); }
+function setWindow(h){ state.sinceHours = h; state.effTrendIdx = -1; document.querySelectorAll("[data-since]").forEach(p => p.classList.toggle("active", p.dataset.since===h)); loadMetricsOnly(); }
+function setEffOrgSort(key){
+  if(state.effOrgSortKey === key) state.effOrgSortAsc = !state.effOrgSortAsc;
+  else { state.effOrgSortKey = key; state.effOrgSortAsc = false; }
+  renderEfficiency();
+}
 function metricsQS(){
   const qs = [];
   if(state.sinceHours) qs.push("since_hours=" + encodeURIComponent(state.sinceHours));
@@ -3001,41 +3598,141 @@ async function loadMetricsOnly(){
     if(state.view === "monitor") renderMonitor();
   }
 }
+function renderEffTrendSvg(trend){
+  if(!trend || !trend.length) return `<div class="empty">所选周期暂无每日趋势数据</div>`;
+  const isTok = state.effTrendMetric === "tokens";
+  const vals = trend.map(x => isTok ? Number(((x.tokens||0) / 10000).toFixed(1)) : Number(x.tracks || 0));
+  const maxV = Math.max(...vals, 1) * 1.18;
+  const avgV = vals.reduce((s,v) => s + v, 0) / vals.length;
+  const W = 660, H = 180, padL = 42, padR = 22, padT = 20, padB = 26;
+  const xAt = i => trend.length === 1 ? (W / 2) : (padL + (i / (trend.length - 1)) * (W - padL - padR));
+  const yAt = v => padT + (1 - v / maxV) * (H - padT - padB);
+  const pts = trend.map((_, i) => `${xAt(i).toFixed(1)},${yAt(vals[i]).toFixed(1)}`).join(" ");
+  const avgY = yAt(avgV).toFixed(1);
+  const selIdx = (state.effTrendIdx >= 0 && state.effTrendIdx < trend.length) ? state.effTrendIdx : (trend.length - 1);
+  const sel = trend[selIdx];
+  return `
+    <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="每日研发效能趋势图">
+      ${[0, 0.5, 1].map(r => {
+        const y = padT + r * (H - padT - padB);
+        const v = (maxV * (1 - r)).toFixed(isTok ? 1 : 0);
+        return `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="var(--bd-soft)" stroke-width="1"/>
+                <text x="${padL-6}" y="${y+4}" text-anchor="end" fill="var(--sub)" font-size="11">${v}</text>`;
+      }).join("")}
+      <line x1="${padL}" y1="${avgY}" x2="${W-padR}" y2="${avgY}" stroke="var(--sub)" stroke-width="1.3" stroke-dasharray="5 4"/>
+      <text x="${W-padR}" y="${Number(avgY)-5}" text-anchor="end" fill="var(--sub)" font-size="11">日均 ${isTok ? avgV.toFixed(1)+"万" : avgV.toFixed(1)+"条"}</text>
+      <polyline fill="none" stroke="var(--c1)" stroke-width="2.4" stroke-linejoin="round" points="${pts}"/>
+      ${trend.map((d, i) => {
+        const cx = xAt(i), cy = yAt(vals[i]), act = i === selIdx;
+        const showLbl = trend.length <= 8 || i % 2 === 0 || act;
+        return `<g style="cursor:pointer" onclick="state.effTrendIdx=${i};renderEfficiency()">
+          <circle cx="${cx}" cy="${cy}" r="${act?6:4}" fill="${act?'var(--card)':'var(--c1)'}" stroke="var(--c1)" stroke-width="${act?2.6:1.4}"/>
+          ${(act || vals[i] > 0) && showLbl ? `<text x="${cx}" y="${cy-10}" text-anchor="middle" fill="${act?'var(--fg)':'var(--sub)'}" font-size="11" font-weight="${act?700:500}">${vals[i]}</text>` : ""}
+          ${showLbl ? `<text x="${cx}" y="${H-6}" text-anchor="middle" fill="${act?'var(--fg)':'var(--sub)'}" font-size="11" font-weight="${act?700:400}">${esc(d.date)}</text>` : ""}
+        </g>`;
+      }).join("")}
+    </svg>
+    <div class="chart-tip tnum">
+      <span>选中日期 <b>${esc(sel.iso_date || sel.date)}</b>：新建交付流 <b>${sel.tracks||0} 条</b> · 完成 <b>${sel.completed||0} 条</b> · 消耗 <b>${fmtTok(sel.tokens||0)} tok</b></span>
+      <button class="btn btn-sm" onclick="switchView('team')">去团队看板看明细 →</button>
+    </div>`;
+}
 function renderEfficiency(){
-  const d = state.metrics; if(!d) return;
+  const d = state.metrics;
+  $("btn-clr-morg")?.classList.toggle("hidden", !state.metricsOrgId);
+  if(!d){
+    $("eff-hero").innerHTML = `<div class="skel span-4" style="min-height:220px"></div><div class="skel span-8" style="min-height:220px"></div>`;
+    return;
+  }
   const avgPerTrack = d.total_tracks ? Math.round((d.total_tokens||0) / d.total_tracks) : 0;
-  $("eff-kpis").innerHTML = [
-    { lbl: "Story / 交付流", val: `${d.total_stories} / ${d.total_tracks}`, sub: `进行中 ${d.active_tracks} · 已完成 ${d.completed_tracks}` },
-    { lbl: "一次评审通过率", val: d.first_pass_rate!==null ? fmtPct(d.first_pass_rate) : "-", sub: "0 返工完成占比" },
-    { lbl: "累计消耗总 Token", val: fmtTok(d.total_tokens), sub: `单交付流均值 ${fmtTok(avgPerTrack)}` },
-    { lbl: "Prompt 缓存命中率", val: fmtPct(d.cache_hit_rate), sub: "越高成本越低、首字越快" },
-    { lbl: "规范人工豁免数", val: d.exempted_findings, sub: "用于反哺 Linter 误报规则" }
-  ].map(k => `<div class="kpi"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val tnum">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join("");
+  const activeOrg = state.orgs.find(o => o.org_id === state.metricsOrgId);
+  const scopeTitle = activeOrg ? activeOrg.name : "全团队全部组织";
+  $("eff-hero").innerHTML = `
+    <div class="feature-card span-4">
+      <div>
+        <div class="f-lbl">${esc(scopeTitle)} · 周期交付产出</div>
+        <div style="display:flex;align-items:baseline;gap:10px;margin-top:6px">
+          <span class="f-val tnum">${d.completed_tracks}</span>
+          <span class="f-sub">已完成 / 共 ${d.total_tracks} 条交付流（${d.total_stories} Story）</span>
+        </div>
+      </div>
+      <div class="f-div"></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        <div>
+          <div class="f-lbl">一次评审通过率</div>
+          <div class="tnum" style="font-size:20px;font-weight:700;margin-top:2px">${d.first_pass_rate!==null ? fmtPct(d.first_pass_rate) : "-"}</div>
+        </div>
+        <div>
+          <div class="f-lbl">Prompt 缓存命中</div>
+          <div class="tnum" style="font-size:20px;font-weight:700;margin-top:2px">${fmtPct(d.cache_hit_rate)}</div>
+        </div>
+        <div>
+          <div class="f-lbl">累计消耗总 Token</div>
+          <div class="tnum mono" style="font-size:15px;font-weight:600;margin-top:2px">${fmtTok(d.total_tokens)}</div>
+          <div class="f-lbl" style="margin-top:1px">单流均 ${fmtTok(avgPerTrack)}</div>
+        </div>
+        <div>
+          <div class="f-lbl">规范人工豁免</div>
+          <div class="tnum" style="font-size:15px;font-weight:600;margin-top:2px">${d.exempted_findings} 处</div>
+          <div class="f-lbl" style="margin-top:1px">在途 ${d.active_tracks} 条</div>
+        </div>
+      </div>
+    </div>
+    <div class="card span-8" style="display:flex;flex-direction:column;justify-content:space-between">
+      <div class="sec-hdr" style="margin-bottom:8px">
+        <div>
+          <h2 class="sec-title">每日研发走势与周期均线</h2>
+          <p class="sec-sub">实线为每日实测，虚线为周期日均；点击任意节点查看当日产出与消耗</p>
+        </div>
+        <div class="seg" role="group" aria-label="趋势图指标切换">
+          <button class="pill ${state.effTrendMetric==='tracks'?'active':''}" onclick="state.effTrendMetric='tracks';renderEfficiency()">交付流（条）</button>
+          <button class="pill ${state.effTrendMetric==='tokens'?'active':''}" onclick="state.effTrendMetric='tokens';renderEfficiency()">Token（万）</button>
+        </div>
+      </div>
+      <div>${renderEffTrendSvg(d.daily_trend || [])}</div>
+    </div>`;
 
-  const orgsSum = d.orgs_summary || [];
-  $("eff-orgs-table").innerHTML = orgsSum.length ? `<table><thead><tr><th>组织名称</th><th class="num">活跃人数</th><th class="num">总交付流</th><th class="num">进行中 / 已完成</th><th class="num">一次通过率</th><th class="num">总 Token</th><th class="num">缓存命中率</th><th class="num">均 AI 耗时</th></tr></thead><tbody>
-    ${orgsSum.map(o => `<tr style="cursor:pointer;${state.metricsOrgId===o.org_id?'background:var(--pri-soft)':''}" onclick="state.metricsOrgId=(state.metricsOrgId==='${esc(o.org_id)}'?'':'${esc(o.org_id)}');syncMetricsOrgSelect();loadMetricsOnly()">
-      <td><div style="font-weight:600">${esc(o.org_name)}</div><div style="color:var(--sub);font-size:11.5px">${esc(o.org_path)}</div></td>
-      <td class="num tnum">${o.active_members}</td>
-      <td class="num tnum" style="font-weight:600">${o.total_tracks}</td>
-      <td class="num tnum">${o.active_tracks} / <span style="color:var(--ok)">${o.completed_tracks}</span></td>
-      <td class="num tnum">${o.first_pass_rate!==null ? fmtPct(o.first_pass_rate) : "-"}</td>
-      <td class="num mono tnum">${fmtTok(o.total_tokens)}</td>
-      <td class="num tnum">${fmtPct(o.cache_hit_rate)}</td>
-      <td class="num tnum">${o.avg_ai_duration_ms ? fmtDur(o.avg_ai_duration_ms) : "-"}</td>
-    </tr>`).join("")}
+  const sortTh = (key, lbl) => {
+    const cur = state.effOrgSortKey === key;
+    const arrow = cur ? (state.effOrgSortAsc ? "↑" : "↓") : "↕";
+    return `<th class="num sort-th" aria-sort="${cur?(state.effOrgSortAsc?'ascending':'descending'):'none'}"><button onclick="setEffOrgSort('${key}')">${lbl} <span style="opacity:${cur?1:.45}">${arrow}</span></button></th>`;
+  };
+  const orgsSum = [...(d.orgs_summary || [])].sort((a, b) => {
+    const k = state.effOrgSortKey || "total_tracks";
+    const va = a[k] == null ? -1 : Number(a[k]);
+    const vb = b[k] == null ? -1 : Number(b[k]);
+    return (va - vb) * (state.effOrgSortAsc ? 1 : -1);
+  });
+  $("eff-orgs-table").innerHTML = orgsSum.length ? `<table><thead><tr><th>组织名称</th><th class="num">人数</th>${sortTh("total_tracks","交付流")}${sortTh("first_pass_rate","一次通过率")}${sortTh("total_tokens","总 Token")}${sortTh("avg_ai_duration_ms","均 AI 耗时")}<th class="num">筛选</th></tr></thead><tbody>
+    ${orgsSum.map(o => {
+      const act = state.metricsOrgId === o.org_id;
+      return `<tr class="drill-row ${act?'active-row':''}" tabindex="0" onclick="state.metricsOrgId=(state.metricsOrgId==='${esc(o.org_id)}'?'':'${esc(o.org_id)}');syncMetricsOrgSelect();syncHash();loadMetricsOnly()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();state.metricsOrgId=(state.metricsOrgId==='${esc(o.org_id)}'?'':'${esc(o.org_id)}');syncMetricsOrgSelect();syncHash();loadMetricsOnly();}">
+        <td><div style="font-weight:600">${esc(o.org_name)}</div><div style="color:var(--sub);font-size:12px">${esc(o.org_path)}</div></td>
+        <td class="num tnum">${o.active_members}</td>
+        <td class="num tnum"><b>${o.total_tracks}</b> <span style="color:var(--sub)">(${o.completed_tracks}完)</span></td>
+        <td class="num tnum">${o.first_pass_rate!==null ? fmtPct(o.first_pass_rate) : "-"}</td>
+        <td class="num mono tnum">${fmtTok(o.total_tokens)}</td>
+        <td class="num tnum">${o.avg_ai_duration_ms ? fmtDur(o.avg_ai_duration_ms) : "-"}</td>
+        <td class="num"><span class="drill-ind">${act ? "✓ 已聚焦" : "筛选 →"}</span></td>
+      </tr>`;
+    }).join("")}
   </tbody></table>` : `<div class="empty">暂无组织效能数据</div>`;
 
   const models = d.models || [], maxTok = Math.max(...models.map(m => m.total_tokens), 1);
   $("chart-models").innerHTML = models.length ? models.map(m => `
-    <div class="bar-row">
+    <div class="tok-row">
       <div class="bar-hdr"><span style="font-weight:600">${esc(m.model_name)}</span><span class="mono tnum" style="color:var(--sub)">${fmtTok(m.total_tokens)} · 命中 ${fmtPct(m.cache_hit_rate)} · ${m.runs}次</span></div>
-      <div class="stack-bar">
-        <div style="width:${(m.input_tokens/maxTok)*100}%;background:var(--c1)" title="输入 ${m.input_tokens.toLocaleString()}"></div>
-        <div style="width:${(m.output_tokens/maxTok)*100}%;background:var(--c2)" title="输出 ${m.output_tokens.toLocaleString()}"></div>
-        <div style="width:${(m.cached_tokens/maxTok)*100}%;background:var(--c3)" title="缓存命中 ${m.cached_tokens.toLocaleString()}"></div>
+      <div class="tok-bar" aria-label="${esc(m.model_name)} Token 构成">
+        <div class="seg-in" style="width:${(m.input_tokens/maxTok)*100}%"></div>
+        <div class="seg-out" style="width:${(m.output_tokens/maxTok)*100}%"></div>
+        <div class="seg-cache" style="width:${(m.cached_tokens/maxTok)*100}%"></div>
       </div>
-    </div>`).join("") + `<div class="legend" style="padding-top:10px;border-top:1px solid var(--bd-soft)"><span><span class="lg-dot" style="background:var(--c1)"></span>输入</span><span><span class="lg-dot" style="background:var(--c2)"></span>输出</span><span><span class="lg-dot" style="background:var(--c3)"></span>缓存命中</span></div>`
+      <div class="tok-inline tnum">
+        <span><span class="swatch seg-in"></span>输入 ${fmtTok(m.input_tokens)}</span>
+        <span><span class="swatch seg-out"></span>输出 ${fmtTok(m.output_tokens)}</span>
+        <span><span class="swatch seg-cache"></span>缓存 ${fmtTok(m.cached_tokens)}</span>
+      </div>
+    </div>`).join("")
     : `<div class="empty">暂无模型成本数据</div>`;
 
   const roles = d.roles || [];
@@ -3054,37 +3751,61 @@ function renderEfficiency(){
   </tbody></table>` : `<div class="empty">进入开发阶段运行静态扫描后自动汇总</div>`;
 }
 function renderMonitor(){
-  const d = state.metrics; if(!d) return;
+  const d = state.metrics;
+  $("btn-clr-morg")?.classList.toggle("hidden", !state.metricsOrgId);
+  if(!d) return;
   const stuck = d.stuck_runs || [], blocked = d.blocked_items || [];
   $("mon-kpis").innerHTML = [
-    { lbl: "MCP 工具总调用", val: d.total_tool_calls||0, sub: "含成功与拦截记录" },
-    { lbl: "工具异常 / 拦截", val: d.tool_error_count||0, sub: `异常率 ${fmtPct(d.tool_error_rate)}` },
-    { lbl: "熔断任务", val: blocked.length, sub: "连续失败触发保护" },
-    { lbl: "长时在途 (>10m)", val: stuck.length, sub: "疑似卡住待核查" }
-  ].map(k => `<div class="kpi"><div class="kpi-lbl">${k.lbl}</div><div class="kpi-val tnum">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`).join("");
+    { lbl: "MCP 工具总调用", val: d.total_tool_calls||0, color: "var(--fg)" },
+    { lbl: "工具异常 / 拦截", val: `${d.tool_error_count||0} (${fmtPct(d.tool_error_rate)})`, color: (d.tool_error_count||0) ? "var(--err)" : "var(--ok)" },
+    { lbl: "当前熔断任务", val: blocked.length, color: blocked.length ? "var(--err)" : "var(--fg)" },
+    { lbl: "长时在途 (>10m)", val: stuck.length, color: stuck.length ? "var(--warn)" : "var(--fg)" }
+  ].map(k => `<div class="stat-cell"><span class="stat-k">${k.lbl}</span><span class="stat-v tnum" style="color:${k.color}">${k.val}</span></div>`).join("");
 
   const alerts = [];
-  blocked.forEach(b => alerts.push(`<div class="alert-item"><span><b>熔断告警</b> · <code>${esc(b.track_key)}</code>（${esc(b.current_stage)}）：${esc(b.blocked_reason||"连续失败满上限")}</span><button class="btn btn-sm" data-act="open-detail" data-tid="${esc(b.track_id)}" data-tab="confirm">去处理</button></div>`));
-  stuck.forEach(s => alerts.push(`<div class="alert-item warn"><span><b>长时在途提醒</b> · <code>${esc(s.execution_id)}</code>（${esc(s.role)}）已运行 ${Math.round(s.elapsed_s/60)} 分钟未结账</span><button class="btn btn-sm" data-act="open-detail" data-tid="${esc(s.track_id)}" data-tab="overview">查看现场</button></div>`));
-  $("mon-alerts").innerHTML = alerts.join("");
+  blocked.forEach(b => alerts.push(`<div class="alert-card">
+    <div style="min-width:0;flex:1">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
+        <span class="badge b-err">▲ 熔断保护</span>
+        <code class="mono">${esc(b.track_key)}</code>
+        <span style="font-size:12px;color:var(--sub)">${esc(b.current_stage)}</span>
+      </div>
+      <div style="font-size:12px;color:var(--fg-2)">${esc(b.blocked_reason||"连续失败满上限，已自动中止保护")}</div>
+    </div>
+    <button class="btn btn-err btn-sm" data-act="open-detail" data-tid="${esc(b.track_id)}" data-tab="confirm">进入处理 →</button>
+  </div>`));
+  stuck.forEach(s => alerts.push(`<div class="alert-card warn">
+    <div style="min-width:0;flex:1">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
+        <span class="badge b-warn">● 长时在途</span>
+        <code class="mono">${esc(s.execution_id)}</code>
+        <span style="font-size:12px;color:var(--sub)">${esc(ROLE_LABELS[s.role]||s.role)} · 已运行 ${Math.round(s.elapsed_s/60)} 分钟</span>
+      </div>
+      <div style="font-size:12px;color:var(--fg-2)">尚未收到结账回执，建议核查终端是否等待人工输入</div>
+    </div>
+    <button class="btn btn-sm" data-act="open-detail" data-tid="${esc(s.track_id)}" data-tab="overview">查看现场 →</button>
+  </div>`));
+  $("mon-alerts").innerHTML = alerts.length ? alerts.join("") : `<div class="empty" style="color:var(--ok);border-color:var(--ok-bd);background:var(--ok-soft)">当前零熔断、零长时卡住任务，运行健康。</div>`;
 
-  const errs = d.error_codes || [], maxErr = Math.max(...errs.map(e => e.count), 1);
+  const errs = d.error_codes || [];
   $("btn-clr-err").classList.toggle("hidden", !state.errFilter);
-  $("chart-errors").innerHTML = errs.length ? errs.map(e => `
-    <button class="err-btn ${state.errFilter===e.error_code?"active":""}" data-act="toggle-err" data-code="${esc(e.error_code)}">
-      <div style="display:flex;justify-content:space-between;gap:8px;align-items:center"><code>${esc(e.error_code)}</code><span class="mono tnum" style="font-weight:700">${e.count}</span></div>
-      <div class="thin-bar"><div style="height:100%;width:${Math.max(4,(e.count/maxErr)*100)}%;background:var(--c4);border-radius:99px"></div></div>
-    </button>`).join("") : `<div class="empty">当前零异常记录</div>`;
+  $("chart-errors").innerHTML = errs.length ? `<div style="display:flex;flex-direction:column;gap:8px">${errs.map(e => {
+    const act = state.errFilter === e.error_code;
+    return `<button class="org-chip ${act?'active':''}" style="width:100%;justify-content:space-between;padding:9px 12px" data-act="toggle-err" data-code="${esc(e.error_code)}">
+      <span style="display:flex;align-items:center;gap:8px;min-width:0"><span class="chk-mark" aria-hidden="true">${act?'✓':''}</span><code class="mono">${esc(e.error_code)}</code></span>
+      <span class="mono tnum" style="font-weight:700">${e.count} 次</span>
+    </button>`;
+  }).join("")}</div>` : `<div class="empty">当前零异常记录</div>`;
 
   const tools = [...(d.tools||[])].sort((a,b) => (b[state.toolSort]||0)-(a[state.toolSort]||0));
-  $("tools-table").innerHTML = tools.length ? `<table><thead><tr><th>工具名</th><th class="num">调用</th><th class="num">异常</th><th style="min-width:100px">异常率</th><th class="num">均耗</th><th class="num">P95</th></tr></thead><tbody>
+  $("tools-table").innerHTML = tools.length ? `<table><thead><tr><th>工具名</th><th class="num">调用</th><th class="num">异常</th><th style="min-width:90px">异常率</th><th class="num">P95</th></tr></thead><tbody>
     ${tools.map(t => `<tr><td><code>${esc(t.tool_name)}</code></td><td class="num tnum">${t.calls}</td><td class="num tnum" style="color:${t.errors?"var(--err)":"var(--ok)"};font-weight:600">${t.errors}</td>
       <td><div style="display:flex;align-items:center;gap:6px"><div class="thin-bar" style="flex:1;height:6px"><div style="height:100%;width:${t.error_rate*100}%;background:${t.error_rate>0.3?"var(--err)":"var(--warn)"}"></div></div><span class="tnum" style="width:36px;text-align:right">${Math.round(t.error_rate*100)}%</span></div></td>
-      <td class="num mono tnum">${t.avg_ms}ms</td><td class="num mono tnum">${t.p95_ms}ms</td></tr>`).join("")}
+      <td class="num mono tnum">${t.p95_ms}ms</td></tr>`).join("")}
   </tbody></table>` : `<div class="empty">暂无工具调用数据</div>`;
 
   const rec = (d.recent_errors||[]).filter(e => !state.errFilter || e.error_code===state.errFilter);
-  $("err-filter-lbl").textContent = state.errFilter ? `已筛选：${state.errFilter}` : "全部错误码";
+  $("err-filter-lbl").textContent = state.errFilter ? `已筛选错误码：${state.errFilter}` : "显示全部错误码";
   $("recent-errors-table").innerHTML = rec.length ? `<table><thead><tr><th>时间</th><th>工具 / 角色</th><th>错误码</th><th>详情</th></tr></thead><tbody>
     ${rec.map(e => `<tr><td class="mono tnum" style="white-space:nowrap;color:var(--sub)">${fmtShortTs(e.created_at)}</td><td style="white-space:nowrap"><code>${esc(e.tool_name)}</code><div style="color:var(--sub);font-size:12px">${esc(ROLE_LABELS[e.role]||e.role)}</div></td><td><span class="badge b-err mono">${esc(e.error_code)}</span></td><td style="color:var(--sub)">${esc(e.message)}</td></tr>`).join("")}
   </tbody></table>` : `<div class="empty">无匹配异常记录</div>`;
@@ -3105,10 +3826,10 @@ function openAccountModal(forced=false){
       ${forced ? `<div class="callout warn" style="padding:10px 12px"><div class="callout-desc" style="margin:0">管理员要求你在首次登录后修改初始密码，修改完成后即可正常使用工作台。</div></div>` : ""}
       <div style="display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--bd);border-radius:12px;background:var(--content)">
         <div style="font-size:12px;font-weight:700">修改网页登录密码</div>
-        <div><label class="field-lbl">当前密码</label><input id="acc-old-pwd" type="password" class="input" style="width:100%" placeholder="请输入当前密码"></div>
-        <div><label class="field-lbl">新密码（至少 6 位）</label><input id="acc-new-pwd" type="password" class="input" style="width:100%" placeholder="请输入新密码"></div>
-        <div><label class="field-lbl">确认新密码</label><input id="acc-new-pwd2" type="password" class="input" style="width:100%" placeholder="请再次输入新密码"></div>
-        <div><button class="btn btn-pri" onclick="submitMyPassword(${forced?'true':'false'})">更新登录密码</button></div>
+        <div><label class="field-lbl" for="acc-old-pwd">当前密码</label><div class="pwd-wrap"><input id="acc-old-pwd" type="password" class="input" style="width:100%" placeholder="请输入当前密码" autocomplete="current-password"><button type="button" class="pwd-eye" onclick="togglePwdField('acc-old-pwd',this)">显示</button></div></div>
+        <div><label class="field-lbl" for="acc-new-pwd">新密码（至少 6 位）</label><div class="pwd-wrap"><input id="acc-new-pwd" type="password" class="input" style="width:100%" placeholder="请输入新密码" autocomplete="new-password"><button type="button" class="pwd-eye" onclick="togglePwdField('acc-new-pwd',this)">显示</button></div></div>
+        <div><label class="field-lbl" for="acc-new-pwd2">确认新密码</label><div class="pwd-wrap"><input id="acc-new-pwd2" type="password" class="input" style="width:100%" placeholder="请再次输入新密码" autocomplete="new-password"><button type="button" class="pwd-eye" onclick="togglePwdField('acc-new-pwd2',this)">显示</button></div></div>
+        <div><button class="btn btn-pri" onclick="submitMyPassword(${forced?'true':'false'}, this)">更新登录密码</button></div>
       </div>
       ${!forced ? `
       <div style="display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--bd);border-radius:12px;background:var(--content)">
@@ -3128,27 +3849,34 @@ function openAccountModal(forced=false){
     forced
   );
 }
-async function submitMyPassword(forced=false){
+async function submitMyPassword(forced=false, btn=null){
   const old_password = $("acc-old-pwd")?.value || "";
   const p1 = $("acc-new-pwd")?.value || "";
   const p2 = $("acc-new-pwd2")?.value || "";
-  if(p1.length < 6){ toast("新密码至少 6 位", "err"); return; }
-  if(p1 !== p2){ toast("两次输入的新密码不一致", "err"); return; }
-  const r = await api("/api/v1/me/password", { method: "POST", body: JSON.stringify({ old_password, new_password: p1 }) });
-  if(!r.ok){ toast("修改失败：" + r.message, "err"); return; }
-  toast("登录密码已更新", "ok");
-  state.modalLocked = false;
-  closeModal("sys-modal");
-  refreshAll(false);
+  if(p1.length < 6){ toast("新密码至少 6 位", "err"); $("acc-new-pwd")?.focus(); return; }
+  if(p1 !== p2){ toast("两次输入的新密码不一致", "err"); $("acc-new-pwd2")?.focus(); return; }
+  await withBtnLoading(btn, async () => {
+    const r = await api("/api/v1/me/password", { method: "POST", body: JSON.stringify({ old_password, new_password: p1 }) });
+    if(!r.ok){ toast("修改失败：" + r.message, "err"); return; }
+    toast("登录密码已更新", "ok");
+    state.modalLocked = false;
+    closeModal("sys-modal");
+    refreshAll(false);
+  });
 }
 async function submitResetMyKey(){
-  if(!confirm("确认重新生成你的 CLI 访问 Key 吗？旧 Key 将立即失效，需更新本机 ~/.spechub/config.json。")) return;
-  const r = await api("/api/v1/me/reset-key", { method: "POST" });
-  if(!r.ok){ toast("重置失败：" + r.message, "err"); return; }
-  $("acc-new-key-val").textContent = r.data.issued_key;
-  $("acc-new-key-box").classList.remove("hidden");
-  toast("已生成新的 CLI 访问 Key，请立即复制保存", "ok");
-  refreshAll(false);
+  openConfirmModal({
+    title: "重新生成个人 CLI 访问 Key？",
+    desc: "旧 Key 将立即失效，需更新本机 ~/.spechub/config.json 中的 personal_key 字段；不会影响当前网页登录会话。",
+    okText: "确认重新生成",
+    danger: true,
+    onConfirm: async () => {
+      const r = await api("/api/v1/me/reset-key", { method: "POST" });
+      if(!r.ok){ toast("重置失败：" + r.message, "err"); return; }
+      refreshAll(false);
+      showOneTimeCredsModal("新的 CLI 访问 Key 已生成", state.me?.username || "", null, r.data.issued_key);
+    }
+  });
 }
 
 /* ===== SYSTEM MANAGEMENT 1: ORGANIZATIONS TREE ===== */
@@ -3285,12 +4013,21 @@ async function submitOrgModal(orgId){
   syncMetricsOrgSelect();
 }
 async function deleteOrg(orgId, name){
-  if(!confirm(`确认删除组织「${name}」吗？仅允许删除无子组织、无成员、无历史需求的空组织。`)) return;
-  const r = await api(`/api/v1/admin/orgs/${orgId}`, { method: "DELETE" });
-  if(!r.ok){ toast("删除失败：" + r.message, "err"); return; }
-  toast("组织已删除", "ok");
-  state.selectedOrgId = null;
-  await loadOrgsPage();
+  openConfirmModal({
+    title: `删除组织「${name}」？`,
+    desc: "仅允许删除无子组织、无成员、无历史需求的空组织。",
+    okText: "确认删除",
+    danger: true,
+    onConfirm: async () => {
+      const r = await api(`/api/v1/admin/orgs/${orgId}`, { method: "DELETE" });
+      if(!r.ok){ toast("删除失败：" + r.message, "err"); return; }
+      closeModal("sys-modal");
+      toast("组织已删除", "ok");
+      state.selectedOrgId = null;
+      await loadOrgsPage();
+      syncMetricsOrgSelect();
+    }
+  });
 }
 
 /* ===== SYSTEM MANAGEMENT 2: ROLES & PERMISSIONS (RBAC) ===== */
@@ -3334,7 +4071,7 @@ function renderRolesPage(){
                 <span style="font-weight:700">${esc(r.name)}</span>
                 <span class="badge tnum">${r.member_count||0} 人</span>
               </div>
-              <div style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--sub)">
+              <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--sub)">
                 <span class="mono">${esc(r.role_code)}</span>
                 ${r.is_system ? `<span class="badge badge-sq">内置</span>` : ""}
                 <span>· ${esc(DATA_SCOPE_LABELS[r.data_scope]||r.data_scope)}</span>
@@ -3368,7 +4105,7 @@ function renderRolesPage(){
             ${[["all","全部组织","可查看全团队所有组织的数据"],["org_and_children","本组织及下级","仅看所属组织及其全部子组织"],["self","仅本人","仅查看与操作本人负责的需求"]].map(([val,lbl,desc]) => `
               <label style="padding:10px 12px;border-radius:10px;border:1px solid ${state.roleDraftScope===val?'var(--pri)':'var(--bd)'};background:${state.roleDraftScope===val?'var(--pri-soft)':'var(--content)'};cursor:pointer;display:flex;gap:8px;align-items:flex-start">
                 <input type="radio" name="role-dscope" value="${val}" ${state.roleDraftScope===val?'checked':''} ${isSuper && val!=='all'?'disabled':''} onchange="state.roleDraftScope='${val}';renderRolesPage()" style="margin-top:2px">
-                <div><div style="font-weight:600;font-size:12px">${lbl}</div><div style="font-size:11.5px;color:var(--sub);margin-top:2px">${desc}</div></div>
+                <div><div style="font-weight:600;font-size:12px">${lbl}</div><div style="font-size:12px;color:var(--sub);margin-top:2px">${desc}</div></div>
               </label>
             `).join("")}
           </div>
@@ -3382,7 +4119,7 @@ function renderRolesPage(){
                 const locked = isSuper && (it.code === "admin:roles" || it.code === "admin:users");
                 return `<label style="padding:10px 12px;border-radius:10px;border:1px solid ${chk?'var(--pri)':'var(--bd)'};background:${chk?'var(--pri-soft)':'var(--content)'};cursor:pointer;display:flex;gap:8px;align-items:flex-start">
                   <input type="checkbox" ${chk?'checked':''} ${locked?'disabled':''} onchange="toggleRoleDraftPerm('${esc(it.code)}', this.checked)" style="margin-top:2px">
-                  <div><div style="font-weight:600;font-size:12px">${esc(it.label)}</div><div style="font-size:11.5px;color:var(--sub);margin-top:2px">${esc(it.description)}</div></div>
+                  <div><div style="font-weight:600;font-size:12px">${esc(it.label)}</div><div style="font-size:12px;color:var(--sub);margin-top:2px">${esc(it.description)}</div></div>
                 </label>`;
               }).join("")}
             </div>
@@ -3442,12 +4179,20 @@ async function submitNewRole(){
   await loadRolesPage();
 }
 async function deleteRole(roleId, name){
-  if(!confirm(`确认删除自定义角色「${name}」吗？`)) return;
-  const r = await api(`/api/v1/admin/roles/${roleId}`, { method: "DELETE" });
-  if(!r.ok){ toast("删除失败：" + r.message, "err"); return; }
-  toast("角色已删除", "ok");
-  state.selectedRoleId = null;
-  await loadRolesPage();
+  openConfirmModal({
+    title: `删除自定义角色「${name}」？`,
+    desc: "仅允许删除未关联任何成员的自定义角色。",
+    okText: "确认删除",
+    danger: true,
+    onConfirm: async () => {
+      const r = await api(`/api/v1/admin/roles/${roleId}`, { method: "DELETE" });
+      if(!r.ok){ toast("删除失败：" + r.message, "err"); return; }
+      closeModal("sys-modal");
+      toast("角色已删除", "ok");
+      state.selectedRoleId = null;
+      await loadRolesPage();
+    }
+  });
 }
 
 /* ===== SYSTEM MANAGEMENT 3: MEMBERS MANAGEMENT (REFACTORED) ===== */
@@ -3513,11 +4258,11 @@ function renderMembersPage(){
             </td>
             <td>
               <div style="font-weight:500">${esc(u.org_name||"未分配")}</div>
-              <div style="color:var(--sub);font-size:11.5px">${esc(u.org_path||"")}</div>
+              <div style="color:var(--sub);font-size:12px">${esc(u.org_path||"")}</div>
             </td>
             <td>
               <span class="badge ${u.role_code==='admin'?'b-pri':''}">${esc(u.role_name||"未分配")}</span>
-              <div style="color:var(--sub);font-size:11.5px;margin-top:2px">${esc(DATA_SCOPE_LABELS[u.data_scope]||u.data_scope)}</div>
+              <div style="color:var(--sub);font-size:12px;margin-top:2px">${esc(DATA_SCOPE_LABELS[u.data_scope]||u.data_scope)}</div>
             </td>
             <td class="mono" style="color:var(--sub)">${esc(u.key_prefix)}…</td>
             <td class="tnum" style="color:var(--sub);white-space:nowrap">${u.last_login_at ? fmtShortTs(u.last_login_at) : "从未登录"}</td>
@@ -3735,10 +4480,14 @@ async function refreshAll(manual=false){
   if(stRes.ok) state.stories = stRes.data || [];
   if(mtRes.ok) state.metrics = mtRes.data;
   if(sysRes.ok) $("foot-db").textContent = sysRes.data.db_engine;
+  state.bootLoaded = true;
   updateNavBadges();
   if(state.view === "my") renderMyView();
   if(state.view === "team") renderTeamView();
-  if(state.view === "detail") renderDetailView();
+  if(state.view === "detail"){
+    renderDetailView();
+    if(!state.traceData && findTrack(state.selectedTrackId)) reloadDetail();
+  }
   if(state.view === "efficiency") renderEfficiency();
   if(state.view === "monitor") renderMonitor();
   if(state.view === "orgs" && manual) loadOrgsPage();
@@ -3753,12 +4502,31 @@ async function refreshCurrent(manual=false){
 }
 
 setInterval(() => {
+  if(document.hidden) return;
   if(!$("auto-refresh").checked) return;
-  if(state.view === "detail" && state.detailTab === "confirm") return;
+  if(document.querySelector(".modal-bg.open")) return;
+  const tag = document.activeElement && document.activeElement.tagName;
+  if(tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  if(state.view === "detail" && (state.detailTab === "confirm" || state.detailTab === "artifacts")) return;
   if(["orgs","roles","members","settings"].includes(state.view)) return;
   refreshAll(false);
   if(state.view === "detail") reloadDetail();
 }, 15000);
+
+document.addEventListener("keydown", ev => {
+  if(ev.key === "Escape"){
+    if($("guide-modal")?.classList.contains("open")) closeModal("guide-modal");
+    else if($("sys-modal")?.classList.contains("open") && !state.modalLocked) closeModal("sys-modal");
+    return;
+  }
+  if((ev.key === "Enter" || ev.key === " ") && ev.target && ev.target.matches("[data-act][tabindex='0']")){
+    ev.preventDefault();
+    ev.target.click();
+  }
+});
+
+window.addEventListener("popstate", () => applyHashRoute(true));
+window.addEventListener("hashchange", () => applyHashRoute(true));
 
 document.addEventListener("click", ev => {
   const el = ev.target.closest("[data-act]");
@@ -3776,8 +4544,7 @@ document.addEventListener("click", ev => {
       state.selectedArtifactId = aid;
       state.selectedVersionId = null;
       state.artifactViewMode = null;
-      const hit = (state.artifactsData || []).find(a => a.artifact_id === aid);
-      if(hit && isReceiptArtifact(hit)) state.receiptsOpen = true;
+      state.showArtTechPath = false;
     }
     renderDetailView();
   }
@@ -3785,9 +4552,9 @@ document.addEventListener("click", ev => {
     state.selectedArtifactId = el.dataset.aid || null;
     state.selectedVersionId = null;
     state.artifactViewMode = null;
+    state.showArtTechPath = false;
     state.detailTab = "artifacts";
-    const hit = (state.artifactsData || []).find(a => a.artifact_id === state.selectedArtifactId);
-    if(hit && isReceiptArtifact(hit)) state.receiptsOpen = true;
+    syncHash();
     renderDetailView();
   }
   else if(act === "dismiss-warns"){
@@ -3802,7 +4569,9 @@ document.addEventListener("click", ev => {
 });
 
 initTheme();
-switchView(INITIAL_VIEW || "my");
+if(!applyHashRoute(false)){
+  switchView(INITIAL_VIEW || "my", true);
+}
 refreshAll(false);
 </script>
 </body>

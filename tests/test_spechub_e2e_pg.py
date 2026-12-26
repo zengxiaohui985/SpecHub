@@ -1606,6 +1606,10 @@ def test_orgs_rbac_password_login_and_org_stats(live_pg_server: str) -> None:
     assert org_sum[o_gov["org_id"]]["total_tracks"] >= 2
     assert org_sum[o_born["org_id"]]["total_tracks"] >= 1
     assert org_sum[o_med["org_id"]]["total_tracks"] >= 1
+    assert len(m_res["daily_trend"]) == 7
+    assert sum(d["tracks"] for d in m_res["daily_trend"]) >= 2
+    m_30d = dir_web.get(f"/api/v1/metrics/overview?org_id={o_gov['org_id']}&since_hours=720").json()["data"]
+    assert len(m_30d["daily_trend"]) == 14
 
     # 组长 cancels 开发A's track within own org -> 200 OK
     assert lead_web.post(f"/api/v1/tracks/{t_a['track_id']}/user-events", json={"expected_version": t_a["version"], "action": "cancel_track", "payload": {"reason": "组长协同关闭"}}).status_code == 200

@@ -4391,6 +4391,33 @@ async def metrics_overview(
             }
         )
 
+    # 8. Daily trend buckets (7 days default, 14 days for 30d window)
+    trend_days = 14 if (since_hours is not None and since_hours > 168) else 7
+    local_now = now_ref.astimezone()
+    day_keys: list[tuple[str, str]] = []
+    trend_map: dict[str, dict[str, Any]] = {}
+    for offset in range(trend_days - 1, -1, -1):
+        d = (local_now - timedelta(days=offset)).date()
+        iso_k = d.isoformat()
+        lbl = d.strftime("%m-%d")
+        day_keys.append((iso_k, lbl))
+        trend_map[iso_k] = {"iso_date": iso_k, "date": lbl, "tracks": 0, "completed": 0, "tokens": 0}
+    for t in all_tracks:
+        if t.created_at:
+            k = t.created_at.astimezone().date().isoformat()
+            if k in trend_map:
+                trend_map[k]["tracks"] += 1
+        if t.completed_at and t.status == "completed":
+            k = t.completed_at.astimezone().date().isoformat()
+            if k in trend_map:
+                trend_map[k]["completed"] += 1
+    for r in all_runs:
+        if r.started_at:
+            k = r.started_at.astimezone().date().isoformat()
+            if k in trend_map:
+                trend_map[k]["tokens"] += int(r.total_tokens or 0)
+    daily_trend = [trend_map[iso_k] for iso_k, _ in day_keys]
+
     return {
         "ok": True,
         "data": {
@@ -4409,6 +4436,7 @@ async def metrics_overview(
             "stuck_runs": stuck_runs,
             "blocked_items": blocked_items,
             "orgs_summary": orgs_summary,
+            "daily_trend": daily_trend,
             "models": models_list,
             "roles": roles_list,
             "tools": tools_list,
