@@ -162,16 +162,36 @@ class PackManager:
         self.ensure_linter_plugins_loaded()
         prof = self.load_profile(stack_profile)
         adapter_name = str(prof.get("linter") or "")
-        if not adapter_name or adapter_name not in LinterRulePlugin.registered_names():
+        if not adapter_name:
             return (
-                adapter_name or "none",
+                "none",
                 [],
                 [],
                 {
+                    "scan_status": "unconfigured",
+                    "scanned_repos": list(repos),
                     "scanned_files": [],
                     "scanned_hunks": 0,
                     "scanned_added_lines": 0,
-                    "skipped_reason": f"未注册 linter 插件: {adapter_name or 'none'}",
+                    "scanned_design_sql": False,
+                    "code_tree_sha": None,
+                    "skipped_reason": "当前 stack_profile 未配置 linter 插件",
+                },
+            )
+        if adapter_name not in LinterRulePlugin.registered_names():
+            return (
+                adapter_name,
+                [],
+                [],
+                {
+                    "scan_status": "plugin_missing",
+                    "scanned_repos": list(repos),
+                    "scanned_files": [],
+                    "scanned_hunks": 0,
+                    "scanned_added_lines": 0,
+                    "scanned_design_sql": False,
+                    "code_tree_sha": None,
+                    "skipped_reason": f"未注册 linter 插件: {adapter_name}",
                 },
             )
 
@@ -181,9 +201,11 @@ class PackManager:
         combined_diff = ""
         scanned_hunks = 0
         scanned_added_lines = 0
+        code_tree_sha: dict[str, Any] | None = None
 
         if repos:
             snap = build_review_snapshot(repos=repos, code_roots=code_roots, extra_noise=extra_noise)
+            code_tree_sha = snap["code_tree_sha"]
             for repo_snap in snap["snapshots"]:
                 r_name = repo_snap["repo"]
                 r_path, _ = resolve_repo_path(r_name, code_roots)
@@ -212,9 +234,11 @@ class PackManager:
                     all_findings.append({**f, "file_path": f"{r_name}/{f['file_path']}", "finding_fingerprint": fp})
 
         # Also support scanning standalone design `.sql` files in `02-design/`
+        scanned_design_sql = False
         if extra_sql_dir and extra_sql_dir.is_dir():
             sql_files = [p.name for p in sorted(extra_sql_dir.glob("*.sql"))]
             if sql_files:
+                scanned_design_sql = True
                 sql_scope = DiffScope(added_lines_by_file={fn: set() for fn in sql_files}, new_files=set(sql_files))
                 all_changed_files.extend(f"02-design/{fn}" for fn in sql_files)
                 for f in linter.scan_repo(repo_dir=extra_sql_dir, diff_scope=sql_scope, context={**run_context, "design_sql_only": True}):
@@ -240,9 +264,13 @@ class PackManager:
         dedup = {item["finding_fingerprint"]: item for item in all_findings}
         cleaned = [{k: v for k, v in val.items() if k != "anchor"} for val in dedup.values()]
         scan_meta: dict[str, Any] = {
+            "scan_status": "ok",
+            "scanned_repos": list(repos),
             "scanned_files": list(dict.fromkeys(all_changed_files)),
             "scanned_hunks": scanned_hunks,
             "scanned_added_lines": scanned_added_lines,
+            "scanned_design_sql": scanned_design_sql,
+            "code_tree_sha": code_tree_sha,
             "skipped_reason": None if all_changed_files else "当前目标仓库无有效变更文件或设计 SQL",
         }
         return adapter_name, cleaned, triggered, scan_meta

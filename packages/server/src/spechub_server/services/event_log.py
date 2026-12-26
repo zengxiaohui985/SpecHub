@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from spechub_server.models import Event
+from spechub_server.models import Event, Story
 
 
 async def append_event(
@@ -19,6 +19,8 @@ async def append_event(
     actor: str,
     payload: dict[str, Any] | None = None,
 ) -> Event:
+    # Serialize per-Story event sequence allocation to prevent concurrent max(seq)+1 races
+    await db.execute(select(Story.id).where(Story.id == story_id).with_for_update())
     max_seq = (
         await db.execute(select(func.coalesce(func.max(Event.seq), 0)).where(Event.story_id == story_id))
     ).scalar_one()

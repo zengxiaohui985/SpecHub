@@ -32,7 +32,7 @@ from spechub_bridge.remote_client import ServerApiClient
 
 logger = logging.getLogger(__name__)
 
-BRIDGE_CODE_VERSION = "2026-12-26.2"
+BRIDGE_CODE_VERSION = "2026-12-26.3"
 
 _GATE_LABELS: dict[str, str] = {
     "confirm_design_scope": "确认点① · 需求与范围确认",
@@ -410,6 +410,7 @@ class GateWakeWatcher:
         session_id: str,
         opencode_url: str,
         record_callback: Any,
+        receipt_rel_path: str | None = None,
         grace_s: float = 45.0,
         poll_interval_s: float = 10.0,
         max_wait_s: float = 4 * 3600,
@@ -418,6 +419,26 @@ class GateWakeWatcher:
         """Watch `.receipts/<execution_id>.json`; if orchestrator crashed after subagent finished, backfill `task_record` and wake."""
         if not execution_id or not receipt_path:
             return
+        # Derive stable relative path (e.g. `tracks/<k>/.receipts/<exec>.json`) so `.pending-*` renames never break watch!
+        rel_str = (receipt_rel_path or "").strip().lstrip("/")
+        if not rel_str:
+            norm_p = str(receipt_path).replace("\\", "/")
+            idx_tr = norm_p.find("/tracks/")
+            if idx_tr >= 0:
+                rel_str = norm_p[idx_tr + 1 :]
+
+        def _resolve_receipt_path() -> Path:
+            if rel_str and story_key:
+                try:
+                    ws = self.store.find_workspace_dir(story_key)
+                    if ws is not None:
+                        cand = ws / rel_str
+                        if cand.is_file():
+                            return cand
+                except Exception:  # noqa: BLE001
+                    pass
+            return receipt_path
+
         if persist:
             try:
                 self.store.upsert_receipt_watch(
@@ -440,14 +461,16 @@ class GateWakeWatcher:
 
         def _loop() -> None:
             deadline = time.monotonic() + max_wait_s
+            consecutive_failures = 0
             try:
                 while not stop_ev.is_set() and time.monotonic() < deadline:
                     if stop_ev.wait(poll_interval_s):
                         return
-                    if not receipt_path.is_file():
+                    cur_path = _resolve_receipt_path()
+                    if not cur_path.is_file():
                         continue
                     try:
-                        age_s = time.time() - receipt_path.stat().st_mtime
+                        age_s = time.time() - cur_path.stat().st_mtime
                     except OSError:
                         continue
                     if age_s < grace_s:
@@ -472,9 +495,9 @@ class GateWakeWatcher:
                         return  # Already recorded or superseded!
 
                     try:
-                        parsed = json.loads(receipt_path.read_text(encoding="utf-8"))
-                        if not isinstance(parsed, dict):
-                            return
+                        parsed = json.loads(cur_path.read_text(encoding="utf-8"))
+                        if not isinstance(parsed, dict) or not parsed:
+                            continue
                     except (OSError, ValueError):
                         continue
 
@@ -486,10 +509,14 @@ class GateWakeWatcher:
                         outcome = "need_human"
                     elif raw_out == "failed":
                         outcome = "failed"
-                    elif parsed.get("questions"):
-                        outcome = "need_human"
                     else:
-                        outcome = "succeeded"
+                        # NEVER guess `succeeded` on empty/incomplete receipt JSON!
+                        logger.warning(
+                            "Receipt %s missing valid outcome (%r); skipping auto-backfill.",
+                            cur_path,
+                            parsed.get("outcome"),
+                        )
+                        continue
 
                     expected_ver = int((tr_info.get("track") or {}).get("version") or 0)
                     try:
@@ -503,14 +530,39 @@ class GateWakeWatcher:
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("Receipt auto-backfill failed for %s: %s", execution_id, exc)
-                        return
+                        consecutive_failures += 1
+                        if consecutive_failures >= 3:
+                            try:
+                                self.store.update_receipt_watch_status(execution_id, "failed")
+                            except Exception:  # noqa: BLE001
+                                pass
+                            return
+                        continue
+
+                    if not (isinstance(res, dict) and res.get("ok")):
+                        err_code = str((res or {}).get("code") or "") if isinstance(res, dict) else ""
+                        if err_code == "EXECUTION_CONSUMED":
+                            try:
+                                self.store.update_receipt_watch_status(execution_id, "done")
+                            except Exception:  # noqa: BLE001
+                                pass
+                            return
+                        logger.warning("Receipt auto-backfill rejected for %s: %s", execution_id, res)
+                        consecutive_failures += 1
+                        if consecutive_failures >= 3:
+                            try:
+                                self.store.update_receipt_watch_status(execution_id, "failed")
+                            except Exception:  # noqa: BLE001
+                                pass
+                            return
+                        continue
 
                     try:
                         self.store.update_receipt_watch_status(execution_id, "backfilled")
                     except Exception:  # noqa: BLE001
                         pass
 
-                    if isinstance(res, dict) and res.get("ok") and session_id and opencode_url:
+                    if session_id and opencode_url:
                         msg_text = (
                             f"[SpecHub 自动补记回执] 子角色 `{role}` 已完成并落盘回执 `{execution_id}`，"
                             f"检测到主控未及时记账，Bridge 已自动补调 `task_record(outcome={outcome})`。"

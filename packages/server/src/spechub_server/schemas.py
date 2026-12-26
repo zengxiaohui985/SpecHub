@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -74,7 +74,7 @@ class RecordRunReq(StrictModel):
     run_id: str
     execution_id: str
     expected_version: int
-    outcome: str  # "succeeded" | "failed" | "need_human"
+    outcome: Literal["succeeded", "failed", "need_human"]
     engine_session_id: str | None = None
     result_json: dict[str, Any] = Field(default_factory=dict)
     changed_files: list[str] | None = None
@@ -138,6 +138,18 @@ class LintSyncReq(StrictModel):
     run_id: str
     findings: list[LintFindingItem]
     triggered_rule_codes: list[str] = Field(default_factory=list)
+    scanned_repos: list[str] | None = None
+    scan_status: Literal["ok", "unconfigured", "plugin_missing", "failed"] = "ok"
+    is_full_scan: bool | None = None
+    code_tree_sha: dict[str, Any] | None = None
+    linter_adapter: str | None = None
+    scanned_design_sql: bool = False
+
+
+class DeliveryReceiptReq(StrictModel):
+    repos: list[dict[str, Any]] = Field(default_factory=list)
+    commit_only: bool = False
+    mr_links: list[dict[str, Any]] | None = None
 
 
 class ContractPublishCallbackReq(StrictModel):

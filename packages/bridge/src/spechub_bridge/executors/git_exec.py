@@ -377,33 +377,51 @@ def prepare_clean_branches(
             plan.append({"repo": r_name, "path": r_path, "action": "checkout", "start_pt": resolved_base})
         else:
             start_pt = resolved_base or "HEAD"
+            if start_pt != "HEAD":
+                try:
+                    _run_git(r_path, ["rev-parse", "--verify", start_pt])
+                except BridgeError:
+                    raise BridgeError(
+                        "INVALID_BASE_REF",
+                        f"指定的基线引用 '{start_pt}' 在仓库 {r_name} 中不存在。",
+                    ) from None
             warn = None
             if not resolved_base:
                 warn = f"仓库 {r_name} 未找到 origin/master、origin/main、master 或 main，已回退从 HEAD 切分支。"
             plan.append({"repo": r_name, "path": r_path, "action": "create", "start_pt": start_pt, "warning": warn})
 
     # 2. Only acquire/update local lock once every repo passed pre-flight checks
-    store.acquire_repo_locks(repo_paths, story_key, track_id, branch_name)
+    newly_locked = set(store.acquire_repo_locks(repo_paths, story_key, track_id, branch_name))
 
     results = []
     warnings: list[str] = []
-    for item in plan:
-        r_name = item["repo"]
-        r_path = item["path"]
-        action = item["action"]
-        if action == "reuse":
-            base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
-            results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": True, "base_ref": item["start_pt"]})
-        elif action == "checkout":
-            _run_git(r_path, ["checkout", branch_name])
-            base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
-            results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": False, "base_ref": item["start_pt"]})
-        else:
-            _run_git(r_path, ["checkout", "-b", branch_name, item["start_pt"]])
-            base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
-            if item.get("warning"):
-                warnings.append(item["warning"])
-            results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": False, "base_ref": item["start_pt"]})
+    completed_paths: set[str] = set()
+    try:
+        for item in plan:
+            r_name = item["repo"]
+            r_path = item["path"]
+            action = item["action"]
+            norm_path = str(r_path.resolve())
+            if action == "reuse":
+                base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
+                results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": True, "base_ref": item["start_pt"]})
+            elif action == "checkout":
+                _run_git(r_path, ["checkout", branch_name])
+                base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
+                results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": False, "base_ref": item["start_pt"]})
+            else:
+                _run_git(r_path, ["checkout", "-b", branch_name, item["start_pt"]])
+                base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
+                if item.get("warning"):
+                    warnings.append(item["warning"])
+                results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": False, "base_ref": item["start_pt"]})
+            completed_paths.add(norm_path)
+    except Exception:
+        # Release ONLY newly acquired locks for repos that did NOT complete checkout (never touch pre-existing locks or reset worktrees!)
+        unmodified_new = sorted(newly_locked - completed_paths)
+        if unmodified_new:
+            store.release_specific_repo_locks(unmodified_new, track_id)
+        raise
 
     res_out: dict[str, Any] = {"target_branch": branch_name, "repos": results}
     if warnings:
@@ -504,55 +522,145 @@ def commit_and_push_repos(
     if not approved_code_tree_sha:
         raise BridgeError("CODE_TREE_MISSING", "缺少确认点③锁定的 code_tree_sha 代码指纹，拒绝提交。")
 
-    # Cryptographic tamper check: recompute local diff fingerprint and compare against approved code_tree_sha!
+    # Phase 1: Preflight ALL repos BEFORE writing any commit or push (all-or-nothing!)
     live_snap = build_review_snapshot(repos=change_repos, code_roots=code_roots, extra_noise=extra_noise)
-    for r_name in change_repos:
-        expected_info = approved_code_tree_sha.get(r_name) or {}
-        actual_info = live_snap["code_tree_sha"].get(r_name) or {}
-        if expected_info.get("diff_sha256") != actual_info.get("diff_sha256"):
-            raise BridgeError(
-                "CODE_TREE_MISMATCH",
-                f"仓库 {r_name} 的当前本地代码与确认点③评审通过时的代码指纹不一致（疑似审后被偷改）！请重新核对评审后再提交。",
-                details={"repo": r_name, "approved": expected_info, "current": actual_info},
-            )
+    snap_by_repo = {s["repo"]: s for s in live_snap["snapshots"]}
+    preflight: list[dict[str, Any]] = []
 
-    pushed = []
     for r_name in change_repos:
         r_path, remote_url = resolve_repo_path(r_name, code_roots)
         cur_branch = _run_git(r_path, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
         if cur_branch != expected_branch:
             raise BridgeError("BRANCH_MISMATCH", f"仓库 {r_name} 当前分支 ({cur_branch}) 与授权分支 ({expected_branch}) 不一致。")
 
+        expected_info = approved_code_tree_sha.get(r_name) or {}
+        expected_sha = str(expected_info.get("diff_sha256") or "")
+        actual_info = live_snap["code_tree_sha"].get(r_name) or {}
         dirty_lines = _porcelain_dirty_lines(r_path, extra_noise)
-        if dirty_lines:
-            stage_paths: list[str] = []
-            for ln in dirty_lines:
-                raw_p = ln[3:].strip()
-                if " -> " in raw_p:
-                    old_p, new_p = raw_p.split(" -> ", 1)
-                    stage_paths.extend([_strip_dot_slash(old_p), _strip_dot_slash(new_p)])
-                else:
-                    stage_paths.append(_strip_dot_slash(raw_p))
-            stage_paths = list(dict.fromkeys(p for p in stage_paths if p))
-            for i in range(0, len(stage_paths), 100):
-                batch = stage_paths[i : i + 100]
-                _run_git(r_path, ["add", "-A", "--", *batch])
-            staged_files = _run_git(r_path, ["diff", "--cached", "--name-only"]).strip()
-            if staged_files:
-                _run_git(r_path, ["commit", "-m", commit_message])
+        raw_staged = [
+            _strip_dot_slash(p)
+            for p in _run_git(r_path, ["diff", "--cached", "--name-only"]).splitlines()
+            if p.strip()
+        ]
+        head_sha = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
+        head_tree = _run_git(r_path, ["rev-parse", "HEAD^{tree}"]).strip()
+        prev_rec = store.get_delivery_commit(track_id, r_name)
+
+        already_committed = bool(
+            prev_rec
+            and str(prev_rec.get("branch_name") or "") == expected_branch
+            and str(prev_rec.get("approved_diff_sha") or "") == expected_sha
+            and str(prev_rec.get("commit_sha") or "") == head_sha
+            and str(prev_rec.get("tree_sha") or "") == head_tree
+            and not dirty_lines
+            and not raw_staged
+        )
+
+        if not already_committed:
+            if expected_sha != str(actual_info.get("diff_sha256") or ""):
+                raise BridgeError(
+                    "CODE_TREE_MISMATCH",
+                    f"仓库 {r_name} 的当前本地代码与确认点③评审通过时的代码指纹不一致（疑似审后被偷改）！请重新核对评审后再提交。",
+                    details={"repo": r_name, "approved": expected_info, "current": actual_info},
+                )
+            # P0-3: Block commit if index ALREADY holds pre-staged noise or files outside approved snapshot!
+            approved_files = {_strip_dot_slash(f) for f in (snap_by_repo.get(r_name, {}).get("changed_files") or [])}
+            unexpected_staged = [
+                sp for sp in raw_staged if _is_noise_path(sp, extra_noise) or sp not in approved_files
+            ]
+            if unexpected_staged:
+                raise BridgeError(
+                    "UNEXPECTED_STAGED_FILES",
+                    f"仓库 {r_name} 暂存区包含审批清单之外或噪声文件，已中止提交并保留原暂存状态: {unexpected_staged[:10]}",
+                    details={"repo": r_name, "unexpected_staged": unexpected_staged},
+                )
+
+        preflight.append(
+            {
+                "repo": r_name,
+                "path": r_path,
+                "remote_url": remote_url,
+                "expected_sha": expected_sha,
+                "dirty_lines": dirty_lines,
+                "already_committed": already_committed,
+                "already_pushed": bool(already_committed and prev_rec and prev_rec.get("pushed")),
+            }
+        )
+
+    # Phase 2: Execute commits & pushes with per-repo checkpointing
+    pushed = []
+    for item in preflight:
+        r_name = item["repo"]
+        r_path = item["path"]
+        remote_url = item["remote_url"]
+        expected_sha = item["expected_sha"]
+
+        if not item["already_committed"]:
+            dirty_lines = item["dirty_lines"]
+            if dirty_lines:
+                stage_paths: list[str] = []
+                for ln in dirty_lines:
+                    raw_p = ln[3:].strip()
+                    if " -> " in raw_p:
+                        old_p, new_p = raw_p.split(" -> ", 1)
+                        stage_paths.extend([_strip_dot_slash(old_p), _strip_dot_slash(new_p)])
+                    else:
+                        stage_paths.append(_strip_dot_slash(raw_p))
+                stage_paths = list(dict.fromkeys(p for p in stage_paths if p and not _is_noise_path(p, extra_noise)))
+                for i in range(0, len(stage_paths), 100):
+                    batch = stage_paths[i : i + 100]
+                    _run_git(r_path, ["add", "-A", "--", *batch])
+                final_staged = [
+                    _strip_dot_slash(p)
+                    for p in _run_git(r_path, ["diff", "--cached", "--name-only"]).splitlines()
+                    if p.strip()
+                ]
+                staged_noise = [sp for sp in final_staged if _is_noise_path(sp, extra_noise)]
+                if staged_noise:
+                    raise BridgeError(
+                        "UNEXPECTED_STAGED_FILES",
+                        f"仓库 {r_name} 暂存区检测到噪声文件，拒绝提交: {staged_noise[:10]}",
+                        details={"repo": r_name, "unexpected_staged": staged_noise},
+                    )
+                if final_staged:
+                    _run_git(r_path, ["commit", "-m", commit_message])
 
         commit_sha = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
-        pushed_flag = False
-        if push_remote and _has_origin(r_path):
+        tree_sha = _run_git(r_path, ["rev-parse", "HEAD^{tree}"]).strip()
+        store.record_delivery_commit(
+            track_id=track_id,
+            repo_name=r_name,
+            branch_name=expected_branch,
+            approved_diff_sha=expected_sha,
+            commit_sha=commit_sha,
+            tree_sha=tree_sha,
+            pushed=item["already_pushed"],
+        )
+
+        has_origin = _has_origin(r_path)
+        push_required = bool(push_remote and has_origin)
+        pushed_flag = bool(item["already_pushed"])
+        if push_required and not pushed_flag:
             _run_git(r_path, ["push", "-u", "origin", expected_branch], timeout=60.0)
             pushed_flag = True
+            store.record_delivery_commit(
+                track_id=track_id,
+                repo_name=r_name,
+                branch_name=expected_branch,
+                approved_diff_sha=expected_sha,
+                commit_sha=commit_sha,
+                tree_sha=tree_sha,
+                pushed=True,
+            )
 
         pushed.append(
             {
                 "repo": r_name,
                 "branch": expected_branch,
                 "commit_sha": commit_sha,
+                "tree_sha": tree_sha,
                 "remote_url": remote_url,
+                "push_required": push_required,
                 "pushed": pushed_flag,
             }
         )

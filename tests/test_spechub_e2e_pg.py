@@ -1418,6 +1418,11 @@ def test_review_18_n1_to_n8_regressions(live_pg_server: str) -> None:
     d_dev = alice_web.post(f"/api/v1/tracks/{tid_a}/dispatch", json={"role": "development", "expected_version": ok_g2["track_version"], "engine": "opencode2"}).json()["data"]
     sa_res = alice_web.post(f"/api/v1/runs/{d_dev['run_id']}/spec-ack", json={"rule_codes": ["SQL_OK"]})
     assert sa_res.status_code == 200, sa_res.text
+    ls_dev = alice_web.post(
+        f"/api/v1/tracks/{tid_a}/lint-sync",
+        json={"run_id": d_dev["run_id"], "findings": [], "scanned_repos": ["repo-x"], "scan_status": "ok", "is_full_scan": True},
+    )
+    assert ls_dev.status_code == 200, ls_dev.text
     r_dev = alice_web.post(
         f"/api/v1/tracks/{tid_a}/record",
         json={

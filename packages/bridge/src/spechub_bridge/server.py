@@ -386,6 +386,9 @@ class SpecHubBridgeRuntime:
             req_packs = ((prof_cfg.get("roles") or {}).get(role) or {}).get("required") or []
             bundle_id = f"bundle_{stack_prof}_{role}_" + hashlib.sha256(",".join(req_packs).encode()).hexdigest()[:8]
 
+            dispatch_scope = dict(scope or {})
+            if "_lint_required" not in dispatch_scope:
+                dispatch_scope["_lint_required"] = bool(prof_cfg.get("linter"))
             data = self.api.request(
                 "POST",
                 f"/api/v1/tracks/{track_id}/dispatch",
@@ -395,7 +398,7 @@ class SpecHubBridgeRuntime:
                     "engine": engine,
                     "engine_session_id": engine_session_id,
                     "spec_bundle_id": bundle_id,
-                    "scope": scope or {},
+                    "scope": dispatch_scope,
                 },
                 is_write=True,
             )
@@ -436,6 +439,7 @@ class SpecHubBridgeRuntime:
                     story_key=st["story_key"],
                     role=role,
                     receipt_path=ws_dir / receipt_rel,
+                    receipt_rel_path=receipt_rel,
                     session_id=orch_sid or "",
                     opencode_url=oc_url,
                     record_callback=self.task_record,
@@ -856,6 +860,8 @@ class SpecHubBridgeRuntime:
                 extra_sql_dir=design_dir if design_dir.exists() else None,
                 extra_noise=self.cfg.extra_noise_patterns,
             )
+            change_repos = ctx.get("change_repos") or []
+            is_full_scan = set(change_repos).issubset(set(target_repos)) if change_repos else True
             synced = self.api.request(
                 "POST",
                 f"/api/v1/tracks/{ctx['track_id']}/lint-sync",
@@ -863,6 +869,12 @@ class SpecHubBridgeRuntime:
                     "run_id": ctx["run_id"],
                     "findings": findings,
                     "triggered_rule_codes": triggered_codes,
+                    "scanned_repos": list(target_repos),
+                    "scan_status": scan_meta.get("scan_status") or "ok",
+                    "is_full_scan": is_full_scan,
+                    "code_tree_sha": scan_meta.get("code_tree_sha"),
+                    "linter_adapter": adapter_name,
+                    "scanned_design_sql": bool(scan_meta.get("scanned_design_sql")),
                 },
                 is_write=True,
             )
@@ -1020,6 +1032,15 @@ class SpecHubBridgeRuntime:
                 store=self.store,
                 push_remote=push_remote,
                 extra_noise=self.cfg.extra_noise_patterns,
+            )
+            self.api.request(
+                "POST",
+                f"/api/v1/gates/{gate_id}/delivery-receipt",
+                json_body={
+                    "repos": res["pushed_repos"],
+                    "commit_only": not push_remote,
+                },
+                is_write=True,
             )
             return role, t_id, r_id, res
 

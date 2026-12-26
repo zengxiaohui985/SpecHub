@@ -13,7 +13,10 @@ class ServerApiClient:
     def __init__(self, cfg: LocalBridgeConfig, store: LocalBridgeStore) -> None:
         self.cfg = cfg
         self.store = store
-        self.base_url = cfg.server_url.rstrip("/")
+
+    @property
+    def base_url(self) -> str:
+        return self.cfg.server_url.rstrip("/")
 
     def _headers(self) -> dict[str, str]:
         h = {"Content-Type": "application/json"}

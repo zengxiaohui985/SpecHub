@@ -113,6 +113,17 @@ class LocalBridgeStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS delivery_commits (
+                    track_id TEXT NOT NULL,
+                    repo_name TEXT NOT NULL,
+                    branch_name TEXT NOT NULL,
+                    approved_diff_sha TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    tree_sha TEXT NOT NULL,
+                    pushed INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (track_id, repo_name)
+                );
                 """
             )
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(gate_watches)").fetchall()}
@@ -178,37 +189,116 @@ class LocalBridgeStore:
 
     # ---------- Single-machine repo directory lock (replaces server repo_locks!) ----------
 
-    def acquire_repo_locks(self, repo_paths: list[Path], story_key: str, track_id: str, branch_name: str) -> None:
+    def acquire_repo_locks(self, repo_paths: list[Path], story_key: str, track_id: str, branch_name: str) -> list[str]:
+        """Atomically acquire locks for all repos in deterministic order (`BEGIN IMMEDIATE`); returns newly locked paths."""
         now = datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
-            for rp in repo_paths:
-                norm = str(rp.resolve())
+        ordered_paths = sorted({str(rp.resolve()) for rp in repo_paths})
+        if not ordered_paths:
+            return []
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("BEGIN IMMEDIATE")
+            newly_locked: list[str] = []
+            existing_owned: list[str] = []
+            for norm in ordered_paths:
                 row = conn.execute("SELECT * FROM local_repo_locks WHERE repo_path = ?", (norm,)).fetchone()
-                if row and row["track_id"] != track_id:
-                    raise BridgeError(
-                        "LOCAL_REPO_LOCKED",
-                        f"本地仓库目录 {norm} 当前正被本机另一条开发任务 ({row['story_key']}, 分支 {row['branch_name']}) 占用，"
-                        "请先完成该任务的提交推送或暂存后再并行开发。",
-                        details={"locked_by_story": row["story_key"], "locked_by_track": row["track_id"]},
-                    )
-            for rp in repo_paths:
-                norm = str(rp.resolve())
+                if row:
+                    if str(row["track_id"]) != track_id:
+                        conn.execute("ROLLBACK")
+                        raise BridgeError(
+                            "LOCAL_REPO_LOCKED",
+                            f"本地仓库目录 {norm} 当前正被本机另一条开发任务 ({row['story_key']}, 分支 {row['branch_name']}) 占用，"
+                            "请先完成该任务的提交推送或暂存后再并行开发。",
+                            details={"locked_by_story": row["story_key"], "locked_by_track": row["track_id"]},
+                        )
+                    existing_owned.append(norm)
+                else:
+                    newly_locked.append(norm)
+
+            for norm in newly_locked:
                 conn.execute(
                     "INSERT INTO local_repo_locks(repo_path, story_key, track_id, branch_name, locked_at) "
-                    "VALUES (?, ?, ?, ?, ?) "
-                    "ON CONFLICT(repo_path) DO UPDATE SET branch_name=excluded.branch_name, locked_at=excluded.locked_at",
+                    "VALUES (?, ?, ?, ?, ?)",
                     (norm, story_key, track_id, branch_name, now),
                 )
+            for norm in existing_owned:
+                cur = conn.execute(
+                    "UPDATE local_repo_locks SET branch_name = ?, locked_at = ? "
+                    "WHERE repo_path = ? AND track_id = ?",
+                    (branch_name, now, norm, track_id),
+                )
+                if cur.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    raise BridgeError("LOCAL_REPO_LOCKED", f"更新仓库锁 {norm} 失败：锁归属已变化。")
+            conn.execute("COMMIT")
+            return newly_locked
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     def get_repo_lock(self, repo_path: Path) -> dict[str, str] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM local_repo_locks WHERE repo_path = ?", (str(repo_path.resolve()),)).fetchone()
             return dict(row) if row else None
 
+    def release_specific_repo_locks(self, repo_paths: list[str], track_id: str) -> int:
+        if not repo_paths:
+            return 0
+        removed = 0
+        with self._connect() as conn:
+            for norm in repo_paths:
+                cur = conn.execute(
+                    "DELETE FROM local_repo_locks WHERE repo_path = ? AND track_id = ?",
+                    (norm, track_id),
+                )
+                removed += cur.rowcount
+        return removed
+
     def release_track_locks(self, track_id: str) -> int:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM local_repo_locks WHERE track_id = ?", (track_id,))
             return cur.rowcount
+
+    # ---------- Delivery commit checkpoints (for idempotent retry after local commit / failed push) ----------
+
+    def record_delivery_commit(
+        self,
+        *,
+        track_id: str,
+        repo_name: str,
+        branch_name: str,
+        approved_diff_sha: str,
+        commit_sha: str,
+        tree_sha: str,
+        pushed: bool,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO delivery_commits("
+                "track_id, repo_name, branch_name, approved_diff_sha, commit_sha, tree_sha, pushed, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(track_id, repo_name) DO UPDATE SET "
+                "branch_name=excluded.branch_name, approved_diff_sha=excluded.approved_diff_sha, "
+                "commit_sha=excluded.commit_sha, tree_sha=excluded.tree_sha, "
+                "pushed=excluded.pushed, updated_at=excluded.updated_at",
+                (track_id, repo_name, branch_name, approved_diff_sha, commit_sha, tree_sha, 1 if pushed else 0, now),
+            )
+
+    def get_delivery_commit(self, track_id: str, repo_name: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM delivery_commits WHERE track_id = ? AND repo_name = ?",
+                (track_id, repo_name),
+            ).fetchone()
+            return dict(row) if row else None
 
     # ---------- Offline artifact outbox ----------
 

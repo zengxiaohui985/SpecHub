@@ -40,6 +40,7 @@ from spechub_server.schemas import (
     ContractPublishCallbackReq,
     CreateProjectReq,
     CreateUserReq,
+    DeliveryReceiptReq,
     DispatchReq,
     GateConfirmReq,
     GateRequestReq,
@@ -154,6 +155,34 @@ def _ensure_track_owner_or_admin(user: User, track: Track) -> None:
             "仅该需求负责人或管理员可执行此操作。",
             status_code=403,
         )
+
+
+async def _lock_story_and_track(db: AsyncSession, track_id: str) -> tuple[Story, Track]:
+    """Acquire row locks in strict global order `Story -> Track` to prevent deadlocks and concurrent CAS/seq races."""
+    t_uuid = _uuid(track_id, "track_id")
+    story_id = (await db.execute(select(Track.story_id).where(Track.id == t_uuid))).scalar_one_or_none()
+    if story_id is None:
+        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    story = (await db.execute(select(Story).where(Story.id == story_id).with_for_update())).scalar_one()
+    track = (await db.execute(select(Track).where(Track.id == t_uuid).with_for_update())).scalar_one_or_none()
+    if not track:
+        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    return story, track
+
+
+async def _lock_story_track_and_gate(db: AsyncSession, gate_id: str) -> tuple[Story, Track, Gate]:
+    """Acquire row locks in strict global order `Story -> Track -> Gate`."""
+    g_uuid = _uuid(gate_id, "gate_id")
+    meta = (await db.execute(select(Gate.story_id, Gate.track_id).where(Gate.id == g_uuid))).one_or_none()
+    if meta is None:
+        raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
+    story_id, track_id = meta
+    story = (await db.execute(select(Story).where(Story.id == story_id).with_for_update())).scalar_one()
+    track = (await db.execute(select(Track).where(Track.id == track_id).with_for_update())).scalar_one()
+    gate = (await db.execute(select(Gate).where(Gate.id == g_uuid).with_for_update())).scalar_one_or_none()
+    if not gate:
+        raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
+    return story, track, gate
 
 
 def _normalize_repo_list(raw: Any) -> list[str]:
@@ -500,6 +529,14 @@ async def _serialize_track_inspection(db: AsyncSession, story: Story, track: Tra
             .limit(1)
         )
     ).scalar_one_or_none()
+    latest_gate = (
+        await db.execute(
+            select(Gate)
+            .where(Gate.track_id == track.id)
+            .order_by(desc(Gate.created_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
 
     contract_drift_pending = (
         track.track_type == "frontend"
@@ -571,6 +608,19 @@ async def _serialize_track_inspection(db: AsyncSession, story: Story, track: Tra
             if pending_gate
             else None
         ),
+        "latest_gate": (
+            {
+                "gate_id": str(latest_gate.id),
+                "gate_type": latest_gate.gate_type,
+                "status": latest_gate.status,
+                "decision": latest_gate.decision,
+                "comment": latest_gate.comment,
+                "channel": latest_gate.channel,
+                "decided_at": latest_gate.decided_at.isoformat() if latest_gate.decided_at else None,
+            }
+            if latest_gate
+            else None
+        ),
         "open_lint_blockers": int(open_blockers),
         "last_completed_run": (
             {
@@ -624,9 +674,9 @@ async def dispatch_role(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
-    if not track:
-        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    story, track = await _lock_story_and_track(db, track_id)
+    if story.status == "cancelled":
+        raise DomainError("STORY_CANCELLED", f"需求 {story.story_key} 已作废取消，禁止继续派发。", status_code=409)
 
     _check_cas(track, req.expected_version)
     check_can_dispatch(track.current_stage, track.status, req.role)
@@ -654,6 +704,9 @@ async def dispatch_role(
     raw_token = generate_run_token()
     exec_id = f"exec_{uuid.uuid4().hex[:12]}"
     bundle_id = req.spec_bundle_id or f"bundle_{track.stack_profile}_{req.role}"
+    init_detail: dict[str, Any] | None = None
+    if isinstance(req.scope, dict) and "_lint_required" in req.scope:
+        init_detail = {"_lint_required": bool(req.scope.get("_lint_required"))}
 
     run = Run(
         story_id=track.story_id,
@@ -667,6 +720,7 @@ async def dispatch_role(
         status="in_flight",
         inherited_from=prev_run.id if prev_run else None,
         input_scope=req.scope,
+        usage_detail=init_detail,
     )
     track.version += 1
     db.add(run)
@@ -768,25 +822,48 @@ async def sync_lint_findings(
     _: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    t_uuid = _uuid(track_id, "track_id")
+    _, track = await _lock_story_and_track(db, track_id)
     r_uuid = _uuid(req.run_id, "run_id")
-    track = (await db.execute(select(Track).where(Track.id == t_uuid))).scalar_one_or_none()
-    run = (await db.execute(select(Run).where(Run.id == r_uuid))).scalar_one_or_none()
-    if not track or not run:
-        raise DomainError("NOT_FOUND", "Track 或 Run 不存在。", status_code=404)
+    run = (
+        await db.execute(select(Run).where(Run.id == r_uuid, Run.track_id == track.id).with_for_update())
+    ).scalar_one_or_none()
+    if not run:
+        raise DomainError("NOT_FOUND", "Run 不存在或不属于当前 Track。", status_code=404)
+    if run.status != "in_flight":
+        raise DomainError("RUN_NOT_IN_FLIGHT", "仅允许在途 Run 上报规范扫描结果。", status_code=409)
 
     if req.triggered_rule_codes:
         run.loaded_rule_codes = list(dict.fromkeys([*(run.loaded_rule_codes or []), *req.triggered_rule_codes]))
 
-    existing_rows = (await db.execute(select(SpecFinding).where(SpecFinding.track_id == t_uuid))).scalars().all()
+    track_repos = [str(r).strip() for r in (track.change_repos or []) if str(r).strip()]
+    scanned_repos = (
+        [str(r).strip() for r in req.scanned_repos if str(r).strip()]
+        if req.scanned_repos is not None
+        else list(track_repos)
+    )
+    if req.is_full_scan is not None:
+        is_full_scan = bool(req.is_full_scan)
+    else:
+        is_full_scan = set(track_repos).issubset(set(scanned_repos)) if track_repos else True
+
+    existing_rows = (await db.execute(select(SpecFinding).where(SpecFinding.track_id == track.id))).scalars().all()
     by_fp = {row.finding_fingerprint: row for row in existing_rows}
     incoming_fps = {item.finding_fingerprint for item in req.findings}
 
-    # 1. Findings that disappeared in this scan become 'fixed' (exempted ones stay exempted)
-    for fp, row in by_fp.items():
-        if fp not in incoming_fps and row.status == "open":
-            row.status = "fixed"
-            row.resolved_in_run_id = r_uuid
+    def _finding_in_scan_scope(file_path: str) -> bool:
+        fp_norm = str(file_path or "").replace("\\", "/").lstrip("/")
+        if fp_norm.startswith("02-design/"):
+            return req.scanned_design_sql or req.scanned_repos is None
+        if req.scanned_repos is None:
+            return True
+        return any(fp_norm.startswith(f"{rn}/") for rn in scanned_repos)
+
+    # 1. ONLY close missing open findings when scan actually succeeded AND the finding belongs to scanned scope!
+    if req.scan_status == "ok":
+        for fp, row in by_fp.items():
+            if fp not in incoming_fps and row.status == "open" and _finding_in_scan_scope(row.file_path):
+                row.status = "fixed"
+                row.resolved_in_run_id = r_uuid
 
     # 2. Upsert incoming findings (preserve human-approved 'exempted' status!)
     for item in req.findings:
@@ -794,7 +871,7 @@ async def sync_lint_findings(
         if existing is None:
             new_f = SpecFinding(
                 story_id=track.story_id,
-                track_id=t_uuid,
+                track_id=track.id,
                 run_id=r_uuid,
                 finding_fingerprint=item.finding_fingerprint,
                 pack_name=item.pack_name,
@@ -813,6 +890,18 @@ async def sync_lint_findings(
             existing.resolved_in_run_id = None
             existing.line_no = item.line_no
             existing.message = item.message
+
+    run.usage_detail = {
+        **(run.usage_detail or {}),
+        "_lint_scan": {
+            "scan_status": req.scan_status,
+            "scanned_repos": scanned_repos,
+            "is_full_scan": is_full_scan,
+            "code_tree_sha": req.code_tree_sha,
+            "linter_adapter": req.linter_adapter,
+            "scanned_at": utcnow().isoformat(),
+        },
+    }
 
     await db.commit()
 
@@ -926,18 +1015,49 @@ async def record_run(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
-    if not track:
-        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
-    _check_cas(track, req.expected_version)
-
-    run = (await db.execute(select(Run).where(Run.id == _uuid(req.run_id, "run_id"), Run.track_id == track.id))).scalar_one_or_none()
+    story, track = await _lock_story_and_track(db, track_id)
+    run = (
+        await db.execute(
+            select(Run).where(Run.id == _uuid(req.run_id, "run_id"), Run.track_id == track.id).with_for_update()
+        )
+    ).scalar_one_or_none()
     if not run:
         raise DomainError("NOT_FOUND", "Run 不存在。", status_code=404)
     if run.execution_id != req.execution_id:
         raise DomainError("EXECUTION_MISMATCH", "execution_id 与 run_id 不匹配。")
     if run.status != "in_flight":
+        # Strict idempotency on identical retry (e.g. orchestrator + O3 backfill race); conflict -> 409
+        expected_run_status = "succeeded" if req.outcome in ("succeeded", "need_human") else "failed"
+        prior_out = run.output_json if isinstance(run.output_json, dict) else {}
+        req_out = req.result_json if isinstance(req.result_json, dict) else {}
+        prior_outcome = str(prior_out.get("outcome") or "").strip()
+        if (
+            run.status == expected_run_status
+            and prior_out == req_out
+            and (not prior_outcome or prior_outcome == req.outcome)
+        ):
+            return {
+                "ok": True,
+                "data": {
+                    "accepted": req.outcome != "failed",
+                    "idempotent_replay": True,
+                    "previous_stage": track.current_stage,
+                    "next_stage": track.current_stage,
+                    "track_status": track.status,
+                    "version": track.version,
+                    "consecutive_fail_count": track.consecutive_fail_count,
+                    "usage_recorded": {
+                        "model_name": run.model_name,
+                        "total_tokens": run.total_tokens,
+                        "source": run.usage_source,
+                    },
+                },
+            }
         raise DomainError("EXECUTION_CONSUMED", f"execution_id={req.execution_id} 已消费，禁止重复提交。", status_code=409)
+
+    if story.status == "cancelled" or track.status == "cancelled":
+        raise DomainError("STORY_CANCELLED", "该需求或 Track 已作废取消，禁止记账。", status_code=409)
+    _check_cas(track, req.expected_version)
 
     # Record authoritative finish time first so single-run duration uses server wall-clock
     now_ts = utcnow()
@@ -949,7 +1069,8 @@ async def record_run(
     raw_out = int(req.output_tokens or 0)
     raw_cache = int(req.cached_tokens or 0)
     raw_tot = int(req.total_tokens or (raw_inp + raw_out + raw_cache))
-    detail = dict(req.usage_detail) if isinstance(req.usage_detail, dict) else {}
+    existing_detail = dict(run.usage_detail) if isinstance(run.usage_detail, dict) else {}
+    detail = {**existing_detail, **(dict(req.usage_detail) if isinstance(req.usage_detail, dict) else {})}
 
     # Deduplicate cumulative session totals when multiple Runs reuse the SAME `engine_session_id`
     final_inp, final_out, final_cache, final_tot = raw_inp, raw_out, raw_cache, raw_tot
@@ -1100,9 +1221,45 @@ async def record_run(
         }
 
     # Case 3: outcome == "succeeded" -> run compliance gates for development / tweak
+    if req.outcome != "succeeded":
+        raise DomainError("INVALID_OUTCOME", f"不支持的 outcome 值: '{req.outcome}'。")
+
     if run.role == "development":
         if run.spec_ack_at is None:
             raise DomainError("SPEC_NOT_LOADED", "开发角色尚未完成规范领取确认，禁止提交结果。")
+
+        # P0-4: Enforce complete, fresh lint scan when linter is enabled on this Run/Track
+        lint_required = existing_detail.get("_lint_required")
+        require_lint = bool(track.change_repos) and (lint_required is not False)
+        lint_scan = existing_detail.get("_lint_scan") if isinstance(existing_detail.get("_lint_scan"), dict) else None
+        if require_lint:
+            if not lint_scan:
+                raise DomainError(
+                    "LINT_NOT_RUN",
+                    "开发/微调阶段尚未执行本轮静态规范扫描 (spec_lint_files)，禁止推进至评审/确认阶段。",
+                )
+            sc_status = str(lint_scan.get("scan_status") or "")
+            if sc_status == "plugin_missing":
+                raise DomainError(
+                    "LINT_PLUGIN_MISSING",
+                    f"规范扫描插件缺失 ({lint_scan.get('linter_adapter') or 'unknown'})，不能视作扫描通过。",
+                )
+            if sc_status not in ("ok", "unconfigured"):
+                raise DomainError("LINT_SCAN_FAILED", f"本轮规范扫描未成功完成 (status={sc_status})。")
+            if sc_status == "ok":
+                if not lint_scan.get("is_full_scan"):
+                    raise DomainError(
+                        "LINT_SCAN_INCOMPLETE",
+                        "仅执行了局部仓库规范扫描，不能代表全部变更仓库通过，请执行全量 spec_lint_files。",
+                        {"scanned_repos": lint_scan.get("scanned_repos"), "change_repos": track.change_repos},
+                    )
+                scan_sha = lint_scan.get("code_tree_sha")
+                rec_sha = req.result_json.get("code_tree_sha") if isinstance(req.result_json, dict) else None
+                if isinstance(scan_sha, dict) and isinstance(rec_sha, dict) and scan_sha != rec_sha:
+                    raise DomainError(
+                        "LINT_SCAN_STALE",
+                        "代码在最近一次 spec_lint_files 之后发生了变动，请重新执行全量规范扫描。",
+                    )
 
         findings = (await db.execute(select(SpecFinding).where(SpecFinding.track_id == track.id))).scalars().all()
         open_blockers = [f for f in findings if f.status == "open" and f.severity == "blocker"]
@@ -1284,12 +1441,9 @@ async def handle_user_event(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
-    if not track:
-        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    story, track = await _lock_story_and_track(db, track_id)
     _check_cas(track, req.expected_version)
     _ensure_track_owner_or_admin(user, track)
-    story = (await db.execute(select(Story).where(Story.id == track.story_id))).scalar_one()
 
     if req.action in ("cancel_story", "cancel_track"):
         reason = str(req.payload.get("reason") or "用户取消")
@@ -1297,7 +1451,12 @@ async def handle_user_event(
         targets = [track]
         if req.action == "cancel_story":
             story.status = "cancelled"
-            targets = list((await db.execute(select(Track).where(Track.story_id == story.id))).scalars().all())
+            targets = list(
+                (await db.execute(select(Track).where(Track.story_id == story.id).order_by(Track.id).with_for_update()))
+                .scalars()
+                .all()
+            )
+        expired_gids: list[str] = []
         for t in targets:
             t.status = "cancelled"
             t.version += 1
@@ -1310,7 +1469,6 @@ async def handle_user_event(
                     if started.tzinfo is None:
                         started = started.replace(tzinfo=timezone.utc)
                     r.duration_ms = max(0, int((now_ts - started).total_seconds() * 1000))
-            expired_gids: list[str] = []
             for g in (await db.execute(select(Gate).where(Gate.track_id == t.id, Gate.status == "pending"))).scalars():
                 g.status = "expired"
                 expired_gids.append(str(g.id))
@@ -1363,6 +1521,14 @@ async def handle_user_event(
         allowed_g = set(user.allowed_gates or [])
         if not user.is_admin and not (allowed_g & {"confirm_code", "git_authorize"}):
             raise DomainError("ROLE_FORBIDDEN", "当前账号无代码确认或授权提交权限，无法解除熔断。", status_code=403)
+        if story.status == "cancelled" or track.status == "cancelled":
+            raise DomainError("STORY_CANCELLED", "已作废的需求或 Track 不能通过解除熔断重新激活。", status_code=409)
+        if track.status != "blocked":
+            raise DomainError(
+                "INVALID_STATE",
+                f"仅处于已熔断阻塞 (blocked) 状态的 Track 允许解除熔断（当前状态：{track.status}）。",
+                status_code=409,
+            )
         track.status = "active"
         track.consecutive_fail_count = 0
         track.blocked_reason = None
@@ -1380,6 +1546,8 @@ async def handle_user_event(
         return {"ok": True, "data": {"status": "active", "version": track.version}}
 
     if req.action == "ack_contract_sync":
+        if story.status == "cancelled" or track.status != "active":
+            raise DomainError("INVALID_STATE", f"当前状态 ({story.status}/{track.status}) 不允许确认契约同步。", status_code=409)
         ver = int(req.payload.get("contract_version", story.api_contract_version))
         track.synced_contract_version = ver
         track.version += 1
@@ -1398,17 +1566,75 @@ async def handle_user_event(
     if req.action == "complete_delivery":
         if not user.is_admin and "git_authorize" not in (user.allowed_gates or []):
             raise DomainError("ROLE_FORBIDDEN", "仅管理员或拥有提交确认权限 (git_authorize) 的成员可标记交付完成。", status_code=403)
-        # Deterministic completion after approved git_authorize gate & push/MR execution
+        if story.status == "cancelled" or track.status != "active" or track.current_stage != "COMMIT_CONFIRMING":
+            raise DomainError(
+                "STAGE_MISMATCH",
+                f"仅处于 COMMIT_CONFIRMING 的活跃 Track 可标记交付完成（当前：{story.status}/{track.status}/{track.current_stage}）。",
+                status_code=409,
+            )
+        # Deterministic completion requires the LATEST git_authorize gate to be approved + valid delivery receipt
         gate_id = str(req.payload.get("gate_id") or "")
-        gate = (await db.execute(select(Gate).where(Gate.id == _uuid(gate_id, "gate_id"), Gate.track_id == track.id))).scalar_one_or_none()
-        if not gate or gate.gate_type != "git_authorize" or gate.status != "approved":
-            raise DomainError("GATE_NOT_APPROVED", "确认点④ (git_authorize) 尚未批准，不可标记交付完成。")
+        latest_g4 = (
+            await db.execute(
+                select(Gate)
+                .where(Gate.track_id == track.id, Gate.gate_type == "git_authorize")
+                .order_by(desc(Gate.created_at))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if not latest_g4 or str(latest_g4.id) != str(_uuid(gate_id, "gate_id")) or latest_g4.status != "approved":
+            raise DomainError(
+                "GATE_NOT_APPROVED",
+                "仅当最新一轮确认点④ (git_authorize) 已批准且 gate_id 匹配时，才允许标记交付完成。",
+                status_code=409,
+            )
+        change_repos = [str(r).strip() for r in (track.change_repos or []) if str(r).strip()]
+        receipt = req.payload.get("execution_receipt")
+        if not isinstance(receipt, dict):
+            receipt = (latest_g4.payload or {}).get("_delivery_receipt") if isinstance(latest_g4.payload, dict) else None
+        if change_repos:
+            if not isinstance(receipt, dict) or not isinstance(receipt.get("repos"), list):
+                raise DomainError(
+                    "DELIVERY_RECEIPT_MISSING",
+                    "缺少当前提交授权对应的实际代码提交执行回执，请先执行 git_commit_push 或传入有效 execution_receipt。",
+                )
+            by_repo = {
+                str(item.get("repo") or "").strip(): item
+                for item in receipt.get("repos", [])
+                if isinstance(item, dict) and str(item.get("repo") or "").strip()
+            }
+            missing_commits = [rn for rn in change_repos if not str((by_repo.get(rn) or {}).get("commit_sha") or "").strip()]
+            if missing_commits:
+                raise DomainError(
+                    "DELIVERY_INCOMPLETE",
+                    f"以下拟修改仓库缺少提交回执 (commit_sha): {', '.join(missing_commits)}。",
+                    {"missing_repos": missing_commits},
+                )
+            commit_only = bool(receipt.get("commit_only") or req.payload.get("commit_only"))
+            if not commit_only:
+                failed_push = [
+                    rn
+                    for rn in change_repos
+                    if (by_repo.get(rn) or {}).get("push_required") and not (by_repo.get(rn) or {}).get("pushed")
+                ]
+                if failed_push:
+                    raise DomainError(
+                        "DELIVERY_INCOMPLETE",
+                        f"以下仓库远端推送未完成: {', '.join(failed_push)}（如仅需本地提交请标明 commit_only=true）。",
+                        {"unpushed_repos": failed_push},
+                    )
+
         track.current_stage = "COMPLETED"
         track.status = "completed"
         track.completed_at = utcnow()
         track.version += 1
         other_active = (
-            await db.execute(select(func.count(Track.id)).where(Track.story_id == story.id, Track.status != "completed"))
+            await db.execute(
+                select(func.count(Track.id)).where(
+                    Track.story_id == story.id,
+                    Track.status.notin_(("completed", "cancelled")),
+                )
+            )
         ).scalar_one()
         if int(other_active) == 0:
             story.status = "completed"
@@ -1419,7 +1645,7 @@ async def handle_user_event(
             track_id=track.id,
             event_type="track_completed",
             actor=user.username,
-            payload=req.payload,
+            payload={**req.payload, "gate_id": str(latest_g4.id)},
         )
         await db.commit()
         return {"ok": True, "data": {"current_stage": "COMPLETED", "status": "completed", "version": track.version}}
@@ -1517,9 +1743,9 @@ async def request_gate(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    track = (await db.execute(select(Track).where(Track.id == _uuid(req.track_id, "track_id")))).scalar_one_or_none()
-    if not track:
-        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    story, track = await _lock_story_and_track(db, req.track_id)
+    if story.status == "cancelled" or track.status != "active":
+        raise DomainError("INVALID_STATE", f"当前状态 ({story.status}/{track.status}) 不允许发起确认门禁。", status_code=409)
     _check_cas(track, req.expected_version)
     check_can_request_gate(track.current_stage, req.gate_type)
 
@@ -1649,13 +1875,9 @@ async def update_gate_scope(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Safely revise `change_repos` on a pending Gate ① by expiring it and issuing a freshly hashed gate."""
-    gate = (await db.execute(select(Gate).where(Gate.id == _uuid(gate_id, "gate_id")).with_for_update())).scalar_one_or_none()
-    if not gate:
-        raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
+    story, track, gate = await _lock_story_track_and_gate(db, gate_id)
     if gate.gate_type != "confirm_design_scope" or gate.status != "pending":
         raise DomainError("GATE_EXPIRED", "仅待处理的范围确认门禁 (confirm_design_scope) 允许更新仓库。", status_code=409)
-    track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
-    story = (await db.execute(select(Story).where(Story.id == gate.story_id))).scalar_one()
     if gate.gate_type not in (user.allowed_gates or []):
         raise DomainError("ROLE_FORBIDDEN", f"当前用户无权修改门禁 {gate.gate_type}。", status_code=403)
     _ensure_track_owner_or_admin(user, track)
@@ -1716,11 +1938,7 @@ async def confirm_gate(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    gate = (await db.execute(select(Gate).where(Gate.id == _uuid(gate_id, "gate_id")).with_for_update())).scalar_one_or_none()
-    if not gate:
-        raise DomainError("NOT_FOUND", "门禁记录不存在。", status_code=404)
-    track = (await db.execute(select(Track).where(Track.id == gate.track_id))).scalar_one()
-    story = (await db.execute(select(Story).where(Story.id == gate.story_id))).scalar_one()
+    story, track, gate = await _lock_story_track_and_gate(db, gate_id)
 
     # Check authorization BEFORE idempotency so unauthorized users cannot probe gate state
     if gate.gate_type not in (user.allowed_gates or []):
@@ -1945,23 +2163,44 @@ async def confirm_gate(
     return {"ok": True, "data": res_payload}
 
 
+@router.post("/gates/{gate_id}/delivery-receipt")
+async def record_delivery_receipt(
+    gate_id: str,
+    req: DeliveryReceiptReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Attach verified commit/push execution receipt to an approved Gate #4 (`git_authorize`)."""
+    _, track, gate = await _lock_story_track_and_gate(db, gate_id)
+    _ensure_track_owner_or_admin(user, track)
+    if gate.gate_type != "git_authorize" or gate.status != "approved":
+        raise DomainError("GATE_NOT_APPROVED", "仅已批准的确认点④ (git_authorize) 允许写入交付执行回执。", status_code=409)
+    receipt = {
+        "repos": req.repos,
+        "commit_only": bool(req.commit_only),
+        "mr_links": req.mr_links or [],
+        "recorded_at": utcnow().isoformat(),
+    }
+    gate.payload = {**(gate.payload or {}), "_delivery_receipt": receipt}
+    await db.commit()
+    return {"ok": True, "data": {"gate_id": str(gate.id), "recorded_repos": len(req.repos)}}
+
+
 @router.post("/tracks/{track_id}/reopen-commit-gate")
 async def reopen_commit_gate(
     track_id: str,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Re-open a freshly pending Gate #4 (`git_authorize`) after a prior `defer` decision."""
-    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")).with_for_update())).scalar_one_or_none()
-    if not track:
-        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    """Re-open a freshly pending Gate #4 (`git_authorize`) ONLY when the latest Gate #4 is `deferred`."""
+    story, track = await _lock_story_and_track(db, track_id)
     if "git_authorize" not in (user.allowed_gates or []):
         raise DomainError("ROLE_FORBIDDEN", "当前用户无权恢复提交授权门禁 (git_authorize)。", status_code=403)
     _ensure_track_owner_or_admin(user, track)
-    if track.status != "active" or track.current_stage != "COMMIT_CONFIRMING":
+    if story.status == "cancelled" or track.status != "active" or track.current_stage != "COMMIT_CONFIRMING":
         raise DomainError(
             "STAGE_MISMATCH",
-            f"仅处于 COMMIT_CONFIRMING 的活跃需求允许恢复提交确认（当前：{track.status}/{track.current_stage}）。",
+            f"仅处于 COMMIT_CONFIRMING 的活跃需求允许恢复提交确认（当前：{story.status}/{track.status}/{track.current_stage}）。",
             status_code=409,
         )
     existing_pending = (
@@ -1970,16 +2209,21 @@ async def reopen_commit_gate(
     if existing_pending:
         raise DomainError("GATE_CONFLICT", "当前已存在待确认门禁，请直接刷新处理。", status_code=409)
 
-    last_def = (
+    latest_g4 = (
         await db.execute(
             select(Gate)
-            .where(Gate.track_id == track.id, Gate.gate_type == "git_authorize", Gate.status == "deferred")
-            .order_by(desc(Gate.decided_at), desc(Gate.created_at))
+            .where(Gate.track_id == track.id, Gate.gate_type == "git_authorize")
+            .order_by(desc(Gate.created_at))
             .limit(1)
         )
     ).scalar_one_or_none()
-    if not last_def:
-        raise DomainError("NOT_FOUND", "未找到可恢复的已暂缓提交授权记录。", status_code=404)
+    if not latest_g4 or latest_g4.status != "deferred":
+        raise DomainError(
+            "NOT_DEFERRED",
+            f"当前最新提交授权门禁并非已暂缓状态（当前：{latest_g4.status if latest_g4 else '无'}），不可重复恢复。",
+            status_code=409,
+        )
+    last_def = latest_g4
 
     new_payload = {k: v for k, v in (last_def.payload or {}).items() if k != "confirmed_options"}
     _require_complete_code_tree_sha(track.change_repos or [], new_payload)
@@ -2467,16 +2711,19 @@ async def board_stories(
     ).scalars().all()
     pending_by_track = {g.track_id: g for g in pending_gates_rows}
 
-    deferred_gates_rows = (
+    latest_g4_rows = (
         await db.execute(
             select(Gate)
-            .where(Gate.status == "deferred", Gate.gate_type == "git_authorize")
-            .order_by(desc(Gate.decided_at), desc(Gate.created_at))
+            .where(Gate.gate_type == "git_authorize")
+            .order_by(desc(Gate.created_at))
         )
     ).scalars().all()
-    deferred_by_track: dict[uuid.UUID, Gate] = {}
-    for dg in deferred_gates_rows:
-        deferred_by_track.setdefault(dg.track_id, dg)
+    latest_g4_by_track: dict[uuid.UUID, Gate] = {}
+    for g4 in latest_g4_rows:
+        latest_g4_by_track.setdefault(g4.track_id, g4)
+    deferred_by_track: dict[uuid.UUID, Gate] = {
+        tid: g4 for tid, g4 in latest_g4_by_track.items() if g4.status == "deferred"
+    }
 
     run_rows = (
         await db.execute(

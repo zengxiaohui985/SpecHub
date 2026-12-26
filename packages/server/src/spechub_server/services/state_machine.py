@@ -49,8 +49,7 @@ STAGE_ALLOWED_DISPATCH_ROLES: Final[dict[str, tuple[str, ...]]] = {
     "REVIEW_RUNNING": ("code-review",),
     "TWEAK_RUNNING": ("development",),
     "DELIVERY_RUNNING": ("delivery",),
-    # When COMMIT_CONFIRMING has an approved git_authorize gate, delivery may also run if needed
-    "COMMIT_CONFIRMING": ("delivery",),
+    # COMMIT_CONFIRMING is strictly reserved for Gate #4 (`git_authorize`) & deterministic `complete_delivery`
 }
 
 # Stage transitions upon a successful sub-agent run (`task_record` with outcome == "succeeded")
@@ -62,7 +61,6 @@ RECORD_SUCCESS_NEXT_STAGE: Final[dict[tuple[str, str], str]] = {
     # Key rule: tweak skips re-running full code-review and returns straight to CODE_CONFIRMING
     ("TWEAK_RUNNING", "development"): "CODE_CONFIRMING",
     ("DELIVERY_RUNNING", "delivery"): "COMMIT_CONFIRMING",
-    ("COMMIT_CONFIRMING", "delivery"): "COMPLETED",
 }
 
 # Expected stage for each gate_type

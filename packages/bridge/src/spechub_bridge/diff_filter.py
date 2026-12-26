@@ -34,25 +34,41 @@ def parse_unified_diff_hunks(diff_text: str, untracked_files: list[str] | None =
 
     current_file: str | None = None
     pending_new_file = False
+    in_hunk = False
+    cur_line = 0
     hunk_count = 0
 
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             current_file = None
             pending_new_file = False
+            in_hunk = False
         elif line.startswith("new file mode "):
             pending_new_file = True
         elif m_file := _DIFF_FILE_RE.match(line):
-            current_file = m_file.group(1).strip()
+            current_file = m_file.group(1).strip().strip('"')
             added_by_file.setdefault(current_file, set())
             if pending_new_file:
                 new_files.add(current_file)
+            in_hunk = False
+        elif line.startswith("--- "):
+            in_hunk = False
         elif current_file and (m_hunk := _HUNK_HEADER_RE.match(line)):
-            start = int(m_hunk.group(1))
-            count = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+            cur_line = int(m_hunk.group(1))
+            in_hunk = True
             hunk_count += 1
-            if count > 0:
-                added_by_file[current_file].update(range(start, start + count))
+        elif in_hunk and current_file:
+            if line.startswith("+") and not line.startswith("+++ "):
+                added_by_file[current_file].add(cur_line)
+                cur_line += 1
+            elif line.startswith(" ") or line == "":
+                # Context line (untouched historical code): advance line counter WITHOUT adding to DiffScope!
+                cur_line += 1
+            elif line.startswith("-") or line.startswith("\\"):
+                # Deleted line or "\ No newline at end of file": does not exist in target file
+                pass
+            else:
+                in_hunk = False
 
     for nf in new_files:
         added_by_file.setdefault(nf, set())
