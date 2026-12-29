@@ -15,9 +15,56 @@ PY = sys.executable
 PACKAGES = ("spechub_content", "spechub_bridge")
 
 
-def call(*args, capture=False):
-    return subprocess.run([PY, "-I", "-X", "utf8", *args], check=True,
-                          stdout=subprocess.PIPE if capture else None).stdout
+def step(message):
+    print(f"[SpecHub] {message}", flush=True)
+
+
+# Only in the short-lived installer children. CPython's platform module falls
+# back to native version information if optional WMI is unavailable. pip asks
+# for this even for a local --no-index wheel install.
+CHILD = """
+import sys
+if sys.platform == "win32":
+    sys.modules["_wmi"] = None
+import runpy
+_, mode, target, *args = sys.argv
+sys.argv = [target, *args]
+if mode == "-m":
+    runpy.run_module(target, run_name="__main__", alter_sys=True)
+else:
+    runpy.run_path(target, run_name="__main__")
+"""
+
+
+def call(label, mode, target, *args, quiet=False, timeout=60):
+    step(f"{label} (timeout {timeout}s)")
+    # No PIPE: an inherited writer in a Windows launcher must not block cleanup.
+    proc = subprocess.Popen(
+        [PY, "-I", "-X", "utf8", "-u", "-c", CHILD, mode, target, *args],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL if quiet else None,
+    )
+    try:
+        rc = proc.wait(timeout=timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        # Windows venv python.exe can be a redirector with a real child.
+        if os.name == "nt" and proc.poll() is None:
+            try:
+                subprocess.run(
+                    [Path(os.environ["SystemRoot"]) / "System32/taskkill.exe",
+                     "/PID", str(proc.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=5,
+                )
+            except (OSError, KeyError, subprocess.TimeoutExpired):
+                pass
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        raise SystemExit(f"{label} timed out after {timeout}s.") from None
+    if rc:
+        raise SystemExit(f"{label} failed (exit {rc}).")
 
 
 def check_release():
@@ -42,6 +89,7 @@ def copy(src, dst):
 
 @contextmanager
 def rollback_on_error(paths):
+    step("Backing up files")
     backup = Path(tempfile.mkdtemp(prefix="spechub-backup-"))
     saved = []
     for i, path in enumerate(dict.fromkeys(paths)):
@@ -90,24 +138,25 @@ def main():
     for name in ("spechub", "spechub-bridge"):
         installed.append(scripts / (name + (".exe" if os.name == "nt" else "")))
     cli = ("-m", "spechub_bridge.cli")
-    # Use a child process so the updater never imports the modules pip replaces.
-    call("-c", "from spechub_bridge.opencode1 import detect_version,supported;"
-         "import sys;sys.exit(0 if supported(detect_version()) else 'OpenCode 1.18+ (1.x) required on PATH')")
+    # The old client's version probe can hang. The newly installed sync command
+    # checks the CLI version before writing the real OpenCode directory.
     with rollback_on_error(installed):
-        call("-m", "pip", "install", "--disable-pip-version-check", "--no-index",
-             "--no-deps", "--force-reinstall", *wheels)
-        call("-m", "pip", "check", "--disable-pip-version-check")
-        call(HERE / "check_git.py")
+        call("Installing local wheels", "-m", "pip", "install", "--disable-pip-version-check",
+             "--no-index", "--no-input", "--no-cache-dir", "--no-deps", "--force-reinstall",
+             *wheels, timeout=120)
+        call("Checking dependencies", "-m", "pip", "check", "--disable-pip-version-check", "--no-input")
+        call("Checking Git and Bridge", "script", HERE / "check_git.py")
         oc = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode"
         # Compile into an isolated directory to identify exactly which skills and agents sync will replace.
         with tempfile.TemporaryDirectory(prefix="spechub-preview-") as tmp:
             preview = Path(tmp).resolve()
-            call(*cli, "sync", "--client", "opencode1", "--opencode-dir", preview, capture=True)
+            call("Preparing OpenCode files", *cli, "sync", "--client", "opencode1",
+                 "--opencode-dir", preview, quiet=True)
             files = [oc / p.relative_to(preview) for key in ("agents", "skills", "plugins")
                      for p in (preview / key).iterdir()]
         with rollback_on_error([oc / "opencode.json", *files]):
-            call(*cli, "sync", "--client", "opencode1", capture=True)
-            call(*cli, "doctor", "--client", "opencode1")
+            call("Checking OpenCode 1.x and syncing", *cli, "sync", "--client", "opencode1", quiet=True)
+            call("Checking server and OpenCode", *cli, "doctor", "--client", "opencode1")
     print("SpecHub updated. Restart OpenCode 1.x.")
 
 

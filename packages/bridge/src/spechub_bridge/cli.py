@@ -74,7 +74,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         oc_dir = opencode1.config_dir(args.opencode_dir) if v1 else (
             Path(args.opencode_dir).expanduser().resolve() if args.opencode_dir else Path.home() / ".config" / "opencode"
         )
-        version = opencode1.detect_version()
+        version = None if v1 and args.opencode_dir else opencode1.detect_version()
         if not v1 and version and version.startswith("1."):
             print("检测到 OpenCode 1.x，请改用 --client opencode1 并使用独立配置目录。", file=sys.stderr)
             return 2

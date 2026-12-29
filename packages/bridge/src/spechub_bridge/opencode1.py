@@ -28,11 +28,24 @@ def config_dir(override: str | None) -> Path:
 
 
 def detect_version() -> str | None:
+    exe = shutil.which("opencode")
+    if not exe:
+        return None
     try:
-        proc = subprocess.run(["opencode", "--version"], capture_output=True, text=True, timeout=5)
+        # A Windows launcher can leave its stdout handle open in a descendant.
+        # Wait for the launcher, not for EOF on a pipe inherited by that process.
+        with tempfile.TemporaryFile() as out:
+            proc = subprocess.run(
+                [exe, "--version"], stdin=subprocess.DEVNULL, stdout=out,
+                stderr=subprocess.DEVNULL, timeout=10,
+                env={**os.environ, "OPENCODE_DISABLE_AUTOUPDATE": "true",
+                     "OPENCODE_DISABLE_MODELS_FETCH": "true"},
+            )
+            out.seek(0)
+            version = out.read(4096).decode("utf-8", errors="replace")
     except (OSError, subprocess.SubprocessError):
         return None
-    match = re.search(r"\b(?:v)?(\d+\.\d+\.\d+)\b", proc.stdout)
+    match = re.search(r"\b(?:v)?(\d+\.\d+\.\d+)\b", version)
     return match[1] if proc.returncode == 0 and match else None
 
 
