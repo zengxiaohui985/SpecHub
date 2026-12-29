@@ -8,6 +8,7 @@ from pathlib import Path
 
 from pg_isolation import isolated_pg_server
 from spechub_bridge.config import LocalBridgeConfig
+from spechub_bridge.local_store import BridgeError
 from spechub_bridge.server import SpecHubBridgeRuntime
 from test_test_analysis import _init_git_repo, TONGBAN_PACK_DIR
 
@@ -18,6 +19,13 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
     monkeypatch.setenv("SPECHUB_CLIENT", "opencode1")
     repo = (tmp_path / "shanghai" if nested else tmp_path) / "sample"
     _init_git_repo(repo)
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+    git("checkout", "-q", "-b", "story_base")
+    (repo / "old.xml").write_text("<mapper>$" + "{old}</mapper>")
+    git("add", "old.xml")
+    git("commit", "-q", "-m", "fixture business baseline")
+    start = git("rev-parse", "HEAD")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -89,7 +97,10 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         first = ok(rt.spec_get_rules(run_token=token))
         planned = handoff["workspace"]["planned_branch"]
         assert planned.endswith("_隔离示例") and dev["planned_branch"] == planned
-        assert ok(rt.git_prepare_branch(run_token=token))["target_branch"] == planned
+        assert ok(rt.git_prepare_branch(run_token=token, base_ref="story_base"))["target_branch"] == planned
+        assert ok(rt.task_inspect(track_id=tid))["track"]["git_bases"] == {"sample": start}
+        git("branch", "-f", "story_base", "main")  # The moving name is no longer authoritative.
+        assert ok(rt.git_prepare_branch(run_token=token))["repos"][0]["base_commit"] == start
         java = repo / "src/BornService.java"
         java.write_text(java.read_text().replace("// old", "// updated"))
         dest = Path(dev["workspace_dir"], dev["receipt_rel_path"])
@@ -100,8 +111,27 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         assert submit(dev)["code"] == "RECEIPT_STALLED"
         second = ok(rt.spec_get_rules(run_token=token))
         assert second["rule_count"] > first["rule_count"]
+        # A stale finding must survive a rejected scan, then be resolved by a valid full scan.
+        sync_path = f"/api/v1/tracks/{tid}/lint-sync"
+        tree = ok(rt.git_review_snapshot(run_token=token))["code_tree_sha"]
+        old = dict(finding_fingerprint="a" * 64, pack_name="fixture", rule_code="HISTORIC", rule_title="old",
+                   severity="blocker", file_path="sample/old.xml", line_no=1, message="historic")
+        sync = dict(run_id=dev["run_id"], scanned_repos=["sample"], findings=[old], code_tree_sha=tree)
+        rt.api.request("POST", sync_path, json_body=sync, is_write=True)
+        wrong = {"sample": dict(tree["sample"], base_commit=git("rev-parse", "main"))}
+        with pytest.raises(BridgeError) as exc:
+            rt.api.request("POST", sync_path, json_body=dict(sync, findings=[], code_tree_sha=wrong), is_write=True)
+        assert exc.value.code == "GIT_BASE_MISMATCH"
+        git("branch", "-m", "other_branch")
+        assert rt.spec_lint_files(run_token=token)["code"] == "BRANCH_MISMATCH"
+        git("branch", "-m", planned)
+        assert ok(rt.task_inspect(track_id=tid))["open_lint_blockers"] == 1
         scan = ok(rt.spec_lint_files(run_token=token))
+        assert ok(rt.task_inspect(track_id=tid))["open_lint_blockers"] == 0
         assert not scan["reselect_required"]
+        snapshot = ok(rt.git_review_snapshot(run_token=token))
+        assert snapshot["snapshots"][0]["changed_files"] == ["src/BornService.java"]
+        assert snapshot["code_tree_sha"]["sample"]["base_commit"] == start
         ref = dict(repo="sample", file="src/BornService.java", line=3)
         completed = dict(implementation=[dict(ref, expected="拒绝", observed="仅脚本样本", verification="unverified")],
             spec_compliance=[dict(rule_code=code, status="compliant", evidence=[ref]) for code in scan["loaded_rule_codes"]])
@@ -117,6 +147,12 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         java.write_text(before + "// drift\n")
         assert rt.task_record(**args(dev))["code"] == "DEVELOPMENT_SNAPSHOT_STALE"
         java.write_text(before)
+        git("branch", "-m", "wrong_branch")
+        assert rt.task_record(**args(dev))["code"] == "BRANCH_MISMATCH"
+        git("branch", "-m", planned)
+        assert not rt.git_prepare_branch(run_token=token, base_ref="main")["ok"]
+        assert rt.task_record(**args(dev))["code"] == "BRANCH_PREPARE_FAILED"
+        ok(rt.git_prepare_branch(run_token=token))
         final = ok(rt.task_record(**args(dev)))
         assert final["next_stage"] == "REVIEW_RUNNING"
         cfg.specialist_pilots.append(pilot)
@@ -133,6 +169,10 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         ok(submit(review, **result, review_conclusion=report["review_conclusion"]))
         confirmed = ok(rt.task_record(**args(review)))
         assert confirmed["next_stage"] == "CODE_CONFIRMING"
+        git("branch", "-m", "wrong_branch")
+        assert rt.gate_request(track_id=tid, gate_type="confirm_code", expected_version=confirmed["version"],
+                               summary="mismatch", payload={})["code"] == "BRANCH_MISMATCH"
+        git("branch", "-m", planned)
         gate = ok(rt.gate_request(track_id=tid, gate_type="confirm_code", expected_version=confirmed["version"],
             summary="fixture", payload=dict(review_conclusion="评审通过", code_tree_sha=result["code_tree_sha"])))
         version = ok(rt.gate_confirm(gate_id=gate["gate_id"], decision="approve",
@@ -143,6 +183,8 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         assert handoff["delivery_context"]["matches_approval"]
         ok(submit(delivery, summary="仅供隔离验收"))
         version = ok(rt.task_record(**args(delivery)))["version"]
+        assert rt.gate_request(track_id=tid, gate_type="git_authorize", expected_version=version, summary="old",
+                               payload=dict(local_branch="stale"))["code"] == "BRANCH_MISMATCH"
         auth = ok(rt.gate_request(track_id=tid, gate_type="git_authorize", expected_version=version, summary="test",
                                 payload=dict(repos=["sample"], target_branch=planned)))
         ok(rt.gate_confirm(gate_id=auth["gate_id"], decision="defer", payload_sha256=auth["payload_sha256"]))

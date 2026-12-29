@@ -310,9 +310,13 @@ def prepare_clean_branches(
     store: LocalBridgeStore,
     extra_noise: list[str] | None = None,
     allow_rename: bool = False,
+    git_bases: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     branch_name = branch_name.strip()
-    if not branch_name or branch_name in _PROTECTED_BRANCHES:
+    explicit_base = (base_ref or "").strip() or None
+    if explicit_base and explicit_base.startswith("-"):
+        raise BridgeError("INVALID_BASE_REF", "基线引用不能以短横线开头。")
+    if not branch_name or branch_name.startswith("-") or branch_name in _PROTECTED_BRANCHES:
         raise BridgeError("INVALID_BRANCH_NAME", f"禁止直接使用保护分支作为开发分支: {branch_name}")
     if not change_repos:
         raise BridgeError("EMPTY_CHANGE_REPOS", "当前 Track 尚未确认可修改仓库范围 (change_repos)。")
@@ -330,12 +334,29 @@ def prepare_clean_branches(
     plan: list[dict[str, Any]] = []
     for r_name, r_path in zip(change_repos, repo_paths):
         cur_branch = _run_git(r_path, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
-        explicit_base = (base_ref or "").strip() or None
-        resolved_base = explicit_base or _default_base_ref(r_path)
+        pinned = _pinned_base(git_bases, r_name)
+        if pinned and explicit_base and explicit_base != pinned:
+            # A named ref may have moved. Never change the pinned revision.
+            _validate_branch_base(r_path, r_name, explicit_base, pinned, allow_ahead=True)
+        resolved_base = pinned or explicit_base or _default_base_ref(r_path)
+        if allow_rename and existing_target_branch and existing_target_branch != branch_name:
+            owner = store.get_repo_lock(r_path) or {}
+            if (owner.get("track_id") != track_id or existing_target_branch in _PROTECTED_BRANCHES
+                    or cur_branch not in {existing_target_branch, branch_name} or not pinned):
+                raise BridgeError("BRANCH_MISMATCH", f"{r_name} 改名须持有原任务锁、基线并位于原分支或规范分支。")
+            _validate_branch_base(r_path, r_name, "HEAD", pinned, allow_ahead=True)
+            other = branch_name if cur_branch == existing_target_branch else existing_target_branch
+            if _run_git(r_path, ["branch", "--list", other]).strip():
+                raise BridgeError("BRANCH_NAME_CONFLICT", f"{r_name} 新旧分支同时存在，禁止覆盖。")
+            if _has_origin(r_path) and _run_git(r_path, ["ls-remote", "--heads", "origin", branch_name]).strip():
+                raise BridgeError("REMOTE_BRANCH_EXISTS", f"{r_name} 远端已存在目标分支，禁止覆盖。")
+            plan.append(dict(repo=r_name, path=r_path, action="rename" if cur_branch != branch_name else "reuse",
+                             start_pt=pinned))
+            continue
 
         if cur_branch == branch_name and existing_target_branch == branch_name:
-            if explicit_base:
-                _validate_branch_base(r_path, r_name, "HEAD", explicit_base, allow_ahead=True)
+            if pinned or explicit_base:
+                _validate_branch_base(r_path, r_name, "HEAD", resolved_base, allow_ahead=True)
             plan.append({"repo": r_name, "path": r_path, "action": "reuse", "start_pt": resolved_base})
             continue
 
@@ -354,7 +375,7 @@ def prepare_clean_branches(
 
         local_branches = [b.strip() for b in _run_git(r_path, ["branch", "--format=%(refname:short)"]).splitlines()]
         if branch_name in local_branches:
-            check_base = explicit_base or resolved_base
+            check_base = resolved_base
             if check_base:
                 _validate_branch_base(
                     r_path,
@@ -379,8 +400,14 @@ def prepare_clean_branches(
                 warn = f"仓库 {r_name} 未找到 origin/master、origin/main、master 或 main，已回退从 HEAD 切分支。"
             plan.append({"repo": r_name, "path": r_path, "action": "create", "start_pt": start_pt, "warning": warn})
 
+    for item in plan:
+        if item["action"] == "create" or (existing_target_branch and not git_bases and explicit_base):
+            item["start_sha"] = _run_git(item["path"], ["rev-parse", "--verify",
+                "--end-of-options", item["start_pt"] + "^{commit}"]).strip()
     # 2. Only acquire/update local lock once every repo passed pre-flight checks
-    newly_locked = set(store.acquire_repo_locks(repo_paths, story_key, track_id, branch_name))
+    renaming = allow_rename and existing_target_branch and existing_target_branch != branch_name
+    lock_branch = existing_target_branch if renaming else branch_name
+    newly_locked = set(store.acquire_repo_locks(repo_paths, story_key, track_id, lock_branch))
 
     results = []
     warnings: list[str] = []
@@ -392,8 +419,12 @@ def prepare_clean_branches(
             action = item["action"]
             norm_path = str(r_path.resolve())
             if action != "reuse":
-                command = (["checkout", branch_name] if action == "checkout"
-                           else ["checkout", "-b", branch_name, item["start_pt"]])
+                if action == "rename":
+                    command = ["branch", "-m", existing_target_branch, branch_name]
+                elif action == "checkout":
+                    command = ["checkout", branch_name]
+                else:
+                    command = ["checkout", "-b", branch_name, item["start_sha"]]
                 try:
                     _run_git(r_path, command)
                 except BridgeError as exc:
@@ -404,7 +435,12 @@ def prepare_clean_branches(
                         exc.details["lock_retained"] = True
                     raise
             completed_paths.add(norm_path)
-            base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
+            if _run_git(r_path, ["branch", "--show-current"]).strip() != branch_name:
+                raise BridgeError("BRANCH_MISMATCH", f"{r_name} 分支准备后核验失败。")
+            if renaming:
+                store.acquire_repo_locks([r_path], story_key, track_id, branch_name)
+            base_commit = (git_bases or {}).get(r_name) or item.get("start_sha") or _run_git(
+                r_path, ["rev-parse", "HEAD"]).strip()
             if item.get("warning"):
                 warnings.append(item["warning"])
             results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit,
@@ -425,11 +461,21 @@ def prepare_clean_branches(
 _MAX_UNTRACKED_TEXT_BYTES = 256 * 1024
 
 
+def _pinned_base(bases: dict[str, str] | None, repo: str) -> str | None:
+    if bases is None:
+        return None
+    sha = bases.get(repo)
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha):
+        raise BridgeError("GIT_BASE_MISSING", f"{repo} 缺少锁定的完整基线，禁止回退到默认分支。")
+    return sha
+
+
 def build_review_snapshot(
     *,
     repos: list[str],
     code_roots: list[str],
     base_branch_hint: str = "HEAD",
+    git_bases: dict[str, str] | None = None,
     extra_noise: list[str] | None = None,
     include_untracked_texts: bool = False,
 ) -> dict[str, Any]:
@@ -440,7 +486,11 @@ def build_review_snapshot(
     for r_name in repos:
         r_path, _ = resolve_repo_path(r_name, code_roots)
         branch = _run_git(r_path, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
-        merge_base = _resolve_merge_base(r_path, base_branch_hint)
+        merge_base = _pinned_base(git_bases, r_name)
+        if merge_base:
+            _validate_branch_base(r_path, r_name, "HEAD", merge_base, allow_ahead=True)
+        else:
+            merge_base = _resolve_merge_base(r_path, base_branch_hint)
 
         raw_diff = _run_git(r_path, ["diff", "--unified=3", merge_base])
         diff_committed_and_work = _filter_unified_diff(raw_diff, extra_noise)
@@ -526,6 +576,7 @@ def commit_and_push_repos(
     track_id: str,
     store: LocalBridgeStore,
     push_remote: bool = True,
+    git_bases: dict[str, str] | None = None,
     extra_noise: list[str] | None = None,
 ) -> dict[str, Any]:
     if not expected_branch or expected_branch in _PROTECTED_BRANCHES:
@@ -534,7 +585,7 @@ def commit_and_push_repos(
         raise BridgeError("CODE_TREE_MISSING", "缺少确认点③锁定的 code_tree_sha 代码指纹，拒绝提交。")
 
     # Phase 1: Preflight ALL repos BEFORE writing any commit or push (all-or-nothing!)
-    live_snap = build_review_snapshot(repos=change_repos, code_roots=code_roots, extra_noise=extra_noise)
+    live_snap = build_review_snapshot(repos=change_repos, code_roots=code_roots, extra_noise=extra_noise, git_bases=git_bases)
     snap_by_repo = {s["repo"]: s for s in live_snap["snapshots"]}
     preflight: list[dict[str, Any]] = []
 
@@ -548,6 +599,8 @@ def commit_and_push_repos(
             raise BridgeError("BRANCH_MISMATCH", f"仓库 {r_name} 当前分支 ({cur_branch}) 与授权分支 ({expected_branch}) 不一致。")
 
         expected_info = approved_code_tree_sha.get(r_name) or {}
+        if git_bases is not None and expected_info.get("base_commit") != _pinned_base(git_bases, r_name):
+            raise BridgeError("GIT_BASE_MISMATCH", f"{r_name} 授权与锁定基线不一致。")
         expected_sha = str(expected_info.get("diff_sha256") or "")
         actual_info = live_snap["code_tree_sha"].get(r_name) or {}
         dirty_lines = _porcelain_dirty_lines(r_path, extra_noise)

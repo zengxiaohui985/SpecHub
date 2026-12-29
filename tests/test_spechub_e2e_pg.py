@@ -572,7 +572,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     g3_tweak = rt.gate_confirm(
         gate_id=g3["data"]["gate_id"],
         decision="tweak",
-        payload_sha256=snap_rev["data"]["aggregate_code_sha256"],
+        payload_sha256=g3["data"]["payload_sha256"],
         comment="微调返回前缀文案", options={"choice_index": 3, "choice_label": "不能信任的标签"},
     )
     assert g3_tweak["data"]["payload"]["confirmed_options"]["choice_label"] == "只做微调"
@@ -616,7 +616,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
         payload={"review_conclusion": "评审通过", "code_tree_sha": new_code_tree},
         payload_sha256=agg_hex,
     )
-    g3_app = rt.gate_confirm(gate_id=g3_final["data"]["gate_id"], decision="approve", payload_sha256=agg_hex)
+    g3_app = rt.gate_confirm(gate_id=g3_final["data"]["gate_id"], decision="approve", payload_sha256=g3_final["data"]["payload_sha256"])
     assert g3_app["ok"] and g3_app["data"]["next_stage"] == "DELIVERY_RUNNING"
     ver = g3_app["data"]["track_version"]
 

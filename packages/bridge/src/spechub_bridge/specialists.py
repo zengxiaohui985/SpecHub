@@ -77,7 +77,7 @@ def preflight(cfg, manager, ctx, obj, guard, store):
     if obj.get("execution_id") != ctx["execution_id"]:
         errors.append(dict(field="execution_id", reason="缺少本轮执行标识"))
     if role == "development":
-        snap = build_review_snapshot(repos=repos, code_roots=cfg.code_roots, extra_noise=cfg.extra_noise_patterns,
+        snap = build_review_snapshot(repos=repos, git_bases=ctx.get("git_bases"), code_roots=cfg.code_roots, extra_noise=cfg.extra_noise_patterns,
                                      include_untracked_texts=True)
         tree = snap["code_tree_sha"]
         for row in snap["snapshots"]:

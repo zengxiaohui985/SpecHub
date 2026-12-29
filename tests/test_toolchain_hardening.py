@@ -1091,3 +1091,49 @@ def test_codex_review_batch1_p0_and_p1_fixes(tmp_path: Path, monkeypatch: pytest
         with bstore._connect() as conn:
             rw = conn.execute("SELECT status FROM receipt_watches WHERE execution_id = ?", (d_o3["execution_id"],)).fetchone()
             assert rw is not None and rw["status"] == "failed"
+
+
+def test_bound_rename_preserves_dirty_files_and_requires_unique_branch(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sha = _init_temp_repo(repo)
+    store = LocalBridgeStore(tmp_path / "bridge.db")
+    _git(repo, "checkout", "-b", "legacy")
+    new = "story_123_申请"
+    args = dict(change_repos=["repo"], code_roots=[str(tmp_path)], branch_name=new, base_ref=None,
+                story_key="SH-123", track_id="t", existing_target_branch="legacy", store=store,
+                git_bases={"repo": sha}, allow_rename=True)
+    with pytest.raises(BridgeError) as missing:
+        prepare_clean_branches(**args)
+    assert missing.value.code == "BRANCH_MISMATCH"
+    store.acquire_repo_locks([repo], "SH-123", "t", "legacy")
+    (repo / "App.java").write_text("changed")
+    (repo / "new.xml").write_text("new")
+    _git(repo, "branch", new)
+    with pytest.raises(BridgeError) as conflict:
+        prepare_clean_branches(**args)
+    assert conflict.value.code == "BRANCH_NAME_CONFLICT"
+    assert store.get_repo_lock(repo)["branch_name"] == "legacy"
+    _git(repo, "branch", "-m", new, "other")
+    for _ in range(2):  # retry if the server response was lost after the rename
+        result = prepare_clean_branches(**args)
+        assert result["repos"][0]["base_commit"] == sha == _git(repo, "rev-parse", "HEAD")
+        assert _git(repo, "branch", "--show-current") == new == store.get_repo_lock(repo)["branch_name"]
+        assert (repo / "App.java").read_text() == "changed"
+        assert (repo / "new.xml").read_text() == "new"
+
+
+def test_legacy_binding_recovers_original_base_not_head(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sha = _init_temp_repo(repo)
+    _git(repo, "checkout", "-b", "feature")
+    _git(repo, "commit", "--allow-empty", "-m", "ahead")
+    result = prepare_clean_branches(change_repos=["repo"], code_roots=[str(tmp_path)], branch_name="feature",
+        base_ref=sha, story_key="SH-123", track_id="t", existing_target_branch="feature",
+        store=LocalBridgeStore(tmp_path / "bridge.db"))
+    assert result["repos"][0]["base_commit"] == sha
+    later = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "master")
+    for bases, code in [({}, "GIT_BASE_MISSING"), ({"repo": later}, "BRANCH_BASE_MISMATCH")]:
+        with pytest.raises(BridgeError) as exc:
+            build_review_snapshot(repos=["repo"], code_roots=[str(tmp_path)], git_bases=bases)
+        assert exc.value.code == code

@@ -165,6 +165,7 @@ class SpecAckReq(StrictModel):
 
 
 class RecordRunReq(StrictModel):
+    repo_branches: dict[str, str] = Field(default_factory=dict)
     run_id: str
     execution_id: str
     expected_version: int
@@ -195,6 +196,9 @@ class UserEventReq(StrictModel):
 
 
 class GitMetaPatchReq(StrictModel):
+    git_bases: dict[str, str] | None = None
+    previous_branch: str | None = None
+    run_id: str | None = None
     target_branch: str | None = None
     code_tree_sha: dict[str, Any] | None = None
     mr_links: list[dict[str, Any]] | None = None

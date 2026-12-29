@@ -340,7 +340,10 @@ class PackManager:
         code_tree_sha: dict[str, Any] | None = None
 
         if repos:
-            snap = build_review_snapshot(repos=repos, code_roots=code_roots, extra_noise=extra_noise)
+            snap = build_review_snapshot(repos=repos, git_bases=run_context.get("git_bases"), code_roots=code_roots, extra_noise=extra_noise)
+            target = run_context.get("target_branch")
+            if target and any(row["branch"] != target for row in snap["snapshots"]):
+                raise BridgeError("BRANCH_MISMATCH", "当前仓库分支与任务不符，禁止覆盖扫描结果。")
             code_tree_sha = snap["code_tree_sha"]
             for repo_snap in snap["snapshots"]:
                 r_name = repo_snap["repo"]

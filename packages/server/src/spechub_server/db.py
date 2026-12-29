@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -43,6 +44,12 @@ async def init_db(engine: AsyncEngine | None = None) -> None:
     eng = engine or get_engine()
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # create_all does not extend existing installations. Old tracks remain unpinned.
+        columns = await conn.run_sync(lambda c: {row["name"] for row in inspect(c).get_columns("tracks")})
+        if "git_bases" not in columns:
+            ddl = ("ALTER TABLE tracks ADD COLUMN IF NOT EXISTS git_bases JSONB"
+                   if conn.dialect.name == "postgresql" else "ALTER TABLE tracks ADD COLUMN git_bases JSON")
+            await conn.execute(text(ddl))
     # Seed default root org, 4 built-in roles (系统管理员/总监/组长/组员), and default `admin` account
     from spechub_server.auth import ensure_seed_data
 

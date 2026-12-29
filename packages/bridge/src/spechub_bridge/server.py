@@ -120,6 +120,15 @@ def _error_site(exc: Exception) -> str:
     return f"{type(exc).__name__}@{Path(frame.filename).name}:{frame.lineno}"
 
 
+def _verified_branches(track, snapshot):
+    branches = {row["repo"]: row["branch"] for row in snapshot["snapshots"]}
+    expected = track.get("target_branch")
+    if expected and branches != {repo: expected for repo in track["change_repos"]}:
+        raise BridgeError("BRANCH_MISMATCH", "本地分支与任务绑定不一致，禁止记账或申请确认，请先同步分支。",
+                          details={"expected": expected, "actual": branches})
+    return branches
+
+
 class SpecHubBridgeRuntime:
     """Core runtime backing all 23 MCP tools (directly testable in Python as well as over stdio JSON-RPC)."""
 
@@ -227,6 +236,7 @@ class SpecHubBridgeRuntime:
         stack_profile: str,
         role: str,
         change_repos: list[str],
+        git_bases: dict[str, str] | None = None,
         manager: PackManager | None = None,
         snap: dict[str, Any] | None = None,
         extra_files: list[str] | None = None,
@@ -238,6 +248,7 @@ class SpecHubBridgeRuntime:
         eff_snap = snap
         if eff_snap is None and change_repos and self.cfg.code_roots:
             eff_snap = build_review_snapshot(
+                git_bases=git_bases,
                 repos=change_repos,
                 code_roots=self.cfg.code_roots,
                 extra_noise=self.cfg.extra_noise_patterns,
@@ -274,6 +285,7 @@ class SpecHubBridgeRuntime:
         stack_profile: str,
         change_repos: list[str],
         execution_id: str | None = None,
+        git_bases: dict[str, str] | None = None,
     ) -> tuple[str | None, str]:
         """Compute live `rules_sha256` for Gate #3 / task_record drift detection without ever faking verification."""
         if not self.cfg.pack_paths:
@@ -296,6 +308,7 @@ class SpecHubBridgeRuntime:
             return None, "unknown"
         try:
             live = self._compute_live_test_rules(
+                git_bases=git_bases,
                 manager=self.pack_mgr.bind(change_repos, self.cfg.code_roots) if bound_projects else self.pack_mgr,
                 stack_profile=stack_profile,
                 role="test-analysis",
@@ -760,6 +773,7 @@ class SpecHubBridgeRuntime:
                 usage.pop("_resolved_duration_ms", None)
 
             # Gather actual changed files & local risk signals when recording development / code-review / test-analysis
+            repo_branches = {}
             payload_json = dict(result_json or {})
             file_index = {}
             changed_files: list[str] | None = None
@@ -787,11 +801,14 @@ class SpecHubBridgeRuntime:
             if outcome == "succeeded" and change_repos and self.cfg.code_roots:
                 try:
                     snap = build_review_snapshot(
+                        git_bases=tr_info.get("git_bases"),
                         repos=change_repos,
                         code_roots=self.cfg.code_roots,
                         extra_noise=self.cfg.extra_noise_patterns,
                         include_untracked_texts=(active_role in ("code-review", "development", "test-analysis")),
                     )
+                    if active_role in ("development", "code-review", "test-analysis", "delivery"):
+                        repo_branches = _verified_branches(tr_info, snap)
                     flat_files: list[str] = []
                     for rs in snap["snapshots"]:
                         flat_files.extend(rs["changed_files"])
@@ -853,6 +870,7 @@ class SpecHubBridgeRuntime:
                     if active_role in ("code-review", "development"):
                         test_signals = classify_snapshot_risk_signals(snap)
                         current_rules_sha, rules_check_status = self._probe_current_rules_for_track(
+                            git_bases=tr_info.get("git_bases"),
                             story_key=str(st_info.get("story_key") or ""),
                             track_key=str(tr_info.get("track_key") or ""),
                             stack_profile=str(tr_info.get("stack_profile") or ""),
@@ -861,7 +879,7 @@ class SpecHubBridgeRuntime:
                     if active_role == "development" or (not protected and "code_tree_sha" not in payload_json):
                         payload_json = {**payload_json, "code_tree_sha": snap["code_tree_sha"]}
                 except BridgeError as exc:
-                    if protected or active_role in ("test-analysis", "code-review") or exc.code in ("TEST_SNAPSHOT_STALE", "TEST_RULES_STALE"):
+                    if protected or active_role in ("test-analysis", "code-review", "development", "delivery") or exc.code in ("TEST_SNAPSHOT_STALE", "TEST_RULES_STALE"):
                         raise
                     pass
             elif outcome == "succeeded" and active_role == "test-analysis" and not change_repos:
@@ -885,6 +903,7 @@ class SpecHubBridgeRuntime:
                     "result_json": payload_json,
                     "changed_files": changed_files,
                     "file_index": file_index,
+                    **({"repo_branches": repo_branches} if repo_branches else {}),
                     "evidence_probes": check_evidence(payload_json, self.cfg.code_roots, change_repos)
                         if outcome == "succeeded" and (active_role in ("development", "code-review")
                             or (active_role == "design" and frozen_contract.get("knowledge")))
@@ -964,24 +983,38 @@ class SpecHubBridgeRuntime:
             if gate_type in ("confirm_code", "git_authorize") and self.cfg.code_roots:
                 try:
                     tr_info_prefetched = self._track_info(track_id, timeout=4.0)
-                    ch_repos = (tr_info_prefetched.get("track") or {}).get("change_repos") or []
+                    track = tr_info_prefetched.get("track") or {}
+                    ch_repos = track.get("change_repos") or []
                     if ch_repos:
                         live_snap = build_review_snapshot(
+                            git_bases=track.get("git_bases"),
                             repos=ch_repos,
                             code_roots=self.cfg.code_roots,
                             extra_noise=self.cfg.extra_noise_patterns,
                         )
+                        branches = _verified_branches(track, live_snap)
+                        if track.get("target_branch"):
+                            for field in ("target_branch", "local_branch", "server_target_branch"):
+                                if effective_payload.get(field) and effective_payload[field] != track["target_branch"]:
+                                    raise BridgeError("BRANCH_MISMATCH", "确认内容含旧分支，请重新核对。")
+                            effective_payload.update(repo_branches=branches, target_branch=track["target_branch"])
+                            injected_sha = True
                         if gate_type == "git_authorize":
                             locked_sha = (tr_info_prefetched.get("track") or {}).get("code_tree_sha") or {}
                             if isinstance(locked_sha, dict) and locked_sha:
                                 for rn, exp in locked_sha.items():
                                     act = live_snap["code_tree_sha"].get(rn) or {}
-                                    if exp.get("diff_sha256") and act.get("diff_sha256") != exp.get("diff_sha256"):
+                                    if exp != act:
                                         raise BridgeError(
                                             "CODE_TREE_MISMATCH",
                                             f"仓库 {rn} 的本地代码指纹在确认点③之后发生变化（期望 {str(exp.get('diff_sha256'))[:10]}，实际 {str(act.get('diff_sha256'))[:10]}），请退回重新确认代码！",
                                             details={"repo": rn, "expected": exp, "actual": act},
                                         )
+                        if track.get("git_bases") and track.get("target_branch"):
+                            with track_operation(self.store, track_id):
+                                paths = [resolve_repo_path(name, self.cfg.code_roots)[0] for name in ch_repos]
+                                self.store.acquire_repo_locks(paths, tr_info_prefetched["story"]["story_key"],
+                                                              track_id, track["target_branch"])
                         if effective_payload.get("code_tree_sha") != live_snap["code_tree_sha"]:
                             effective_payload["code_tree_sha"] = live_snap["code_tree_sha"]
                             injected_sha = True
@@ -1019,6 +1052,7 @@ class SpecHubBridgeRuntime:
                     stack_profile=str(tk_meta.get("stack_profile") or ""),
                     change_repos=list(tk_meta.get("change_repos") or []),
                     execution_id=ta_meta.get("execution_id"),
+                    git_bases=tk_meta.get("git_bases"),
                 )
 
             data = self.api.request(
@@ -1260,6 +1294,7 @@ class SpecHubBridgeRuntime:
                         )
                     try:
                         snap = build_review_snapshot(
+                            git_bases=ctx.get("git_bases"),
                             repos=change_repos,
                             code_roots=self.cfg.code_roots,
                             extra_noise=self.cfg.extra_noise_patterns,
@@ -1353,6 +1388,7 @@ class SpecHubBridgeRuntime:
             if change_repos and self.cfg.code_roots and ctx["role"] in ("code-review", "development"):
                 try:
                     snap = build_review_snapshot(
+                        git_bases=ctx.get("git_bases"),
                         repos=change_repos,
                         code_roots=self.cfg.code_roots,
                         extra_noise=self.cfg.extra_noise_patterns,
@@ -1522,10 +1558,13 @@ class SpecHubBridgeRuntime:
                 current = self._verify_worker_token(run_token, "git_prepare_branch")
                 if current["change_repos"] != ctx["change_repos"]:
                     raise BridgeError("REPO_SCOPE_CHANGED", "可修改仓库已变更，请重新核对范围。")
-                # Legacy clients may still send a model-authored slug or allow_rename.
-                # Neither can override the authoritative story or an existing binding.
                 bound = current.get("target_branch")
-                target = bound or development_branch(self._track_info(ctx["track_id"])["story"])
+                bases = current.get("git_bases")
+                if bound and not bases and not base_ref:
+                    raise BridgeError("GIT_BASE_MISSING", "旧任务未锁定基线，请核实并传入原始基准提交 SHA。")
+                target = bound
+                if not bound or allow_rename:
+                    target = development_branch(self._track_info(ctx["track_id"])["story"])
                 res = prepare_clean_branches(
                     change_repos=ctx["change_repos"],
                     code_roots=self.cfg.code_roots,
@@ -1533,14 +1572,16 @@ class SpecHubBridgeRuntime:
                     base_ref=base_ref,
                     story_key=ctx["story_key"],
                     track_id=ctx["track_id"],
-                    existing_target_branch=bound,
+                    existing_target_branch=bound, git_bases=bases, allow_rename=allow_rename,
                     store=self.store,
                     extra_noise=self.cfg.extra_noise_patterns,
                 )
                 self.api.request(
                     "PATCH",
                     f"/api/v1/tracks/{ctx['track_id']}/git-meta",
-                    json_body={"target_branch": res["target_branch"]},
+                    json_body={"target_branch": res["target_branch"], "previous_branch": bound,
+                               "run_id": current["run_id"],
+                               "git_bases": {r["repo"]: r["base_commit"] for r in res["repos"]}},
                     is_write=True,
                 )
             return ctx["role"], ctx["track_id"], ctx["run_id"], res
@@ -1575,6 +1616,7 @@ class SpecHubBridgeRuntime:
                 raise BridgeError("REPO_FORBIDDEN", "只能读取本轨道的授权变更仓库。")
             targets = repos or allowed_repos
             res = build_review_snapshot(
+                git_bases=ctx.get("git_bases"),
                 repos=targets,
                 code_roots=self.cfg.code_roots,
                 extra_noise=self.cfg.extra_noise_patterns,
@@ -1605,6 +1647,7 @@ class SpecHubBridgeRuntime:
                         res
                         if set(full_repos) == set(targets)
                         else build_review_snapshot(
+                            git_bases=ctx.get("git_bases"),
                             repos=full_repos,
                             code_roots=self.cfg.code_roots,
                             extra_noise=self.cfg.extra_noise_patterns,
@@ -1613,6 +1656,7 @@ class SpecHubBridgeRuntime:
                     )
                     if full_snap is res:
                         meta_snap = build_review_snapshot(
+                            git_bases=ctx.get("git_bases"),
                             repos=full_repos,
                             code_roots=self.cfg.code_roots,
                             extra_noise=self.cfg.extra_noise_patterns,
@@ -1701,12 +1745,15 @@ class SpecHubBridgeRuntime:
                         or current["story"]["status"] == "cancelled"
                         or latest.get("gate_id") != gate_id or latest.get("status") != "approved"):
                     raise BridgeError("GATE_NOT_APPROVED", "原任务已失效或当前授权已变化，禁止提交。")
-                gate_sha = (gate_data.get("payload") or {}).get("code_tree_sha")
+                payload = gate_data.get("payload") or {}
+                if tr.get("git_bases") and payload.get("target_branch") != tr.get("target_branch"):
+                    raise BridgeError("BRANCH_MISMATCH", "提交授权未绑定当前分支，请重新发起确认点④。")
+                gate_sha = payload.get("code_tree_sha")
                 approved_sha = gate_sha if isinstance(gate_sha, dict) and gate_sha else (tr["code_tree_sha"] or {})
                 res = commit_and_push_repos(
                     change_repos=tr["change_repos"],
                     code_roots=self.cfg.code_roots,
-                    expected_branch=tr["target_branch"] or "",
+                    expected_branch=tr["target_branch"] or "", git_bases=tr.get("git_bases"),
                     approved_code_tree_sha=approved_sha,
                     commit_message=commit_message,
                     track_id=t_id,
@@ -2166,6 +2213,7 @@ class SpecHubBridgeRuntime:
             code_tree_sha: dict[str, Any] = {}
             if change_repos and self.cfg.code_roots:
                 live_snap = build_review_snapshot(
+                    git_bases=ctx.get("git_bases"),
                     repos=change_repos,
                     code_roots=self.cfg.code_roots,
                     extra_noise=self.cfg.extra_noise_patterns,
@@ -2638,7 +2686,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         ack_spec_bundle_id: str | None = None,
         allow_rename: bool = False,
     ) -> str:
-        """准备并锁定改动仓库。仅传已确认的 base_ref，自动按 story_编号_原始标题建分支或复用绑定。旧参数 branch_name、allow_rename 无效。"""
+        """准备并锁定改动仓库。仅传已确认的 base_ref，自动按 story_编号_原始标题建分支或复用绑定。忽略 branch_name。仅用户要求改名时传 allow_rename=true，保留原基线并改为规范名。"""
         return _wrap(
             rt.git_prepare_branch(
                 run_token=run_token,

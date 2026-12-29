@@ -239,6 +239,7 @@ class Track(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     change_repos: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
     reference_repos: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
+    git_bases: Mapped[dict[str, str] | None] = mapped_column(JSONType, nullable=True)
     target_branch: Mapped[str | None] = mapped_column(String(128), nullable=True)
     design_snapshot_sha: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
     code_tree_sha: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)

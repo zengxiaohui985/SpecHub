@@ -46,7 +46,7 @@ async def build_handoff(db, story, track, role, execution_id):
                 req_snapshot_sha=story.req_snapshot_sha, design_snapshot_sha=track.design_snapshot_sha,
                 contract_version=story.api_contract_version, spec_profile=track.stack_profile,
                 workspace=dict(allowed_repos=track.change_repos, reference_repos=track.reference_repos,
-                               branch=track.target_branch, start_snapshot=snapshot),
+                               branch=track.target_branch, git_bases=track.git_bases, start_snapshot=snapshot),
                 artifacts=[], decisions=[], sources={})
     gates = await db.scalars(select(Gate).where(
         Gate.track_id == track.id, Gate.decision.is_not(None), Gate.status != "expired"

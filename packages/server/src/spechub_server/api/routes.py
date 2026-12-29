@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -1660,6 +1661,7 @@ async def _serialize_track_inspection(db: AsyncSession, story: Story, track: Tra
             "change_repos": track.change_repos,
             "reference_repos": track.reference_repos,
             "target_branch": track.target_branch,
+            "git_bases": track.git_bases,
             "design_snapshot_sha": track.design_snapshot_sha,
             "code_tree_sha": track.code_tree_sha,
             "synced_contract_version": track.synced_contract_version,
@@ -2253,6 +2255,7 @@ async def verify_run_token(
             "change_repos": track.change_repos,
             "reference_repos": track.reference_repos,
             "target_branch": track.target_branch,
+            "git_bases": track.git_bases,
             "code_tree_sha": track.code_tree_sha,
         },
     }
@@ -2378,6 +2381,10 @@ async def sync_lint_findings(
             return True
         return any(fp_norm.startswith(f"{rn}/") for rn in scanned_repos)
 
+    if req.scan_status == "ok" and scanned_repos and run.role != "design" and track.git_bases:
+        _check_git_evidence(track, {"code_tree_sha": req.code_tree_sha}, branch=False)
+        if set(req.code_tree_sha or {}) != set(scanned_repos):
+            raise DomainError("GIT_BASE_MISMATCH", "扫描范围与仓库快照不一致。", status_code=409)
     # 1. ONLY close missing open findings when scan actually succeeded AND the finding belongs to scanned scope!
     if req.scan_status == "ok":
         for fp, row in by_fp.items():
@@ -2595,6 +2602,14 @@ async def record_run(
                 or handoff["contract_version"] != story.api_contract_version):
             raise DomainError("HANDOFF_STALE", "交接后需求、设计或契约已变化，请重新核对。", status_code=409)
 
+    if req.outcome == "succeeded" and run.role in ("development", "code-review", "test-analysis", "delivery"):
+        if run.role == "development":
+            last_gp = await db.scalar(select(ToolCall).where(
+                ToolCall.run_id == run.id, ToolCall.tool_name == "git_prepare_branch"
+            ).order_by(ToolCall.created_at.desc(), ToolCall.id.desc()).limit(1))
+            if last_gp and last_gp.status != "ok":
+                raise DomainError("BRANCH_PREPARE_FAILED", "本轮最后一次分支准备失败，须先成功重试。", status_code=409)
+        _check_git_evidence(track, dict(req.result_json or {}, repo_branches=req.repo_branches))
     await specialists.check_record(db, track, run, req, handoff)
 
     # Record authoritative finish time first so single-run duration uses server wall-clock
@@ -2882,25 +2897,6 @@ async def record_run(
         track.synced_contract_version = int(req.result_json["synced_contract_version"])
 
     dev_warnings: list[str] = []
-    if run.role == "development":
-        last_gp = (
-            await db.execute(
-                select(ToolCall)
-                .where(ToolCall.run_id == run.id, ToolCall.tool_name == "git_prepare_branch")
-                .order_by(ToolCall.created_at.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if (
-            last_gp is not None
-            and last_gp.status != "ok"
-            and not str((req.result_json or {}).get("branch_prepare_skipped_reason") or "").strip()
-        ):
-            dev_warnings.append(
-                f"本轮最后一次 git_prepare_branch 失败 ({last_gp.error_code or last_gp.status}) 且无后续成功记录；"
-                "若为微调复用当前工作区改动，请忽略或在回执中注明 branch_prepare_skipped_reason。"
-            )
-
     test_decision_dict: dict[str, Any] | None = None
     test_decision_depth: str | None = None
     if (prev_stage, run.role) in (("REVIEW_RUNNING", "code-review"), ("TWEAK_RUNNING", "development")):
@@ -3066,9 +3062,7 @@ async def patch_git_meta(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    track = (await db.execute(select(Track).where(Track.id == _uuid(track_id, "track_id")))).scalar_one_or_none()
-    if not track:
-        raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
+    story, track = await _lock_story_and_track(db, track_id)
     await _ensure_can_mutate_track(db, user, track)
     if req.expected_version is not None:
         _check_cas(track, req.expected_version)
@@ -3078,8 +3072,26 @@ async def patch_git_meta(
             "禁止通过 PATCH /git-meta 直接改写 code_tree_sha（仅允许通过开发记账或确认点③快照锁定）。",
             status_code=403,
         )
-    if req.target_branch is not None:
-        track.target_branch = req.target_branch
+    if req.target_branch is not None or req.git_bases is not None:
+        run = await db.get(Run, _uuid(req.run_id, "run_id")) if req.run_id else None
+        if (not run or run.track_id != track.id or run.status != "in_flight" or run.role != "development"
+                or track.status != "active" or story.status == "cancelled"):
+            raise DomainError("BRANCH_RUN_REQUIRED", "仅在途开发轮次可绑定分支，请更新 Bridge。", status_code=409)
+        if not req.target_branch or len(req.target_branch) > 128 or req.target_branch in {"master","main","release","prod","production"}:
+            raise DomainError("INVALID_BRANCH_NAME", "开发分支名无效。")
+        if track.target_branch not in (req.previous_branch, req.target_branch):
+            raise DomainError("BRANCH_MISMATCH", "分支绑定已变更，请重新核实。", status_code=409)
+        bases = req.git_bases or {}
+        if (not bases or set(bases) != set(track.change_repos or [])
+                or any(not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha) for sha in bases.values())
+                or (track.git_bases and track.git_bases != bases)):
+            raise DomainError("GIT_BASE_MISMATCH", "仓库基线不完整或与首次绑定不一致。", status_code=409)
+        if track.target_branch != req.target_branch or not track.git_bases:
+            await append_event(db, story_id=story.id, track_id=track.id, event_type="git_binding_changed",
+                               actor=str(user.id), payload=dict(previous_branch=track.target_branch,
+                               target_branch=req.target_branch, git_bases=bases, run_id=req.run_id))
+            track.target_branch = req.target_branch
+            track.git_bases = bases
     if req.mr_links is not None:
         track.mr_links = req.mr_links
     await db.commit()
@@ -3302,6 +3314,24 @@ async def handle_user_event(
 # ==================== CONFIRMATION GATES ====================
 
 
+def _check_git_evidence(track: Track, evidence: dict, *, branch: bool = True, authorize: bool = False) -> None:
+    target = track.target_branch
+    if branch and target:
+        if any(evidence.get(k) and evidence[k] != target for k in ("local_branch", "server_target_branch", "target_branch")):
+            raise DomainError("BRANCH_MISMATCH", "分支与当前绑定不一致，请先核实并同步。", status_code=409)
+        if track.git_bases and evidence.get("repo_branches") != {r: target for r in track.change_repos}:
+            raise DomainError("BRANCH_MISMATCH", "缺少真实分支证明或分支已变化，请更新 Bridge 并重新核验。", status_code=409)
+    if track.git_bases:
+        tree = evidence.get("code_tree_sha") or {}
+        if authorize and tree != track.code_tree_sha:
+            raise DomainError("CODE_TREE_MISMATCH", "代码指纹与确认点③不一致，请重新确认代码。", status_code=409)
+        if (not isinstance(tree, dict) or not tree or any(
+                not isinstance(info, dict) or repo not in track.git_bases or
+                info.get("base_commit") != track.git_bases[repo] for repo, info in tree.items())
+                or (branch and set(tree) != set(track.change_repos))):
+            raise DomainError("GIT_BASE_MISMATCH", "代码快照与锁定基线不一致，请按原基线重新取证。", status_code=409)
+
+
 def _require_complete_code_tree_sha(change_repos: list[str], payload: dict[str, Any]) -> None:
     """Enforce O4: confirm_code & git_authorize MUST carry non-empty code_tree_sha covering every change_repo."""
     repos = [r for r in (change_repos or []) if str(r).strip()]
@@ -3401,6 +3431,7 @@ async def request_gate(
         enriched_payload.pop(name, None)
     if req.gate_type in ("confirm_code", "git_authorize"):
         _require_complete_code_tree_sha(track.change_repos or [], enriched_payload)
+        _check_git_evidence(track, enriched_payload, authorize=req.gate_type == "git_authorize")
 
     # Expire any prior pending gate on this track
     expired_gids: list[str] = []
@@ -3674,6 +3705,7 @@ async def confirm_gate(
             )
     if gate.gate_type in ("confirm_code", "git_authorize") and req.decision == "approve":
         _require_complete_code_tree_sha(track.change_repos or [], gate.payload or {})
+        _check_git_evidence(track, gate.payload or {}, authorize=gate.gate_type == "git_authorize")
     review_passed = (
         await _compute_confirm_code_tweak_allowed(db, track.id) if gate.gate_type == "confirm_code" else False
     )

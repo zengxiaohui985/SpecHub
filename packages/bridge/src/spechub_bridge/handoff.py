@@ -29,7 +29,7 @@ def write_json(target, obj):
 def delivery_index(handoff, code_roots, extra_noise):
     """Provide paths and line references only. Do not copy diff lines or config values."""
     workspace = handoff["workspace"]
-    snapshot = build_review_snapshot(repos=workspace["allowed_repos"] or [], code_roots=code_roots,
+    snapshot = build_review_snapshot(git_bases=workspace.get("git_bases"), repos=workspace["allowed_repos"] or [], code_roots=code_roots,
                                      extra_noise=extra_noise)
     approved = workspace.get("start_snapshot")
     files = []
