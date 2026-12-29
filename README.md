@@ -49,14 +49,8 @@ D:\SpecHub\.venv\Scripts\spechub.exe sync --client opencode1 --development-auto
 - **测试分析**。按交接中的 `test_template` 和允许的检查项编写计划。保存后用 `result_template` 和第二步规则清单填报本轮用例。校验失败时，查看 `details.errors`，在原工具的 `plan` 或 `result` 里携带 `draft_id`，按 `id` 或 `rule_code` 补交更正行。缺少或重复 ID 的数组须整体重传。草稿仅在同一 Bridge 进程、同一次执行、同一阶段有效，最多保留 16 份，单份上限 1 MiB。草稿失效后重传完整对象。冻结计划不可改写，报告上传中断仍省略 result 续传。
 - **诊断和用量**。派发返回本机知识库与接口工具的配置状态。配置存在不保证网络或账号可用。日志中的 `parent_call_id` 用于区分内部调用和外层重试。OpenCode 1.x 在记账时核实总指挥会话，按同一会话累计值更新，重复上报不累加。无法可靠归属时返回 `orchestrator_usage=unavailable`。同一主会话跨任务复用时不向第二条任务重复记账，建议一项需求单独使用一个主会话。最后一次同步后的消耗可能尚未统计。
 
-### 单仓库专业化试点
+### 2026-12-29.6 默认专业化
 
-更新后，在 PowerShell 中将 sample 替换成已配置代码根目录下的唯一 Git 仓库名。
+六个角色在派发时自动选择工作方法，支持尚未确定仓库的需求分析和多仓库开发。无需逐仓库启用。执行更新后重新打开 OpenCode 即可。同步到正式配置目录时会自动清理旧版试点设置，保留其他个人设置。已派发的任务沿用原执行约定。
 
-```powershell
-Set-Location D:\SpecHub
-.\.venv\Scripts\spechub.exe pilot --repo sample
-.\.venv\Scripts\spechub.exe doctor
-```
-
-命令校验本机角色文件和必读规范包后再保存。只影响默认技术栈中修改范围恰好为该仓库的后续派发，包括设计、开发、评审、测试分析和交付。需求分析阶段可能尚未确定仓库，沿用原流程。通过 `specialist_enabled` 和 `work_brief` 核对方法、规则与回执预检是否生效。专项回执预检用于设计、开发和评审。关闭试点使用 `spechub pilot --repo sample --disable`，已派发任务仍按原约定执行。
+查看派发结果中的 `work_brief.method` 核对执行方法。配置了适用规范包时自动加载，未配置时保留通用分析和回执校验。已声明的必读包缺失或规则冲突会明确报错。开发命令权限、编译策略及交付授权保持不变。
