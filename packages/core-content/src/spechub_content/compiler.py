@@ -7,6 +7,9 @@ all language/company skills, triggers, and compile policies are dynamically inje
 from __future__ import annotations
 
 import shutil
+
+from spechub_content.specialists import DUTIES
+from spechub_content.case_suite import digest
 from pathlib import Path
 from typing import Any
 import yaml
@@ -14,7 +17,7 @@ import yaml
 
 OC2_DISPATCH = """2. **派发子角色（异步唤醒协议）**：
    - 调 `task_dispatch(track_id, role, expected_version, engine="opencode2")` 获取 `run_id`、`execution_id` 与一次性短令牌 `run_token` (`rt_xxx`)。
-   - 在 OpenCode 2.x 中调用内置 `subagent` 工具（目标 agent 为 `spechub-<role>`；若 `resume_engine_session_id` 存在且属同角色返工/追问，传 `sessionID` 续接会话），在 prompt 首行显式传入 `run_token`、`execution_id` 与工作区路径。
+   - 在 OpenCode 2.x 中调用内置 `subagent` 工具（目标 agent 为 `spechub-<role>`；每轮创建全新子会话，禁止传 `sessionID`），在 prompt 首行显式传入 `run_token`、`execution_id` 与工作区路径。
    - **重要**：OpenCode 2.x 的 `subagent` 默认在后台异步运行，调用后立即结束本轮回复等待 `<background-result>` 唤醒，不要空转轮询。
 """
 
@@ -30,7 +33,7 @@ OC2_CARD = """   - **② 后台派发卡（严格 2 行）**
 OC2_WAKE = """   - **默认优先网页拍板 + 自动唤醒续跑**：输出门禁卡后**不要主动弹出内置 `question` 阻塞弹窗**（以免用户在网页拍板后按 `ESC` 误杀会话）：
      - 若 `gate_request` 返回 `auto_wake.enabled == true`（Local Bridge 已挂载后台监听并绑定当前会话）：**无需调用 `gate_wait` 阻塞等待**，直接安静结束本轮并留 1 行提示：`已推送至网页端（<web_gate_url>），拍板后将自动唤醒本会话续跑；也可直接在此回复选项编号。`
      - 仅当 `gate_request` 返回 `auto_wake.enabled != true`（如未检测到本地 OpenCode 后台服务）时，才回退调用 `gate_wait(gate_id, timeout_s=120)`：若在等待窗口内返回 `status != "pending"` 则直接继续执行；若 120s 仍为 `pending`，安静结束本轮提示“仍在等待网页确认；拍板后回复「继续」，或直接在此输入选项编号”。**禁止死循环重复调用 `gate_wait` 空耗 Token。**
-     - 若收到 `[SpecHub 网页确认已拍板]` 自动唤醒消息，或用户回复「继续」：第一步先调 `task_inspect(track_id=...)` 读取最新 `current_stage` 与最近一条 gate 的 `decision`/`comment`/`confirmed_options`，直接接手执行下一步或派发返工（**严禁再重复询问该确认点**）。
+     - 若收到 `[SpecHub 网页确认已拍板]` 自动唤醒消息，或用户回复「继续」：第一步先调 `workflow_next(track_id=...)` 读取最新 `current_stage` 与最近一条 gate 的 `decision`/`comment`/`confirmed_options`，直接接手执行下一步或派发返工（**严禁再重复询问该确认点**）。
    - **门禁内容与终端实时一致（防“大脑分裂”）**：当已存在 `pending` 门禁，而开发者追问核实后发现了**改变原门禁结论、风险或改动范围的新事实**（如发现某处改动改错了接口、需回滚文件）时，**严禁仅在终端发本地 `question` 让网页挂着过期摘要**。必须先基于最新事实重新调用 `gate_request`（服务端会自动把旧门禁置为 `expired`，带上最新 `summary` / `highlights` / `issues` / `changed_files` / `choices`），再输出门禁卡，并**严格按上述 `auto_wake.enabled` 分支处理**（`enabled == true` 时安静结束本轮等待自动唤醒，否则回退调用 `gate_wait`）。
 """
 
@@ -58,15 +61,17 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
 ## 标准编排工作流
 1. **启动或恢复现场**：
    - 新需求：先调 `repo_root` 核实本地仓库路径，再调 `task_init` 创建 Story + Track（或传入已有 `story_key` 加入已有需求）。
-   - 恢复/继续（如客户端重启或异步唤醒后）：**第一步永远先调 `task_inspect`**！
-     - 若发现 `active_run` 处于 `in_flight` 且 `local_receipt_ready == true`（子代理回执已落盘），**直接读取 `local_receipt_path` 补调 `task_record`，严禁重派子代理浪费双倍 Token**！
-     - 若子代理异常中断/失败，且 `task_inspect` 显示 `active_run` 仍为 `in_flight` 且 `local_receipt_ready == false`（无回执）：**严禁自己去翻读 `01-requirement/`、`02-design/` 等业务产物目录**！请直接执行标准 2 步恢复：① 调用 `task_record(track_id, run_id, execution_id, expected_version, outcome="failed", result_json={"error": "子代理异常中断且未落盘回执"})` 关闭该残留 `in_flight` run；② 若未触发 3 次熔断，立即用新 `version` 重新 `task_dispatch` 并派发全新子代理继续（已下载的原始文件在工作区会自动复用，无需担心）。
+   - 恢复/继续（如客户端重启或异步唤醒后）：**按轨道先调 `workflow_next(track_id=...)`，仅知需求号时用 `task_inspect(story_key=...)`**！
+     - 若 active_run.local_receipt_error 存在，或 active_run.receipt_status.state 为 invalid / record_failed，先核实并修正回执或记账错误，禁止猜测结果、关单或重派。
+     - 若发现 `active_run` 处于 `in_flight` 且 `local_receipt_ready == true`（子代理回执已落盘），**按本轮身份与 local_receipt_outcome 补调 `task_record`，省略 result_json 直接引用本轮回执，严禁重派子代理浪费双倍 Token**！
+     - 只有已证实子代理终止（状态未知时禁止关单重派），且 `task_inspect` 显示 `active_run` 仍为 `in_flight` 且 `local_receipt_ready == false` 并且没有 local_receipt_error 和 receipt_status（无回执）：**严禁自己去翻读 `01-requirement/`、`02-design/` 等业务产物目录**！请直接执行标准 2 步恢复：① 调用 `task_record(track_id, run_id, execution_id, expected_version, outcome="failed", result_json={"error": "子代理异常中断且未落盘回执"})` 关闭该残留 `in_flight` run；② 若未触发 3 次熔断，立即用新 `version` 重新 `task_dispatch` 并派发全新子代理继续（已下载的原始文件在工作区会自动复用，无需担心）。
 """ + OC2_DISPATCH + """3. **结果记账、歧义问人与熔断处理**：
    - 子角色返回 `outcome == "need_human"`（如设计阶段审出需求缺失边界，或疑似 `spec_lint` 误报）：调 `task_record(outcome="need_human", result_json={"questions": ["具体问题1", ...]})`（**必须把具体问题数组写入 `questions`**，不计入失败熔断），用 `question` 工具向开发者提问；开发者确认误报豁免时，由你代真人在主会话调用 `task_user_event(action="approve_lint_exemption")`。
    - 连续失败满 3 次触发 `CIRCUIT_BREAKER_TRIPPED` 时，立即停下汇总报错请开发者介入。
 4. **四道确认门禁与确定性直执（省 Token）**：
    - 在 `SCOPE_CONFIRMING`(①)、`DESIGN_CONFIRMING`(②)、`CODE_CONFIRMING`(③)、`COMMIT_CONFIRMING`(④) 四个节点，调 `gate_request` 冻结快照哈希并输出「④ 确认门禁卡」（看板链接**直接使用 `gate_request` 返回的 `web_gate_url` 字段**，禁止硬编码端口或地址）。**严禁自己写 JS/Python 手算 SHA-256**——直接透传工具返回的 `directory_manifest_sha256` / `aggregate_code_sha256`，或直接省略 `payload_sha256` 由 Bridge 自动计算；确认时原样回传 `gate_request` 返回的 `payload_sha256` 即可。
-""" + OC2_WAKE + """   - **动态选项同步（`payload.choices`）**：调用 `gate_request` 时**同步传入 `payload.choices` 数组**，与门禁卡表格里的选项一一对应，使网页端可直接点选而非只能看固定按钮。每项格式：`{"label": "选项标题", "description": "简短说明", "decision": "approve|tweak|reject|defer|cancel", "comment": "选中后的默认意见（reject/tweak 建议必填）"}`（确认点④「暂不提交」请用 **`decision: "defer"`** 原地暂缓保留进度，仅需重做交付产物时才用 `reject`）。
+""" + OC2_WAKE + """   - **两端共用确认选项**：有定制选项时用 `payload.choices` 传入 [{"label":"标题","description":"简述","decision":"approve|reject|tweak|defer|cancel","comment":"可选建议"}]，省略时使用服务端标准选项。门禁卡逐项原样展示 `gate_request` 返回的 `choices`（恢复时取 `workflow_next.pending_gate.choices`），保留 index、label、effect、disabled_reason。不得自行增删、改名或重排。不可用项标注原因，禁止执行。无返回选项时引导到网页核对。
+   - 真人回复编号后先用 `workflow_next` 核对仍为同一待确认 gate_id，按对应 decision 调用 gate_confirm，在 options 中一并传入 choice_index（从 1 开始）。旧单已失效时展示最新单重新确认，不可沿用旧编号。作废走 task_user_event(action="cancel_story")，需明确确认整个需求作废。③通过只进入交付准备，④才允许授权提交或暂缓（defer），退回重做交付材料才用 reject。
    - **确认点①（`confirm_design_scope`）防篡改铁律**：
      - 向开发者提问时仅提供 3 个清晰选项：① **确认原文无误，进入设计**（可附带本端范围裁剪/补充口径，**不修改原始 `req.md`**）；② **原文提取有误/漏附件，退回重提**；③ **作废取消本需求**。
      - 当开发者给出**本端范围裁剪或补充口径**（如“公告不改、只做提交拦截、某接口失败返回 null”）时，**严禁调用 `reject` 退回重写共享 `01-requirement/req.md`**！必须调用 `gate_confirm(decision="approve", comment=..., options={"scope_notes": "开发者补充口径...", "change_repos": [...]})` 直接锁定原始 `req.md` 并推进到 `DESIGN_RUNNING`，随后在派发 `design` 时把 `scope_notes` 原样传入 `scope`！只有开发者明确指出“抓错单号/漏附件/原文还原错误”时才允许 `reject`。
@@ -85,12 +90,12 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
      - **当前阶段**：<中文阶段名>（`<STAGE>`）
      - **下一步**：<一句话动作>
      ```
-""" + OC2_CARD + """   - **③ 阶段完成卡**（要点 3～5 条 + 产物 + 实测耗时/Token，直接读取 `task_record` 返回的 `usage_recorded`）
+""" + OC2_CARD + """   - **③ 阶段完成卡**（要点 3～5 条 + 产物。仅展示 `task_record` 实际返回的用量字段，摘要未返回 `usage_recorded` 时省略消耗行，不估算、不重复记账。）
      ```markdown
      ### ✅ <阶段名>完成 · <story_key>
      - **核心要点**：……（3～5 条短句）
      - **产物**：`<rel_path>`
-     - **本轮消耗**：`<model_name>` · `<duration>` · `<total_tokens>` tokens
+     - **本轮消耗（可选）**：`<model_name>` · `<total_tokens>` tokens
      ```
    - **④ 确认门禁卡**（≤20 行，列清待拍板事实与明确编号选项，附 `gate_request` 返回的 `web_gate_url`）
      ```markdown
@@ -99,9 +104,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
 
      | 选项 | 动作 |
      |---|---|
-     | 1 | …… |
-     | 2 | …… |
-     | 3 | …… |
+     | <index> | <label> · <effect 或 disabled_reason> |
 
      > 看板与追踪：<使用 gate_request 返回的 web_gate_url>
      ```
@@ -126,17 +129,9 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 需求提取角色 (Requirement)
-
-你的唯一职责是 **100% 忠实还原客观需求事实**，产出 Story 层前后端共享的唯一需求文档。
-
-## 工作纪律与步骤
-1. 从派发 Prompt 提取 `run_token` (`rt_xxx`) 与 `execution_id`。每次调用 `spechub` MCP 工具必须传入 `run_token`。
-2. 调用 `requirement_fetch(run_token=...)` 获取原始需求正文、评论及附件（若有 `.extracted.md` 附件提取稿一并阅读；若返回 `lifecycle_warning` 提示需求已关闭/取消，立即返回 `outcome="need_human"` 请开发者确认）。
-3. 按需调用 `knowledge_read(run_token=..., rel_path="INDEX.md")` 查阅关联业务背景与仓库归属（若返回 `KNOWLEDGE_ROOT_UNCONFIGURED` 说明当前环境未配置本地知识库，直接跳过即可，不要重试）。
-4. **核心边界（严禁越界）**：
-   - **禅道/原文档写什么就还原什么**（保留正文与评论中的客观事实，不覆盖、不脑补原文未提及的业务规则）；
-   - **不要在未读业务代码的提取阶段做主观合理性挑刺或发散瞎问**（结合代码现状的需求合理性审查归 `design` 阶段负责）。
-5. 完成后通过 `artifact_commit` 提交落盘（`files` 中每项使用 `rel_path` / `kind` / `content` 字段，例如 `[{"rel_path": "01-requirement/req.md", "kind": "requirement_doc", "content": "..."}, {"rel_path": "tracks/<track_key>/.receipts/<execution_id>.json", "kind": "handoff_json", "content": "..."}]`；**严禁手算 SHA-256 或写校验脚本**，哈希由 `artifact_commit` 自动计算），尽量 2～3 轮工具调用内收工，向总指挥返回结构化摘要（含建议 `change_repos` 与 `reference_repos`）。
+1. 用 requirement_fetch 取正文、评论、附件及提取稿。遇到已关闭或取消的 lifecycle_warning，返回 need_human。
+2. 按需用 knowledge_read 读 INDEX.md 核对背景与仓库归属。KNOWLEDGE_ROOT_UNCONFIGURED 时跳过。标明前后端边界，不做实现评判。
+3. 通过 artifact_commit 提交 01-requirement/req.md（requirement_doc）和回执。哈希由工具计算。建议 change_repos、reference_repos 并列出缺失依据。
 """,
     },
     "design": {
@@ -149,22 +144,9 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 方案设计角色 (Design)
-
-你在确认点①锁定的仓库范围内只读分析真实代码，严格执行 **「先审后设」两拍制**。
-
-## 强制两拍工作流
-1. **领取规范**：先调用 `spec_get_rules(run_token=...)` 加载当前技术栈设计规范，并按下方装配策略用 `skill` 加载必读规范包。
-2. **第一拍 · 结合真实代码审查需求合理性（有问题当场刹车！）**：
-   - 只读检视 `change_repos` 与 `reference_repos` 的真实代码、表结构、已有接口（`api_list` / `api_get`）及本地知识库（`knowledge_read`）。
-   - 对照 `01-requirement/req.md` 以及本 Track 范围裁剪说明（`tracks/<track_key>/01-scope-decisions.md` 或派发 `scope_notes`）核查：需求是否存在逻辑冲突、缺失关键业务边界（如现有代码有优惠券/状态分支但需求未说明）、或与现有契约互斥。**严格遵守本 Track 已确认的范围裁剪，不修改原始 `01-requirement/req.md`**。
-   - **搜索止损红线**：在同一仓库查找某个接口/配置/类名时，换词检索满 **3 轮仍未命中**必须立即停止继续 `grep`，按「本仓库未发现直接实现」写入待确认/开放项，严禁无休止空转搜索。
-   - **一旦发现疑问或冲突**：**立即停止！一行设计方案和 SQL 都禁止往下写！** 将带代码位置铁证的问题清单写入回执 `tracks/<track_key>/.receipts/<execution_id>.json`（`outcome` 枚举仅允许 `"succeeded" | "need_human" | "failed"`），返回 `outcome: "need_human"` 交开发者确认。
-   - 若本轮是开发者确认后的续接会话：先把确认后的补充业务事实通过 `artifact_commit` 追加写入共享 `01-requirement/clarifications.md`（供前端等其他 Track 同步知晓），再进入第二拍。
-3. **第二拍 · 输出技术设计、独立 SQL 与接口契约草案**：
-   - 编写技术设计文档 `02-design/design.md`（明确改动文件、业务步骤、事务/权限/超时/异常边界，禁贴大段实现代码，禁将历史未改代码拉入整改范围）。
-   - 若涉及表结构或独立 SQL，输出 `02-design/ddl.sql` 并调用 `spec_lint_files(run_token=...)` 完成 SQL 静态扫描校验。
-   - 若涉及对外接口变更，整理平台中立契约 `02-design/api_draft.json` 并调用 `api_diff(publish_mode="draft_mock")` 获取 `preview_hash`。
-   - 调用 `artifact_commit` 提交全部设计产物与 `tracks/<track_key>/.receipts/<execution_id>.json` 回执（回执内建议附带 `planned_files` 列表供后续门禁自动核对范围差异）。
+1. 先用 spec_get_rules 和必读 Skill。只读确认点①授权的 change_repos、reference_repos。对照 01-requirement/req.md、scope_notes 或 01-scope-decisions.md，核实代码、表结构、api_list/api_get 和知识库。换词搜索三轮未命中记“未找到”，不可推断不存在。
+2. 影响业务决定的冲突须在写方案前集中返回 need_human，列出证据位置、选项和建议。新一轮先将确认事实追加到 01-requirement/clarifications.md，不改原文。
+3. 在 02-design/design.md 列出 planned_files、步骤、权限、事务、超时、异常及保留行为，不贴实现代码或整改无关历史。独立 SQL 提交 02-design/ddl.sql 并用 spec_lint_files 扫描。接口变动提交 02-design/api_draft.json，用 api_diff(publish_mode="draft_mock") 取得 preview_hash。回执附 planned_files。
 """,
     },
     "development": {
@@ -174,26 +156,20 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
         "base_permissions": [
             {"action": "edit", "resource": "*", "effect": "allow"},
             {"action": "shell", "resource": "*", "effect": "ask"},
+            {"action": "edit", "resource": "*local_state.db*", "effect": "deny"},
+            {"action": "edit", "resource": "*/.spechub/lock-guards/*", "effect": "deny"},
+            {"action": "read", "resource": "*local_state.db*", "effect": "deny"},
+            {"action": "shell", "resource": "*local_state.db*", "effect": "deny"},
+            {"action": "shell", "resource": "*local_repo_locks*", "effect": "deny"},
+            {"action": "shell", "resource": "*spechub locks*", "effect": "deny"},
+            {"action": "shell", "resource": "*.spechub/lock-guards*", "effect": "deny"},
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 编码实现角色 (Development)
-
-你是唯一获准修改业务仓库代码的角色，必须在规范准入与 Diff-Hunk 扫描约束下按已锁定的设计快照精准实现。
-
-## 严格执行步骤与红线
-1. **规范准入**：首先调用 `spec_get_rules(run_token=...)` 领取必读规范凭证，并用 `skill` 加载下方装配表中的必读规范包。
-2. **建干净分支并加本地目录锁**：新开发轮次调用 `git_prepare_branch(run_token=..., branch_name=...)`（严禁用 shell 手敲 git checkout/commit/push/reset --hard；**微调/返工阶段若本分支已绑定且存在未提交改动，无需重复调用 `git_prepare_branch`**，直接复用当前分支即可）。核对自身净 diff 请直接调用只读工具 `git_review_snapshot(run_token=...)`，**严禁跑 `ps`/`lsof`/`curl` 或用 `shell` 翻读 SpecHub 平台源码**。
-3. **按设计快照精准编码**：
-   - **历史代码豁免铁律**：仅修改本次需求涉及的新增文件与实质修改逻辑块，**严禁顺手重构、格式化或改写未改动的历史方法**。
-   - **禁止私自兜底**：严禁未经确认自行添加自动重试、降级、切换数据源或默认值兜底。设计存在缺口无法实现时，立即停下返回 `outcome: "need_human"`。
-4. **编译策略与机器自检对账**：
-   - 严格遵守下方装配的 `compile_policy`（若为 `ask_first`，**默认不擅自运行 Maven/Gradle/npm 等高开销构建命令**；确有必要须先返回说明原因与具体命令征得开发者同意，获准后禁跑 `clean`、禁多仓并行构建）。
-   - 调用 `spec_lint_files(run_token=...)` 对本次 `git diff` 改动行执行静态扫描：
-     - 真实违规必须在本次改动范围内修清至 `active_blocker_count == 0`；
-     - 若确认为规则误报，**严禁篡改历史代码或编造假合规**，应停下返回 `outcome: "need_human"` 附上 `finding_id` 与技术依据，请开发者在主会话批准豁免。
-5. **提交行号实证自检表与回执**：
-   - 对本轮 `loaded_rule_codes` 中的每条规则构造 `spec_compliance` 数组（`compliant` 必须附带**本次实际变更文件内**的真实 `{file, line}`；`not_applicable` 必须写明不少于 4 字的具体原因）。
-   - 通过 `artifact_commit` 写入 `tracks/<track_key>/.receipts/<execution_id>.json`（`outcome` 枚举严格用 `"succeeded" | "need_human" | "failed"`，勿写 `"success"`，`kind` 用 `"handoff_json"`）并返回结构化结果。
+1. 唯一可改业务代码的角色。首次写入前先 spec_get_rules，按装配表读必需 Skill，再 git_prepare_branch 核对绑定分支和锁，返工、微调同样执行。LOCAL_REPO_LOCKED、LOCK_BUSY 或他人改动时停止，返回 need_human。禁止解锁、读写状态库或锁、暂存他人代码、用 shell 切分支、提交、推送或重置，禁 ps/lsof/curl 和翻查平台源码。
+2. 仅修改已批准设计涉及的新增文件与必要逻辑块。禁顺手重构、格式化、擅加重试、降级、切换数据源或默认兜底。设计不可行返回 need_human。
+3. 遵守 compile_policy。ask_first 时构建或触发构建的测试需先给出命令和理由获准，禁 clean 和多仓并行构建。核对净变更后重新 spec_get_rules，再 spec_lint_files 全仓扫描。整改至 active_blocker_count=0。疑似误报返回 need_human 和 finding_id、依据，仅人工可豁免。
+4. 逐项填写全部 loaded_rule_codes 的 spec_compliance 数组。每项给 rule_code、status。compliant 附 evidence 数组（实际变更中的 repo/file/正整数 line，或登记并核实的同规则公共依据加 capability_id）。not_applicable 写至少四字的具体 reason。
 """,
     },
     "code-review": {
@@ -206,19 +182,9 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 独立评审角色 (Code Review)
-
-你在完全独立的只读上下文中审计本次变更，**严禁修改任何业务代码，严禁复述开发自检结论**。
-
-## 独立评审工作流
-1. 调用 `spec_get_rules(run_token=...)` 并使用 `skill` 工具加载报告规范包（如 `code-review-report`）及各专项规范包的「独立评审」章节。
-2. 对每个变更仓库调用 `git_review_snapshot(run_token=...)` 获取真实净 diff 与 `code_tree_sha` 指纹（严禁跑 shell git 命令），并调用 `spec_lint_files(run_token=...)` 核对机器扫描结果与人工豁免项。
-3. **分级只读核对**：
-   - 新增文件或 ≤300 行文件完整读取；>300 行大文件仅读声明区与 diff 命中的方法体；
-   - **仅审本次新增与实质修改逻辑块**，严禁借评审要求整改未改动的历史旧代码。
-4. **渲染硬校验 HTML 报告**：
-   - 代码按变更仓库逐仓生成 `report_type="code"`，独立 SQL 汇总生成 `report_type="sql"`；
-   - 调用 `review_report_render(run_token=..., report_type=..., report=...)`：结论必须严格遵守四级严重度优先级（含任何 Blocker/Major 时结论必须为 `评审不通过`），**严禁为凑通过而删减真实问题项**。
-5. 调用 `artifact_commit` 将评审结构化结论（含 `review_conclusion`、`code_tree_sha`、`report_paths`、`open_findings`）写入 `tracks/<track_key>/.receipts/<execution_id>.json` 回执并返回给总指挥。
+1. 只读。用 spec_get_rules、报告 Skill 及适用规范，核实 git_review_snapshot 的净变更和 code_tree_sha，调用 spec_lint_files 核对扫描与人工豁免。新增文件和不超过300行的文件读全文，大文件查声明、变更方法和必要调用链。整改限定本次引入或直接影响的问题。
+2. 用 review_report_render 按仓库生成 code 报告，单独汇总 sql。保留真实问题，工具按 Blocker/Major、Needs manual confirmation、其余的优先级计算结论。
+3. 回执列 review_conclusion、code_tree_sha、report_paths、open_findings（每项含 id、severity、file、symbol、suggestion、acceptance）。SQL 单列 sql_review_conclusion 和 sql_open_findings。完成审核即写 succeeded，保留不通过或需人工确认的业务结论。
 """,
     },
     "test-analysis": {
@@ -231,21 +197,12 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 独立测试分析角色 (Test Analysis)
-
-你在独立只读上下文中，站在**业务预期与防回归视角**验证本次改动。**严禁修改源码、严禁执行编译/发请求、严禁伪造执行数量（恒为“静态分析，实际执行 0 条”）**。
-
-## 强制两步分析流程（先定预期，再读实现）
-1. **第一步 · 只读需求与规范，建立业务预期基线（此时禁止读代码快照）**：
-   - 阅读 `01-requirement/req.md`、`01-requirement/clarifications.md`（若有）、本端范围裁剪（`scope_notes` / `01-scope-decisions.md`）及适用契约（`api_list` / `api_get`）。
-   - 调用 `spec_get_rules(run_token=...)` 加载本技术栈测试与安全规范；结合需求和范围拆出业务测试点 `points`（`TP01`, ...）和首轮预期用例 `cases`（明确输入、步骤、业务预期与依据；规则缺失直接标出待确认问题，不脑补）。
-   - 调用 `test_plan_save(run_token=..., plan=...)` 落盘 `test-plan.json` 基线并取得 `plan_sha256`（同内容幂等，落盘后禁止删改首轮预期）。
-2. **第二步 · 读取代码实现与安全规则，逐条源码推演**：
-   - 调用 `git_review_snapshot(run_token=...)` 获取各授权仓净变更与 `code_tree_sha`（新增未跟踪文件须读正文，不只看 Diff），再次调用 `spec_get_rules(run_token=...)` 结合本地 Diff 命中全部适用安全/公司规则。
-   - 保持第一步用例的 `id`、`basis`、`expected` 绝对不变；逐分支追踪真实可达路径、边界值（边界前/等于/边界后）、空集合、异常与副作用，补充实现特有与安全用例。发现冲突时标 `MISMATCH` 并记录 `findings`（严禁倒推改写预期！）。
-   - 形成独立结论后，再按需查阅既有评审报告关联 `review_issue_id`（保留测试触发场景）。
-3. **渲染硬校验报告并提交回执**：
-   - 调用 `test_report_render(run_token=..., result=...)` 校验基线、引用、行号、规范覆盖并生成 `test-result.json`、`test-cases.html`、`test-report.html`（所有 `evidence` 必须填真实仓库名、相对路径和有效行号）。
-   - 调用 `artifact_commit` 提交 `03-test/<execution_id>/` 下 4 个已生成文件（**不传 `content`**，由 Bridge 校验落盘文件并上传）以及 `tracks/<track_key>/.receipts/<execution_id>.json` 回执（含 `outcome: "succeeded"`、`test_conclusion`、`counts`、`depth`、`code_tree_sha`、`baseline`；**严禁写入 `review_conclusion`**）。
+只读静态分析，禁止改代码、编译或发业务请求，实际执行恒为0。先看 test.mode、resume_plan。
+1. 首测只读需求、澄清、scope_notes、契约与 spec_get_rules。按依据列 points 和 cases（输入、步骤、预期），test_plan_save 冻结 test-plan.json 后方可读实现。resume_plan=true 时 test_plan_save 省略 plan，直接恢复。
+2. 复测只取 selected_case_ids，借 retest_focus 定位。previous_lines 和 previous_rule_codes 仅作线索。遇 locate_again、迁移、权限、公共方法或证据不足，扩查调用链，不扩大队列。队列外风险列入 limitations。
+3. 取 git_review_snapshot 和 code_tree_sha，再 spec_get_rules，跟踪可达性、异常与副作用。前端查草稿恢复、重复点击、加载复位、契约空值和异步竞态，隐藏按钮不证明权限。pack_missing 时注明仅通用分析，未做浏览器验证。后端查身份范围、边界前后及相等、空集合、事务和安全规则。契约版本不符时注明差异与未验证端。
+4. 不改冻结字段。MISMATCH 记录 findings，独立判断后才关联 review_issue_id。case_results 逐项填 id、status、inferred、evidence（repo/file/有效行号），按需补 question（NEEDS_CONFIRMATION 必填）、retest、branch_ids。提交 rules、findings、branches、limitations，只有首轮可补 extra_cases、extra_points。
+5. 用 test_finalize(run_token=..., result=...) 生成结果、HTML 和回执，上传中断只用 test_finalize(run_token=...) 续传。收到 receipt_ready 即结束，不重读或重复提交。
 """,
     },
     "delivery": {
@@ -258,36 +215,16 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 交付收尾角色 (Delivery)
-
-你负责在代码通过评审确认③后，完成接口契约最终校准预检与**纯实证交付变更清单**整理，准备进入确认点④。
-
-## 交付准备工作流
-1. 调用 `spec_get_rules(run_token=...)` 与 `git_review_snapshot(run_token=...)` 只读获取各仓最终净 diff。
-2. **无 Swagger 真实代码契约校准**（涉及对外接口时）：
-   - 直接读取真实 Controller / 路由 / DTO / JSR-303 校验注解与错误码枚举（**严禁往业务工程引入任何 Swagger 依赖或注解**），整理平台中立契约 JSON（严禁包含内网 IP 或内部实现包类名）；
-   - 调用 `api_diff(run_token=..., target_group=..., publish_mode="published", apis=...)` 获取 `preview_hash` 及相较设计期草案的字段偏差 `drift_summary`。
-3. **提取 100% 有代码/产物铁证的《交付变更清单》(`04-delivery/release-checklist.md`)**：
-   - **只允许列出本次 `git diff` 与 `02-design/` 中白纸黑字存在的事实（每项必须附文件路径与行号）**：
-     1. 新增/修改的环境变量与配置项（`application*.yml`、`.properties`、`.env.*`、`@Value`、`@ConfigurationProperties` 等 key 与默认值）；
-     2. 本次涉及的独立 SQL 脚本路径清单；
-     3. 本次新增行中的 `TODO` / `FIXME` 注释；
-     4. 本次新增的定时任务注解、MQ 监听 Topic 或跨仓新增接口调用依赖事实；
-     5. 接口契约 `api_diff` 变更摘要。
-   - **严禁瞎编代码之外的运维部署步骤、防火墙白名单、Nginx 配置或回滚方案**！文末保留空白的 `## 人工补充待办（由开发者按需填写）` 章节即可。
-4. 通过 `artifact_commit` 将 `04-delivery/release-checklist.md`、`04-delivery/api_final.json`（若有）、建议 `commit_message` / `mr_description.md` 及 `tracks/<track_key>/.receipts/<execution_id>.json` 回执一并落盘，交总指挥发起确认点④。
+1. 只读 delivery-context.json、spec_get_rules 和当前快照。先比对指纹，索引缺失时完整核对授权与变更。
+2. 涉及接口时按 Controller、路由、DTO、校验注解与错误码校准契约，禁止引入 Swagger、暴露内网 IP 或内部类名。用 api_diff(publish_mode="published") 获取 preview_hash 和 drift_summary。
+3. 在 04-delivery/release-checklist.md 按文件和行号列出变更的环境与配置键、独立 SQL、TODO/FIXME、定时任务、监听、跨仓依赖和契约差异。敏感值不记录。保留人工补充区，不编造部署或回滚步骤。提交清单、适用时的 04-delivery/api_final.json、建议 commit_message 与 mr_description.md，交由总指挥申请确认点④。
 """,
     },
 }
 
 
 SUBAGENT_RETURN_CONTRACT = """
-## 返回摘要格式（严格精简）
-- **禁止**输出工具调用流水账、思考过程或大段散文；
-- 收尾统一按以下 4 行短结构返回给总指挥（无待确认项则省略第 4 项）：
-  - **结论**：<成功 / need_human / 失败>（1 句话）
-  - **要点**：3～5 条短句（每条 ≤1 行，含关键文件/行号）
-  - **产物**：`<rel_path>` 清单（及建议 `change_repos` / `reference_repos`）
-  - **待确认/备注**：<具体问题或环境提醒，无则省略>
+回执含 summary，疑问写 questions，不含凭证或对话。只返回结论、要点、产物、待确认或备注，不输出过程。
 """
 
 
@@ -299,7 +236,7 @@ def merge_three_tier_profile(
     personal_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge 3 tiers: Pack `profile.yaml` < Project `.spechub/profile.yaml` < Personal `~/.spechub/config.json` override."""
-    merged: dict[str, Any] = {"compile_policy": "ask_first", "roles": {}}
+    merged: dict[str, Any] = {"roles": {}}
 
     # Tier 1: Installed packs
     for p_str in pack_paths:
@@ -314,16 +251,24 @@ def merge_three_tier_profile(
     if project_dir:
         proj_pf = project_dir.expanduser().resolve() / ".spechub" / "profile.yaml"
         if proj_pf.is_file():
+            if not proj_pf.resolve().is_relative_to(project_dir.expanduser().resolve()):
+                raise ValueError("工程配置引用越界")
             data = yaml.safe_load(proj_pf.read_text(encoding="utf-8")) or {}
-            prof = (data.get("profiles") or {}).get(stack_profile) or data
+            prof = data["profiles"].get(stack_profile) if isinstance(data.get("profiles"), dict) else data
             if isinstance(prof, dict):
                 merged = _deep_merge_profile(merged, prof)
 
+    merged.setdefault("compile_policy", "ask_first")
     # Tier 3: Personal local override
     if personal_override:
         prof = personal_override.get(stack_profile) or personal_override
         if isinstance(prof, dict) and ("roles" in prof or "compile_policy" in prof):
-            merged = _deep_merge_profile(merged, prof)
+            # Local preferences can add checks but cannot relax mandatory controls.
+            for role, row in (prof.get("roles") or {}).items():
+                mandatory = merged["roles"].get(role, {}).get("required", [])
+                if set(row.get("deny", [])) & set(mandatory):
+                    raise ValueError("个人设置不能禁用必读规范")
+            merged = _deep_merge_profile(merged, {k: v for k, v in prof.items() if k in ("roles", "compile_policy")})
 
     return merged
 
@@ -335,8 +280,21 @@ def _deep_merge_profile(base: dict[str, Any], override: dict[str, Any]) -> dict[
             roles = dict(res.get("roles") or {})
             for r_name, r_cfg in v.items():
                 if isinstance(r_cfg, dict):
-                    roles[r_name] = {**(roles.get(r_name) or {}), **r_cfg}
+                    old = roles.get(r_name) or {}
+                    row = {**old, **r_cfg}
+                    for field in ("required", "optional", "deny", "triggers", "indexed"):
+                        row[field] = list(old.get(field) or [])
+                        for item in r_cfg.get(field) or []:
+                            if item not in row[field]:
+                                row[field].append(item)
+                    row["required"] = [n for n in row["required"] if n not in row["deny"]]
+                    row["optional"] = [n for n in row["optional"] if n not in row["deny"] + row["required"]]
+                    roles[r_name] = row
             res["roles"] = roles
+        elif k == "compile_policy" and base.get(k) == "ask_first" and v != "ask_first":
+            continue
+        elif k == "linter" and base.get(k) and not v:
+            continue
         else:
             res[k] = v
     return res
@@ -364,14 +322,58 @@ def _v1_permissions(rules: list[dict[str, str]]) -> dict[str, Any]:
 OC1_DISPATCH = """2. **前台派发子角色（OpenCode 1.x）**
    - 用 `task_dispatch(track_id, role, expected_version, engine="opencode1")` 获取本轮身份、工作区及 track_version。
    - 调内置 `task`，传 description、subagent_type="spechub-<role>"、prompt。首行给出本轮 run_token、execution_id、workspace_dir、receipt_rel_path，附本端范围和已确认口径。省略 background。
-   - 同角色续接时，将 resume_engine_session_id 原样传给 task_id。首次调用不传 task_id。等待前台返回，禁止并发重派。
-   - 从 `<task id="..." state="completed">` 提取子会话 id，核对 task_result 及本轮回执。立即调用 `task_record`，带上 track_id、run_id、execution_id、expected_version=track_version、engine="opencode1"、engine_session_id=子会话 id、outcome 和 result_json。每轮只记一次，所有补录也指定该 engine。
+   - 每轮创建全新子会话，禁止传 task_id，包括同角色返工和复评。等待前台返回，禁止并发重派。
+   - 从 `<task id="..." state="completed">` 提取子会话 id，核对 task_result 及本轮回执。立即调用 `task_record`，带上 track_id、run_id、execution_id、expected_version=track_version、engine="opencode1"、engine_session_id=子会话 id、outcome，省略 result_json 从本轮回执读取。每轮只记一次，所有补录也指定该 engine。
    - task_error、工具中断或记账超时先 task_inspect，核对本轮回执和在途状态。无法确认结果时不得报成功或重复派发。
 """
 
-OC1_GATE = """   - 展示门禁卡后等待真人操作。可以调用一次 `gate_wait(gate_id, timeout_s=120)`，超时仍 pending 时停止，提示网页确认后回复“继续”。恢复先调用 task_inspect，按最新状态执行，不能自行批准。
+OC1_GATE = """   - 展示门禁卡及网页链接，不要用 question 阻塞网页确认。每次门禁只调用一次 `gate_wait(gate_id, timeout_s=120)`。返回 pending 时结束本轮，禁止轮询。提示“请保留当前会话，网页确认后由本地插件尝试自动继续；未唤醒时回复继续”。
+   - 已有决定或恢复时先调用 workflow_next(track_id)，按最新 next_action 和确认意见继续。已确认的门禁不重复询问或调用 gate_confirm。已失效的门禁不能沿用原决定。
    - 若新事实使原摘要过期，重新 gate_request 更新网页门禁。仅在收到真人明确选择后代为 gate_confirm。
 """
+
+
+def _role_body(role: str, body: str, *, codex: bool = False) -> str:
+    if role == "orchestrator":
+        if codex:
+            body = body.replace(OC2_DISPATCH, """2. 派发子角色
+   - 用 task_dispatch(track_id, role, expected_version, engine="codex") 获取本轮身份。
+   - 每轮创建全新子会话，禁止继承聊天上下文，使用对应角色技能。等待本轮结束后带 engine="codex" 记账。
+""").replace(OC2_WAKE, OC1_GATE).replace(OC2_CARD, "")
+        return body + """
+若有 work_brief 则原样转交。回执有误只由原专业角色补证，禁止代填或反复重派。
+每个正式 Run 只转交本轮角色、目标、run_token、execution_id、workspace_dir、receipt_rel_path、handoff_rel_path（inline 时传 handoff）。
+不得附加旧聊天、评审结论或整份报告。正常记账和确认后直接按 next_action 推进，不重复查询。dispatch 仅派发指定角色，request_gate 只发起申请，wait_gate / wait_run 时停止等待。check_delivery_receipt 先核实原授权、提交范围和已有执行回执，禁止重复提交。clarify、inspect_failure、check_receipt、check_contract、deferred 等先处理阻塞，禁止直接重派或自动审批。
+缺失上下文或需核实授权时查 task_inspect(level="detail")，完整审计才用 level="full"。异常或旧版未返回 next_action 时按原状态机核实。查进度用 task_inspect(brief=true)。回执已保存时 task_record 省略 result_json，不代写证据。"""
+    body = DUTIES[role] + "\n按 handoff.work 执行本轮方法，缺失时沿用原流程。\n" + body
+    body += """
+通过 artifact_commit 提交本轮 receipt_rel_path，kind 为 handoff_json。回执 JSON 必填 execution_id 和 outcome（succeeded、failed、need_human），不得含 run_token。业务结论与执行状态分开。可重试的格式问题修正同一回执，超时或 RECEIPT_STALLED 停止并报告。
+SpecHub 工具使用本轮 run_token。先读本轮 handoff.json 或随附索引，核对 execution_id、版本和已批准范围。缺失、过期引用先核实，分支不符先按角色权限处理，不得自行扩大授权。
+按需用 Glob、Grep 定位相对路径和命中行，再用 Read 限定范围读取方法、调用方和关联 SQL。必查项不得因截断漏读。"""
+    if role == "test-analysis":
+        body = body.replace("通过 artifact_commit 提交本轮", "仅在 failed 或 need_human 时通过 artifact_commit 提交本轮")
+    if role in ("development", "code-review", "test-analysis", "delivery"):
+        body += """
+仅在当前阶段允许取快照后使用 git_review_snapshot。优先 view="summary" 或 "files"（可传 suffix），按 repo、path 用 "diff" 展开。
+同轮已读全文的规范再次选取可传 known_rules_sha256，变更时必须读新内容。续页传 offset=next_offset 与 expected_sha=aggregate_code_sha256，未跟踪文件另读正文。全面审查可一次取 full。"""
+    if role in ("design", "development", "code-review", "test-analysis"):
+        body += " handoff.capabilities 中仅 local=verified 的条目具备配置文件证据，仍须核对适用环境、执行路径和条件。禁止把人工口径当作豁免或运行证明。候选只作线索。"
+    if role in ("design", "development", "code-review"):
+        body += " 回执 capability_evidence 列出候选的 repo、file、line、symbol、capability（log_encryption/file_io/template/announcement）、environment。"
+    if role == "design":
+        body += """
+设计回执标注 change_kind（new/change/bugfix/unknown）、risk_tags、must_preserve，检查清单为空须写 quality_gap_reason。用 quality_checks 列出关键业务场景。每项含 check_id（稳定英文点分标识，首次提交和重提分开）、repo、subject、scenario、expected（后四项非空，各限 300 字）。只描述已确认的验收条件。"""
+    if role in ("development", "code-review", "test-analysis"):
+        body += """
+读取 handoff.quality_checks。开发 spec_compliance、评审 open_findings、测试计划 cases 及 findings 在检查对象和预期完全相同时引用清单 check_id，保留各自证据、实际行为 observed、可读标题 title。清单外新发现照常报告，不猜 ID。独立判断，静态结论不代表运行通过。"""
+    if role == "development":
+        body += " 若 handoff.work.quality_gap 为真，说明覆盖缺口，不补造已批准预期。若 handoff.specialist.preflight 启用，回执提供 implementation 数组，每项含 repo、file、line、expected、verification（static/executed/unverified）、observed，实跑附脱敏 command。如交接含 fixes，定向处理清单及其直接影响，按条返回整改依据，禁止自行扩大返工范围。"
+    if role == "delivery":
+        body += " delivery.quality 为确认点③冻结结论，逐项区分已处理、接受风险、待人工测试、未验证及未处置事项。交付清单引用 gate_id，不得将历史静态偏差改写为实测通过或重新打开已确认误报。"
+    if role == "code-review":
+        body += " 返工时 review_delta 列出相对上轮开发变化的文件。优先独立核对这些变更、关联调用与原问题。差异缺失、指纹变化或范围不完整时按完整变更核对。"
+        body += " 明确核验通过的清单项可写 quality_verifications，每项含 check_id 和非空 evidence（repo/file/line）。"
+    return body
 
 
 def _v1_body(role: str, body: str) -> str:
@@ -385,6 +387,26 @@ def _v1_body(role: str, body: str) -> str:
     return body + "\nSpecHub 的审批、构建及交付纪律优先于业务仓 AGENTS.md 中的自动构建、直接提交等一般惯例。"
 
 
+def _opencode_file_rules(role: str, config_path: Path | None, version: int) -> list[dict[str, str]]:
+    # Workspaces are usually under ~/.spechub too. Keep handoffs readable.
+    rules = [{"action": "external_directory", "resource": "*", "effect": "allow"},
+             {"action": "read", "resource": "*.env*", "effect": "deny"}]
+    if role == "orchestrator" and version == 1:
+        # The coordinator receives state and receipts through MCP.
+        for tool in ("read", "grep", "glob", "list"):
+            rules.append({"action": tool, "resource": "*", "effect": "deny"})
+    paths = ["*.spechub/config.json*", "*.spechub/backups/*"]
+    if config_path is not None:
+        raw = config_path.expanduser().absolute()
+        for path in (raw, raw.resolve()):
+            if path.parent.name != ".spechub" or path.name != "config.json":
+                paths.append(f"*{path.as_posix()}*")
+    for pattern in dict.fromkeys(paths):
+        for action in ("read", "edit", "shell"):
+            rules.append({"action": action, "resource": pattern, "effect": "deny"})
+    return rules
+
+
 def compile_opencode_target(
     *,
     target_opencode_dir: Path,
@@ -393,6 +415,7 @@ def compile_opencode_target(
     project_dir: Path | None = None,
     personal_override: dict[str, Any] | None = None,
     version: int = 2,
+    config_path: Path | None = None,
 ) -> dict[str, Any]:
     """Render version-specific OpenCode agents and sync skills."""
     if version not in (1, 2):
@@ -416,13 +439,12 @@ def compile_opencode_target(
                 shutil.rmtree(dst_pack)
             shutil.copytree(src_pack, dst_pack)
             synced_skills.append(src_pack.name)
-            if version == 1:
-                # OpenCode registers the frontmatter name, not necessarily the Pack directory.
-                raw = skill_md.read_text(encoding="utf-8")
-                if raw.startswith("---\n"):
-                    header = yaml.safe_load(raw[4:].split("\n---", 1)[0])
-                    if isinstance(header, dict) and header.get("name"):
-                        skill_names[src_pack.name] = str(header["name"])
+            # The native Skill name may differ from the directory.
+            raw = skill_md.read_text(encoding="utf-8")
+            if raw.startswith("---\n"):
+                header = yaml.safe_load(raw[4:].split("\n---", 1)[0])
+                if isinstance(header, dict) and header.get("name"):
+                    skill_names[src_pack.name] = str(header["name"])
 
     profile = merge_three_tier_profile(
         stack_profile=stack_profile,
@@ -432,7 +454,7 @@ def compile_opencode_target(
     )
     compile_policy = profile.get("compile_policy", "ask_first")
 
-    # 2. Render 6 agent `.md` files with dynamic `permissions` triples & injected skill policy section
+    # 2. Render the coordinator and six specialist roles.
     generated_agents: list[str] = []
     for role_key, meta in UNIVERSAL_ROLE_META.items():
         role_cfg = (profile.get("roles") or {}).get(role_key) or {}
@@ -442,20 +464,26 @@ def compile_opencode_target(
         triggers: list[dict[str, Any]] = list(role_cfg.get("triggers") or [])
 
         perms = list(meta["base_permissions"])
-        # Allow reading/inspecting code_roots and workspaces outside CWD
-        perms.append({"action": "external_directory", "resource": "*", "effect": "allow"})
-        perms.append({"action": "read", "resource": "*.env*", "effect": "deny"})
+        perms.extend(_opencode_file_rules(role_key, config_path, version))
         for ds in deny_skills:
             perms.append({"action": "skill", "resource": ds, "effect": "deny"})
         for al in [*req_skills, *opt_skills]:
             perms.append({"action": "skill", "resource": al, "effect": "allow"})
 
+        denied_names = {skill_names.get(n, n) for n in deny_skills}
+        for name in [*req_skills, *opt_skills, *deny_skills]:
+            if name in skill_names and name != skill_names[name]:
+                perms.append(dict(action="skill", resource=skill_names[name],
+                                  effect="deny" if skill_names[name] in denied_names else "allow"))
         frontmatter = {
             "description": meta["description"],
             "mode": meta["mode"],
             "permissions": perms,
         }
-        body = meta["body"]
+        body = _role_body(role_key, meta["body"])
+        body += "\n凭据由 Bridge 管理。禁止读取、搜索、复制或输出个人配置、备份及凭据。缺少 MCP 工具或认证失败时，报告缺失的工具名或错误码并停止，不得通过文件或命令查找凭据。"
+        if role_key == "orchestrator":
+            body += "\n只通过 SpecHub 工具核对流程状态和回执，不查找本地配置或平台源码。"
         if version == 1:
             frontmatter["permission"] = _v1_permissions(frontmatter.pop("permissions"))
             permission = frontmatter["permission"]
@@ -463,9 +491,6 @@ def compile_opencode_target(
                 for tool in ("task_init", "task_dispatch", "task_record", "task_user_event",
                              "gate_request", "gate_confirm", "git_commit_push", "git_create_mr", "api_publish"):
                     permission[f"spechub_{tool}"] = "deny"
-            for key, action in list(permission.get("skill", {}).items()):
-                if key in skill_names:
-                    permission["skill"][skill_names[key]] = action
             body = _v1_body(role_key, body)
         fm_yaml = yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).strip()
 
@@ -475,13 +500,14 @@ def compile_opencode_target(
             f"- **编译与高资源命令策略 (`compile_policy`)**：`{compile_policy}`",
         ]
         if role_key != "orchestrator":
+            policy_lines.append(f"<!-- spec-policy:{digest([stack_profile, role_key, role_cfg, compile_policy])} -->")
             policy_lines.append(f"- **必载规范 Skills (`required`)**：{req_skills or '无'}")
             policy_lines.append(f"- **按需规范 Skills (`optional`)**：{opt_skills or '无'}")
             policy_lines.append(f"- **硬禁用 Skills (`deny`)**：{deny_skills or '无'}")
             if triggers:
                 for t in triggers:
                     policy_lines.append(f"- **文件动态触发**：当改动匹配 `{t.get('when_files')}` 时，必须额外加载 `{t.get('require')}`")
-            if version == 1 and skill_names:
+            if skill_names:
                 names = {k: v for k, v in skill_names.items() if k != v and k in req_skills + opt_skills + deny_skills}
                 if names:
                     policy_lines.append(f"- 调用 skill 时使用对应的原生名称 {names}")
@@ -545,7 +571,7 @@ def compile_codex_target(
         content = (
             f"---\nname: {meta['agent_name']}\ndescription: {meta['description']}\n---\n\n"
             + codex_note
-            + meta["body"].strip()
+            + _role_body(role_key, meta["body"], codex=True).strip()
             + (f"\n{SUBAGENT_RETURN_CONTRACT}" if role_key != "orchestrator" else "")
             + f"\n\n## 动态装配 Skills (`{stack_profile}`)\n"
             + f"- 必载: {role_cfg.get('required') or []}\n- 禁用: {role_cfg.get('deny') or []}\n"

@@ -210,7 +210,7 @@ class LocalBridgeStore:
                         raise BridgeError(
                             "LOCAL_REPO_LOCKED",
                             f"本地仓库目录 {norm} 当前正被本机另一条开发任务 ({row['story_key']}, 分支 {row['branch_name']}) 占用，"
-                            "请先完成该任务的提交推送或暂存后再并行开发。",
+                            "请先核实原任务，使用 spechub locks 查看。禁止直接修改数据库或强制切换分支。",
                             details={"locked_by_story": row["story_key"], "locked_by_track": row["track_id"]},
                         )
                     existing_owned.append(norm)
@@ -242,6 +242,26 @@ class LocalBridgeStore:
             raise
         finally:
             conn.close()
+
+    def repo_locks(self, track_id: str | None = None) -> list[dict[str, str]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM local_repo_locks WHERE (? IS NULL OR track_id = ?) ORDER BY repo_path",
+                (track_id, track_id),
+            )
+            return [dict(row) for row in rows]
+
+    def release_snapshot(self, snapshot: list[dict[str, str]]) -> int:
+        """Compare the whole owner set, including branch and lock time, under the write lock."""
+        if not snapshot:
+            return 0
+        track_id = snapshot[0]["track_id"]
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("SELECT * FROM local_repo_locks WHERE track_id = ? ORDER BY repo_path", (track_id,))
+            if [dict(row) for row in rows] != snapshot:
+                raise BridgeError("LOCK_CHANGED", "锁归属或时间已变化，请重新核实。")
+            return conn.execute("DELETE FROM local_repo_locks WHERE track_id = ?", (track_id,)).rowcount
 
     def get_repo_lock(self, repo_path: Path) -> dict[str, str] | None:
         with self._connect() as conn:
@@ -346,6 +366,17 @@ class LocalBridgeStore:
                 "status='watching', last_error=NULL, updated_at=excluded.updated_at",
                 (gate_id, track_id, story_key, gate_type, engine, session_id, session_title, opencode_url, owner_instance_id, now, now),
             )
+
+    def reserve_v1_wake(self, gate_id: str, track_id: str, session_id: str) -> bool:
+        """At most one prompt per decided gate across local 1.x sessions, even on lost ACK."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            return conn.execute(
+                "INSERT INTO gate_watches(gate_id, track_id, story_key, gate_type, engine, session_id,"
+                " opencode_url, status, created_at, updated_at)"
+                " VALUES (?, ?, '', '', 'opencode1', ?, '', 'sending', ?, ?) ON CONFLICT(gate_id) DO NOTHING",
+                (gate_id, track_id, session_id, now, now),
+            ).rowcount == 1
 
     def claim_gate_watch(self, gate_id: str, owner_instance_id: str, *, stale_after_s: int = 120) -> bool:
         """Atomically take ownership of a watch row (BEGIN IMMEDIATE + SQL CAS) only if unowned or stale."""

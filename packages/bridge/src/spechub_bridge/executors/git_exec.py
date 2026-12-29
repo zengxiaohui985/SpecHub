@@ -8,14 +8,14 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
-import os
 import shlex
-import signal
-import subprocess
 from pathlib import Path
 from typing import Any
 
+from spechub_bridge.executors import repo_discovery
+from spechub_bridge.executors.git_process import GitCommandFailed, run_git as _run_git
 from spechub_bridge.local_store import BridgeError, LocalBridgeStore
+from spechub_content.repo_identity import display_remote, origin_id
 
 _PROTECTED_BRANCHES = {"master", "main", "prod", "production", "release"}
 _GENERATED_NOISE_PREFIXES = (
@@ -30,33 +30,6 @@ _GENERATED_NOISE_PREFIXES = (
     ".workbuddy-ai/",
 )
 _GENERATED_NOISE_BASENAMES = (".flattened-pom.xml",)
-
-
-def _run_git(repo_dir: Path, args: list[str], timeout: float = 30.0) -> str:
-    proc = subprocess.Popen(
-        ["git", "-c", "core.quotepath=false", *args],
-        cwd=str(repo_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        proc.communicate()
-        raise BridgeError("GIT_TIMEOUT", f"Git 命令超时 ({' '.join(args)}) 已强杀子进程树。") from None
-
-    if proc.returncode != 0:
-        raise BridgeError(
-            "GIT_COMMAND_FAILED",
-            f"在仓库 {repo_dir.name} 执行 git {' '.join(args)} 失败: {(err or out).strip()[:300]}",
-        )
-    return out
 
 
 def _strip_dot_slash(raw: str) -> str:
@@ -137,7 +110,7 @@ def _default_base_ref(repo_dir: Path) -> str | None:
         try:
             _run_git(repo_dir, ["rev-parse", "--verify", "--quiet", cand])
             return cand
-        except BridgeError:
+        except GitCommandFailed:
             continue
     return None
 
@@ -148,7 +121,7 @@ def _ahead_behind(repo_dir: Path, base_ref: str) -> tuple[int, int]:
         parts = out.split()
         if len(parts) == 2:
             return int(parts[1]), int(parts[0])  # (ahead, behind)
-    except (BridgeError, ValueError):
+    except (GitCommandFailed, ValueError):
         pass
     return 0, 0
 
@@ -178,7 +151,7 @@ def _validate_branch_base(
     try:
         base_sha = _run_git(repo_dir, ["rev-parse", "--verify", expected_base]).strip()
         mb_sha = _run_git(repo_dir, ["merge-base", branch_ref, expected_base]).strip()
-    except BridgeError:
+    except GitCommandFailed:
         raise BridgeError(
             "INVALID_BASE_REF",
             f"指定的基线引用 '{expected_base}' 在仓库 {repo_name} 中不存在。",
@@ -219,38 +192,42 @@ def resolve_repo_path(
     code_roots: list[str],
     expected_git_url: str | None = None,
 ) -> tuple[Path, str]:
-    for root_str in code_roots:
-        root = Path(root_str).expanduser().resolve()
-        candidate = (root / repo_name).resolve()
-        if candidate.exists() and (candidate / ".git").exists():
-            remote = _run_git(candidate, ["remote", "get-url", "origin"]).strip() if _has_origin(candidate) else ""
-            if expected_git_url and remote and _norm_git_url(remote) != _norm_git_url(expected_git_url):
-                raise BridgeError(
-                    "REPO_REMOTE_MISMATCH",
-                    f"仓库 {repo_name} 的本地 origin ({remote}) 与项目登记地址 ({expected_git_url}) 不匹配，防拿错测试副本！",
-                )
-            return candidate, remote
-        # Also support when `code_roots` points directly to the repo itself
-        if root.name == repo_name and (root / ".git").exists():
-            remote = _run_git(root, ["remote", "get-url", "origin"]).strip() if _has_origin(root) else ""
-            return root, remote
+    return _select_repo(repo_name, repo_discovery.discover(code_roots), expected_git_url)
 
-    raise BridgeError(
-        "REPO_NOT_FOUND",
-        f"在配置的可信代码根目录 code_roots ({code_roots}) 下未找到 Git 仓库 '{repo_name}'。",
-    )
+
+def _select_repo(name: str, index: repo_discovery.RepoIndex, expected_git_url: str | None = None) -> tuple[Path, str]:
+    paths = repo_discovery.candidates(name, index)
+    if not paths:
+        raise BridgeError("REPO_NOT_FOUND", f"在已配置的代码根目录及子目录中未找到 Git 仓库 '{name}'。"
+                          "请核实仓库目录名和 code_roots。")
+    expected = (origin_id(expected_git_url) if expected_git_url
+                else (repo_discovery.project_origins.get() or {}).get(name))
+    matches = []
+    for path in paths:
+        try:
+            remote = _run_git(path, ["remote", "get-url", "origin"]).strip()
+        except GitCommandFailed:
+            # Local evidence lookup does not require a configured remote.
+            # A registered origin still has to match. Timeouts and decoding
+            # failures propagate, and branch preparation checks remotes again.
+            remote = ""
+        if expected is None or (expected and origin_id(remote) == expected):
+            matches.append((path, remote))
+    if not matches:
+        raise BridgeError("REPO_REMOTE_MISMATCH", f"仓库 {name} 没有与项目登记地址匹配的 origin。")
+    if len(matches) > 1:
+        # An explicit repository root is a developer's local selection among clones.
+        exact = [row for row in matches if row[0] in index.roots]
+        if len(exact) == 1:
+            return exact[0]
+        raise BridgeError("REPO_AMBIGUOUS", f"找到多个同名仓库 {name}，请核对 origin，"
+                          "或在 code_roots 中明确指定其中一个仓库的完整目录。",
+                          details={"candidates": [str(p) for p, _ in matches]})
+    return matches[0]
 
 
 def _has_origin(repo_dir: Path) -> bool:
-    try:
-        out = _run_git(repo_dir, ["remote"])
-        return "origin" in out.splitlines()
-    except BridgeError:
-        return False
-
-
-def _norm_git_url(url: str) -> str:
-    return url.strip().rstrip("/").removesuffix(".git").lower()
+    return "origin" in _run_git(repo_dir, ["remote"]).splitlines()
 
 
 def inspect_repos_root(
@@ -262,20 +239,11 @@ def inspect_repos_root(
     extra_noise: list[str] | None = None,
 ) -> dict[str, Any]:
     resolved: dict[str, Any] = {}
-    targets = repo_names or []
-    if not targets:
-        for r_str in code_roots:
-            rp = Path(r_str).expanduser().resolve()
-            if (rp / ".git").exists():
-                targets.append(rp.name)
-            elif rp.is_dir():
-                for child in sorted(rp.iterdir()):
-                    if child.is_dir() and (child / ".git").exists():
-                        targets.append(child.name)
-
+    index = repo_discovery.discover(code_roots)
+    targets = repo_names or sorted(name.name for name in index.repos)
     for name in dict.fromkeys(targets):
         try:
-            path, remote = resolve_repo_path(name, code_roots, (repos_registry or {}).get(name))
+            path, remote = _select_repo(name, index, (repos_registry or {}).get(name))
             branch = _run_git(path, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
             head_commit = _run_git(path, ["rev-parse", "--short=8", "HEAD"]).strip()
             status_lines = _porcelain_dirty_lines(path, extra_noise)
@@ -284,7 +252,7 @@ def inspect_repos_root(
             lock = store.get_repo_lock(path)
             entry: dict[str, Any] = {
                 "path": str(path),
-                "remote_url": remote,
+                "remote_url": display_remote(remote),
                 "current_branch": branch,
                 "head_commit": head_commit,
                 "default_base": default_base,
@@ -300,7 +268,7 @@ def inspect_repos_root(
                 )
             resolved[name] = entry
         except BridgeError as exc:
-            resolved[name] = {"error": exc.code, "message": exc.message}
+            resolved[name] = {"error": exc.code, "message": exc.message, **exc.details}
 
     return {
         "workspace_root": str(Path(workspace_root).expanduser().resolve()),
@@ -380,7 +348,7 @@ def prepare_clean_branches(
             if start_pt != "HEAD":
                 try:
                     _run_git(r_path, ["rev-parse", "--verify", start_pt])
-                except BridgeError:
+                except GitCommandFailed:
                     raise BridgeError(
                         "INVALID_BASE_REF",
                         f"指定的基线引用 '{start_pt}' 在仓库 {r_name} 中不存在。",
@@ -402,20 +370,24 @@ def prepare_clean_branches(
             r_path = item["path"]
             action = item["action"]
             norm_path = str(r_path.resolve())
-            if action == "reuse":
-                base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
-                results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": True, "base_ref": item["start_pt"]})
-            elif action == "checkout":
-                _run_git(r_path, ["checkout", branch_name])
-                base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
-                results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": False, "base_ref": item["start_pt"]})
-            else:
-                _run_git(r_path, ["checkout", "-b", branch_name, item["start_pt"]])
-                base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
-                if item.get("warning"):
-                    warnings.append(item["warning"])
-                results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit, "reused": False, "base_ref": item["start_pt"]})
+            if action != "reuse":
+                command = (["checkout", branch_name] if action == "checkout"
+                           else ["checkout", "-b", branch_name, item["start_pt"]])
+                try:
+                    _run_git(r_path, command)
+                except BridgeError as exc:
+                    if exc.code in {"GIT_TIMEOUT", "GIT_OUTPUT_MISSING", "GIT_OUTPUT_DECODE_FAILED"}:
+                        # Checkout may already have changed HEAD. Do not expose the
+                        # worktree to another track before its owner verifies it.
+                        completed_paths.add(norm_path)
+                        exc.details["lock_retained"] = True
+                    raise
             completed_paths.add(norm_path)
+            base_commit = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
+            if item.get("warning"):
+                warnings.append(item["warning"])
+            results.append({"repo": r_name, "branch": branch_name, "base_commit": base_commit,
+                            "reused": action == "reuse", "base_ref": item["start_pt"]})
     except Exception:
         # Release ONLY newly acquired locks for repos that did NOT complete checkout (never touch pre-existing locks or reset worktrees!)
         unmodified_new = sorted(newly_locked - completed_paths)
@@ -429,12 +401,16 @@ def prepare_clean_branches(
     return res_out
 
 
+_MAX_UNTRACKED_TEXT_BYTES = 256 * 1024
+
+
 def build_review_snapshot(
     *,
     repos: list[str],
     code_roots: list[str],
     base_branch_hint: str = "HEAD",
     extra_noise: list[str] | None = None,
+    include_untracked_texts: bool = False,
 ) -> dict[str, Any]:
     """Read-only snapshot + cryptographic `code_tree_sha` fingerprint (raw diff NEVER leaves local machine!)."""
     code_tree_sha: dict[str, dict[str, str]] = {}
@@ -450,6 +426,8 @@ def build_review_snapshot(
         raw_untracked = _run_git(r_path, ["ls-files", "--others", "--exclude-standard"]).splitlines()
         untracked: list[str] = []
         untracked_blobs: list[str] = []
+        untracked_texts: dict[str, str] = {}
+        unreadable_untracked: list[str] = []
         for raw_rel in raw_untracked:
             f_rel = raw_rel.strip().strip('"')
             if f_rel and not _is_noise_path(f_rel, extra_noise):
@@ -458,6 +436,16 @@ def build_review_snapshot(
                 if fp.is_file():
                     raw_bytes = fp.read_bytes()
                     untracked_blobs.append(f"UNTRACKED:{f_rel}:{hashlib.sha256(raw_bytes).hexdigest()}")
+                    if include_untracked_texts:
+                        if len(raw_bytes) > _MAX_UNTRACKED_TEXT_BYTES or b"\x00" in raw_bytes:
+                            unreadable_untracked.append(f_rel)
+                        else:
+                            try:
+                                untracked_texts[f_rel] = raw_bytes.decode("utf-8")
+                            except UnicodeDecodeError:
+                                unreadable_untracked.append(f_rel)
+                elif include_untracked_texts:
+                    unreadable_untracked.append(f_rel)
 
         changed_files = [
             f.strip()
@@ -470,16 +458,18 @@ def build_review_snapshot(
         diff_sha = hashlib.sha256(combined_fingerprint_material.encode("utf-8")).hexdigest()
         code_tree_sha[r_name] = {"base_commit": merge_base, "diff_sha256": diff_sha}
 
-        snapshots.append(
-            {
-                "repo": r_name,
-                "branch": branch,
-                "base_commit": merge_base,
-                "changed_files": all_changed,
-                "untracked_files": untracked,
-                "diff_text": diff_committed_and_work,
-            }
-        )
+        snap_entry: dict[str, Any] = {
+            "repo": r_name,
+            "branch": branch,
+            "base_commit": merge_base,
+            "changed_files": all_changed,
+            "untracked_files": untracked,
+            "diff_text": diff_committed_and_work,
+        }
+        if include_untracked_texts:
+            snap_entry["untracked_texts"] = untracked_texts
+            snap_entry["unreadable_untracked_files"] = unreadable_untracked
+        snapshots.append(snap_entry)
 
     agg_sha = hashlib.sha256(
         json.dumps(code_tree_sha, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -500,7 +490,7 @@ def _resolve_merge_base(repo_dir: Path, hint: str) -> str:
             mb = _run_git(repo_dir, ["merge-base", "HEAD", candidate]).strip()
             if mb:
                 return mb
-        except BridgeError:
+        except GitCommandFailed:
             continue
     return _run_git(repo_dir, ["rev-parse", "HEAD"]).strip()
 
@@ -529,6 +519,9 @@ def commit_and_push_repos(
 
     for r_name in change_repos:
         r_path, remote_url = resolve_repo_path(r_name, code_roots)
+        owner = store.get_repo_lock(r_path)
+        if owner and owner["track_id"] != track_id:
+            raise BridgeError("LOCAL_REPO_LOCKED", f"仓库 {r_name} 已由其他任务占用，禁止提交。")
         cur_branch = _run_git(r_path, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
         if cur_branch != expected_branch:
             raise BridgeError("BRANCH_MISMATCH", f"仓库 {r_name} 当前分支 ({cur_branch}) 与授权分支 ({expected_branch}) 不一致。")

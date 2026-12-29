@@ -14,19 +14,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import getpass
+import hashlib
+import threading
 import json
 import os
 import sqlite3
 import subprocess
-import threading
-import time
 import zipfile
 from pathlib import Path
 from typing import Any
 
 import pytest
-import uvicorn
+from pg_isolation import isolated_pg_server
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -35,52 +34,23 @@ from spechub_bridge.adapters.requirement_builtin import ZentaoRequirementAdapter
 from spechub_bridge.config import AdapterConfig, LocalBridgeConfig
 from spechub_bridge.server import SpecHubBridgeRuntime, create_mcp_server
 from spechub_content.compiler import compile_opencode_target
-from spechub_server.config import settings
-from spechub_server.models import Base
 
 TONGBAN_PACK_DIR = Path(
     os.getenv("SPECHUB_TEST_PACK_DIR") or (Path(__file__).resolve().parents[2] / "tongban-java-pack")
 )
-PG_TEST_URL = f"postgresql+asyncpg://{getpass.getuser()}@127.0.0.1:5432/spechub_test"
+_ACTIVE_EPHEMERAL_DB_URL: str = ""
 
 
 @pytest.fixture(scope="module")
 def live_pg_server() -> str:
-    """Reset `spechub_test` on real local PostgreSQL 17 and run FastAPI server on a background port."""
-    settings.database_url = PG_TEST_URL
-    settings.auth_mode = "off"
-
-    async def _reset_pg() -> None:
-        eng = create_async_engine(PG_TEST_URL)
-        async with eng.begin() as conn:
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
-        await eng.dispose()
-
-    asyncio.run(_reset_pg())
-
-    from spechub_server.main import create_app
-
-    port = 18765
-    cfg = uvicorn.Config(create_app(), host="127.0.0.1", port=port, log_level="error")
-    server = uvicorn.Server(cfg)
-    t = threading.Thread(target=server.run, daemon=True)
-    t.start()
-
-    # Wait until ready
-    import httpx
-
-    for _ in range(50):
+    """Run FastAPI server against a brand-new ephemeral PostgreSQL DB (never touches shared DBs)."""
+    global _ACTIVE_EPHEMERAL_DB_URL
+    with isolated_pg_server("e2e_pg", port=18765, test_analysis_default_policy="off", auth_mode="off") as (base, db_url):
+        _ACTIVE_EPHEMERAL_DB_URL = db_url
         try:
-            r = httpx.get(f"http://127.0.0.1:{port}/api/v1/health", timeout=1.0)
-            if r.status_code == 200:
-                break
-        except Exception:
-            time.sleep(0.1)
-
-    yield f"http://127.0.0.1:{port}"
-    server.should_exit = True
-    t.join(timeout=3.0)
+            yield base
+        finally:
+            _ACTIVE_EPHEMERAL_DB_URL = ""
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -123,7 +93,7 @@ def test_pg_11_tables_and_23_mcp_tools_registered(
     monkeypatch.setenv("SPECHUB_HOME", str(tmp_path / ".spechub"))
     # 1. Verify all 11 tables exist in PostgreSQL 17
     async def _query_tables() -> set[str]:
-        eng = create_async_engine(PG_TEST_URL)
+        eng = create_async_engine(_ACTIVE_EPHEMERAL_DB_URL)
         async with eng.connect() as conn:
             rows = (
                 await conn.execute(
@@ -153,7 +123,7 @@ def test_pg_11_tables_and_23_mcp_tools_registered(
     assert expected_14.issubset(tables), f"Missing tables: {expected_14 - tables}"
     assert "repo_locks" not in tables  # Explicitly removed per user decision!
 
-    # 2. Verify all 25 MCP tools are exposed (23 core + 2 test-analysis tools)
+    # 2. Verify the registered worker and orchestration tools
     cfg = LocalBridgeConfig(
         server_url=live_pg_server,
         workspace_root=str(tmp_path / "ws"),
@@ -162,7 +132,7 @@ def test_pg_11_tables_and_23_mcp_tools_registered(
     mcp = create_mcp_server(SpecHubBridgeRuntime(cfg))
     tools = asyncio.run(mcp.list_tools())
     names = {t.name for t in tools}
-    assert len(names) == 25
+    assert len(names) == 27 and "test_finalize" in names and "workflow_next" in names
     assert "knowledge_read" in names and "kb_read" not in names
     assert "requirement_fetch" in names and "git_create_mr" in names
     assert "test_plan_save" in names and "test_report_render" in names
@@ -229,7 +199,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
         story_title="订单部分退款拆分",
         files=[
             {"rel_path": "01-requirement/req.md", "kind": "requirement_doc", "content": "# 需求事实\n支持按金额部分退款。\n"},
-            {"rel_path": f".receipts/{disp_req['data']['execution_id']}.json", "kind": "handoff_json", "content": '{"ok":true}'},
+            {"rel_path": f".receipts/{disp_req['data']['execution_id']}.json", "kind": "handoff_json", "content": '{"outcome":"succeeded","change_repos":["order-service"]}'},
         ],
     )
     assert art_req["ok"]
@@ -255,6 +225,8 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
         payload_sha256=req_sha,
     )
     assert g1["ok"]
+    assert [c["decision"] for c in g1["data"]["choices"]] == ["approve", "reject", "cancel"]
+    assert g1["data"]["web_gate_url"].endswith(f"#/detail/{be_track_id}?tab=confirm")
     g1_conf = rt.gate_confirm(
         gate_id=g1["data"]["gate_id"],
         decision="approve",
@@ -383,9 +355,20 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     assert not gate1_blk["ok"] and gate1_blk["code"] == "SPEC_NOT_LOADED"
     assert len(gate1_blk["attached_rules"]) >= 3
 
+    # Another Track must block this one until the web UI cancels its Story.
+    # No watcher is running here. The next checkout itself must revalidate ownership.
+    prev = rt.task_init(track_type="backend", title="prior owner")["data"]
+    rt.store.acquire_repo_locks([repo_dir], prev["story_key"], prev["track_id"], "old")
+    locked = rt.git_prepare_branch(run_token=dev_token, branch_name="story_1042_refund", ack_spec_bundle_id=bundle_id)
+    assert locked["code"] == "LOCAL_REPO_LOCKED"
+    rt.api.request("POST", f"/api/v1/tracks/{prev['track_id']}/user-events",
+                   json_body=dict(action="cancel_story", expected_version=1, payload={"reason": "web"}))
+    assert rt.store.get_repo_lock(repo_dir)["track_id"] == prev["track_id"]
     # Retry with `ack_spec_bundle_id` succeeds and acquires local directory lock
     br_ok = rt.git_prepare_branch(run_token=dev_token, branch_name="story_1042_refund", ack_spec_bundle_id=bundle_id)
     assert br_ok["ok"]
+
+    assert rt.store.get_repo_lock(repo_dir)["track_id"] == be_track_id
 
     # Modify ONLY `refund()` in `OrderService.java` + add a Mapper XML with `${sortCol}` to test linter & exemption
     order_java = repo_dir / "src/main/java/com/tongban/order/OrderService.java"
@@ -509,31 +492,83 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     )
     assert ok_rpt["ok"]
 
-    rec_rev = rt.task_record(
-        track_id=be_track_id,
-        run_id=disp_rev["data"]["run_id"],
-        execution_id=disp_rev["data"]["execution_id"],
-        expected_version=ver,
-        outcome="succeeded",
-        result_json={"review_conclusion": "评审通过"},
+    # Reproduce a finished review with no orchestrator tool call. A rejected
+    # receipt must be visible, then clear after correction and automatic record.
+    run = disp_rev["data"]
+    rel = run["receipt_rel_path"]
+    reviewed = dict(review_conclusion="评审通过", open_findings=[], execution_id=run["execution_id"],
+                    code_tree_sha=snap_rev["data"]["code_tree_sha"], report_paths=[ok_rpt["data"]["report_rel_path"]])
+
+    def board_track():
+        stories = _httpx.get(f"{live_pg_server}/api/v1/board/stories").json()["data"]
+        return next(t for st in stories for t in st["tracks"] if t["track_id"] == be_track_id)
+
+    def submit_review(obj):
+        return rt.artifact_commit(run_token=rev_token, files=[
+            dict(rel_path=rel, kind="handoff_json", content=json.dumps(obj))
+        ])
+
+    bad_body = json.dumps(reviewed)
+    direct = _httpx.post(f"{live_pg_server}/api/v1/stories/{init_res['data']['story_id']}/artifacts",
+                         json=dict(track_id=be_track_id, files=[dict(
+                             rel_path=rel, kind="handoff_json", content_text=bad_body,
+                             sha256=hashlib.sha256(bad_body.encode()).hexdigest())]))
+    assert direct.status_code == 400 and "RECEIPT_OUTCOME_INVALID" in direct.text
+    assert submit_review(reviewed)["code"] == "RECEIPT_OUTCOME_INVALID"
+    invalid = board_track()
+    assert invalid["receipt_status"]["state"] == "invalid" and invalid["version"] == ver
+    alerts = _httpx.get(f"{live_pg_server}/api/v1/metrics/overview").json()["data"]["receipt_alerts"]
+    assert any(a["track_id"] == be_track_id and a["receipt_status"]["state"] == "invalid" for a in alerts)
+    assert submit_review(dict(reviewed, outcome="succeeded"))["ok"]
+    assert board_track()["receipt_status"]["state"] == "pending"
+    inspected = rt.task_inspect(track_id=be_track_id)["data"]["active_run"]
+    assert inspected["local_receipt_ready"] and inspected["receipt_status"]["state"] == "pending"
+    completed = threading.Event()
+    recorded = []
+
+    def record(**kwargs):
+        recorded.append(rt.task_record(**kwargs))
+        completed.set()
+        return recorded[-1]
+
+    rt.wake_watcher.start_receipt_backfill(
+        track_id=be_track_id, run_id=run["run_id"], execution_id=run["execution_id"], story_key=story_key,
+        role="code-review", receipt_path=Path(run["workspace_dir"]) / rel, session_id="", opencode_url="",
+        record_callback=record, grace_s=0, poll_interval_s=0.05,
     )
-    ver = rec_rev["data"]["version"]
+    assert completed.wait(6) and len(recorded) == 1 and recorded[0]["ok"], recorded
+    ver = recorded[0]["data"]["version"]
+    assert not board_track()["receipt_status"]
 
     g3 = rt.gate_request(
         track_id=be_track_id,
         gate_type="confirm_code",
         expected_version=ver,
         summary="评审通过，请核对代码",
-        payload={"review_conclusion": "评审通过", "code_tree_sha": snap_rev["data"]["code_tree_sha"]},
+        payload={"review_conclusion": "评审通过", "choices": [
+            {"decision": "reject", "label": "返工并重审"},
+            {"decision": "approve", "label": "进入交付"},
+            {"decision": "tweak", "label": "只做微调"},
+        ], "code_tree_sha": snap_rev["data"]["code_tree_sha"]},
         payload_sha256=snap_rev["data"]["aggregate_code_sha256"],
     )
+    from spechub_bridge.responses import project
+    menu = g3["data"]["choices"]
+    assert [row["index"] for row in menu] == [1, 2, 3]
+    assert menu == board_track()["pending_gate"]["choices"]
+    inspected = project(rt.task_inspect(track_id=be_track_id, brief=True), "task_inspect", "summary")
+    assert inspected["data"]["pending_gate"]["choices"] == menu
+    wrong = rt.gate_confirm(gate_id=g3["data"]["gate_id"], decision="approve",
+                            payload_sha256=g3["data"]["payload_sha256"], options={"choice_index": 1})
+    assert not wrong["ok"] and wrong["code"] == "GATE_CHOICE_INVALID"
     # Choose `tweak` -> moves to `TWEAK_RUNNING`, then returns straight to `CODE_CONFIRMING` WITHOUT re-running review!
     g3_tweak = rt.gate_confirm(
         gate_id=g3["data"]["gate_id"],
         decision="tweak",
         payload_sha256=snap_rev["data"]["aggregate_code_sha256"],
-        comment="微调返回前缀文案",
+        comment="微调返回前缀文案", options={"choice_index": 3, "choice_label": "不能信任的标签"},
     )
+    assert g3_tweak["data"]["payload"]["confirmed_options"]["choice_label"] == "只做微调"
     assert g3_tweak["ok"] and g3_tweak["data"]["next_stage"] == "TWEAK_RUNNING"
     ver = g3_tweak["data"]["track_version"]
 
@@ -580,6 +615,14 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
 
     # ---- STAGE 5: Delivery + Tamper Prevention (`CODE_TREE_MISMATCH`) + Local Commit & Completion ----
     disp_del = rt.task_dispatch(track_id=be_track_id, role="delivery", expected_version=ver)
+    entry = Path(disp_del["data"]["workspace_dir"]) / disp_del["data"]["handoff_rel_path"]
+    handoff = json.loads(entry.read_text())
+    idx = json.loads((entry.parent / "delivery-context.json").read_text())
+    assert idx["matches_approval"] and idx["approved"]["approved_gate_id"] == g3_final["data"]["gate_id"]
+    assert idx["approved"]["test"]["status"] == "skipped"
+    assert any(x["path"].endswith("OrderService.java") for x in idx["files"])
+    assert "diff_text" not in idx and "run_token" not in entry.read_text()
+    assert handoff["delivery_context"]["path"].endswith("delivery-context.json")
     del_tok = disp_del["data"]["run_token"]
     ver = disp_del["data"]["track_version"]
     rt.artifact_commit(
@@ -1621,3 +1664,50 @@ def test_orgs_rbac_password_login_and_org_stats(live_pg_server: str) -> None:
     assert "dir_z" not in gov_unames
 
 
+
+
+def test_cancelled_local_repo_locks_pg(live_pg_server, tmp_path, monkeypatch):
+    """Same DB for two Bridge instances, real web HTTP cancellation, no business workspace."""
+    import time
+    import httpx
+    from spechub_bridge.repo_locks import watch_locks, reconcile
+
+    monkeypatch.setenv("SPECHUB_HOME", str(tmp_path / ".sh"))
+    cfg = LocalBridgeConfig(server_url=live_pg_server, workspace_root=str(tmp_path / "workspaces"))
+    rt = SpecHubBridgeRuntime(cfg)
+    other = SpecHubBridgeRuntime(cfg)
+    repos = [tmp_path / name for name in ("back", "front")]
+    for path in repos:
+        _init_git_repo(path)
+    dirty = repos[0] / "local.java"
+    dirty.write_text("preserve my work")
+
+    def setup():
+        a = rt.task_init(track_type="backend")["data"]
+        b = rt.task_init(track_type="frontend", story_key=a["story_key"])["data"]
+        for t, path in zip((a, b), repos):
+            rt.store.acquire_repo_locks([path], a["story_key"], t["track_id"], "feature")
+        return a, b
+
+    a, b = setup()
+    assert all(item["state"] == "held" for item in reconcile(rt.store, rt.api))
+    result = rt.task_user_event(track_id=a["track_id"], expected_version=1, action="cancel_story", payload={})
+    assert result["ok"] and result["data"]["local_locks_released"] == 2, result
+    assert not other.store.repo_locks()
+
+    a, b = setup()
+    result = rt.task_user_event(track_id=a["track_id"], expected_version=1, action="cancel_track", payload={})
+    assert result["data"]["local_locks_released"] == 1
+    assert other.store.get_repo_lock(repos[1])["track_id"] == b["track_id"]
+    stop = watch_locks(other.store, other.api, interval=.05)
+    try:
+        response = httpx.post(f"{live_pg_server}/api/v1/tracks/{b['track_id']}/user-events",
+                              json=dict(action="cancel_story", expected_version=1, payload={"reason": "web"}))
+        assert response.is_success, response.text
+        deadline = time.monotonic() + 5
+        while other.store.repo_locks() and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert not other.store.repo_locks()
+        assert dirty.read_text() == "preserve my work"
+    finally:
+        stop.set()

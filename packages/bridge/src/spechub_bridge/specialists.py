@@ -1,0 +1,143 @@
+"""Bridge side of the opt-in, per-execution specialist protocol."""
+from collections import OrderedDict
+from threading import Lock
+
+from spechub_content.case_suite import digest
+from spechub_content.receipts import specialist_errors
+from spechub_bridge.executors.git_exec import build_review_snapshot, resolve_repo_path
+from spechub_bridge.local_store import BridgeError
+from spechub_bridge.quality import applicable_local, check_evidence, delta_index
+
+
+def prepare(cfg, manager, track, role):
+    repos = track.get("change_repos") or []
+    stack = track["stack_profile"]
+    pilot = next((p for p in cfg.specialist_pilots if p.stack_profile == stack and role in p.roles
+                  and (p.repos == ["*"] or (repos and set(repos) <= set(p.repos)))), None)
+    if not pilot:
+        return manager, None
+    contract = dict(version=1, methods=pilot.methods, rules=pilot.rules,
+                    preflight=pilot.preflight, knowledge=pilot.knowledge, environment=pilot.environment)
+    if pilot.rules:
+        manager = manager.bind(repos, cfg.code_roots)
+        contract["manifest"] = manager.manifest(stack, role, pilot.agents_dir)
+    return manager, contract
+
+
+def bound(cfg, manager, ctx):
+    contract = ctx.get("specialist") or {}
+    if not contract.get("rules"):
+        return manager
+    current = manager.bind(ctx.get("change_repos") or [], cfg.code_roots)
+    live = current.manifest(ctx["stack_profile"], ctx["role"])
+    if live["content_sha256"] != contract["manifest"].get("content_sha256"):
+        raise BridgeError("SPEC_CONTENT_STALE", "规范内容或工程配置已变化，请核实并以新一轮领取。")
+    return current
+
+
+def brief(handoff, rules):
+    work = handoff.get("work") or {}
+    result = dict(method=work.get("method"), steps=work.get("steps"),
+                  preflight=handoff["specialist"]["preflight"])
+    if handoff["role"] == "development":
+        result["first"] = "写入前 spec_get_rules → git_prepare_branch；改动后重新选规、扫描并逐项自检。"
+    if rules:
+        result["prepared"] = [dict(code=r["rule_code"], summary=r["summary"][:110]) for r in rules[:5]]
+    return result
+
+
+class RetryGuard:
+    """Bounded per-process detector. Never cache receipts or credentials."""
+    def __init__(self):
+        self.previous = OrderedDict()
+        self.lock = Lock()
+
+    def reject(self, ctx, obj, errors, snapshot):
+        key = ctx["run_id"]
+        fingerprint = digest([obj, errors, snapshot, ctx.get("loaded_rule_codes"), ctx.get("lint_scan")])
+        with self.lock:
+            repeated = self.previous.pop(key, None) == fingerprint
+            self.previous[key] = fingerprint
+            if len(self.previous) > 128:
+                self.previous.popitem(last=False)
+        raise BridgeError("RECEIPT_STALLED" if repeated else "RECEIPT_INCOMPLETE",
+            "相同回执无进展，请停止重试并报告具体阻塞。" if repeated else "请原角色一次修正以下问题后重提。",
+            details={"errors": errors}, retryable=not repeated)
+
+
+def preflight(cfg, manager, ctx, obj, guard, store):
+    role = ctx["role"]
+    contract = ctx.get("specialist") or {}
+    if (not contract.get("preflight") or obj["outcome"] != "succeeded"
+            or role not in ("development", "design", "code-review")):
+        return
+    repos = ctx.get("change_repos") or []
+    errors, changed, probes, tree = [], None, None, None
+    bound(cfg, manager, ctx)
+    if obj.get("execution_id") != ctx["execution_id"]:
+        errors.append(dict(field="execution_id", reason="缺少本轮执行标识"))
+    if role == "development":
+        snap = build_review_snapshot(repos=repos, code_roots=cfg.code_roots, extra_noise=cfg.extra_noise_patterns,
+                                     include_untracked_texts=True)
+        tree = snap["code_tree_sha"]
+        for row in snap["snapshots"]:
+            lock = store.get_repo_lock(resolve_repo_path(row["repo"], cfg.code_roots)[0]) or {}
+            if lock.get("track_id") != ctx["track_id"] or lock.get("branch_name") != row["branch"]:
+                errors.append(dict(field="git_prepare_branch", reason="缺少当前任务与分支的工程锁", repo=row["repo"]))
+        if any(r["branch"] != ctx.get("target_branch") for r in snap["snapshots"]):
+            errors.append(dict(field="target_branch", reason="请核实绑定的开发分支"))
+        if "code_tree_sha" in obj and obj["code_tree_sha"] != tree:
+            errors.append(dict(field="code_tree_sha", reason="提交快照已变化"))
+        obj["code_tree_sha"] = tree
+        changed = set(delta_index(snap))
+        probes = check_evidence(obj, cfg.code_roots, repos)
+        registered = applicable_local(ctx.get("capabilities", []), cfg.code_roots, repos, contract.get("environment", ""))
+        rows = obj.get("spec_compliance")
+        for i, item in enumerate(rows if isinstance(rows, list) else []):
+            if not isinstance(item, dict) or not isinstance(item.get("evidence"), list):
+                continue
+            for j, ref in enumerate(item["evidence"]):
+                if not isinstance(ref, dict) or "capability_id" not in ref:
+                    continue
+                if not any(r["id"] == ref["capability_id"] and r["rule_code"] == item.get("rule_code")
+                           and r["repo"] == (ref.get("repo") or item.get("repo"))
+                           and r["file"] == ref.get("file") and r["line"] == ref.get("line")
+                           and (not r.get("symbol") or r["symbol"] == ref.get("symbol", item.get("symbol")))
+                           for r in registered):
+                    errors.append(dict(field=f"spec_compliance[{i}].evidence[{j}].capability_id",
+                                       reason="公共依据未登记、已撤销、环境不符或指纹已变"))
+        if not ctx.get("spec_acknowledged") or (contract.get("rules") and
+                (ctx.get("rule_selection") or {}).get("code_tree_sha") != tree):
+            errors.append(dict(field="spec_get_rules", reason="请按当前代码重新选规"))
+        scan = ctx.get("lint_scan") or {}
+        if repos and ctx.get("lint_required") and (
+                scan.get("scan_status") != "ok" or not scan.get("is_full_scan") or scan.get("code_tree_sha") != tree):
+            errors.append(dict(field="spec_lint_files", reason="需要当前快照全仓扫描"))
+        if contract.get("rules") and not set(scan.get("triggered_codes") or []) <= set(
+                (ctx.get("rule_selection") or {}).get("rule_codes", [])):
+            errors.append(dict(field="spec_get_rules", reason="扫描发现尚未领取的适用规则"))
+        if ctx.get("blockers"):
+            errors.append(dict(field="spec_lint_files", reason="仍有未解决的阻塞项", codes=ctx["blockers"]))
+    errors.extend(specialist_errors(obj, role, repos=repos, catalog=ctx.get("quality_checks"),
+        loaded=ctx.get("loaded_rule_codes") or [], exempted=ctx.get("exempted", []),
+        changed=changed, probes=probes, open_codes=ctx.get("open_codes", [])))
+    if errors:
+        guard.reject(ctx, obj, errors, tree)
+
+
+def compact_rules(data, previous, known):
+    """Allow deltas only after a matching full response in this execution."""
+    if not data.get("rules_sha256") or "rules" not in data:
+        return previous
+    hashes = {r["rule_code"]: digest(r) for r in data["rules"]}
+    if known and previous and known == previous[0]:
+        old = previous[1]
+        data["rule_codes"] = list(hashes)
+        if known == data["rules_sha256"]:
+            data.pop("rules")
+            data["unchanged"] = True
+        elif data.get("incremental"):
+            data["rules"] = [r for r in data["rules"] if old.get(r["rule_code"]) != hashes[r["rule_code"]]]
+            data["removed_codes"] = sorted(set(old) - set(hashes))
+            data["delta"] = True
+    return data["rules_sha256"], hashes

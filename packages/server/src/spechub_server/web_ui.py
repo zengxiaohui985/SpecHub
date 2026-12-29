@@ -210,6 +210,20 @@ async function doKeyLogin(e){
 """
 )
 
+_QUALITY_CSS = """
+.quality{display:grid;gap:12px;min-width:0;font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+.quality summary{cursor:pointer;padding:6px 0}
+.quality article{border-top:1px solid var(--bd-soft);padding:10px 0}
+.quality select{max-width:100%;width:auto;font-size:12px}
+.quality .q-line{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.quality .q-muted{font-size:12px;color:var(--sub);font-weight:400}
+.quality .q-source{padding:10px 12px;border-radius:10px;background:var(--content);font-size:12px}
+.quality .q-source{margin:6px 0}
+.quality [data-q-extra]{margin-top:8px}
+.quality [data-q-extra] input[type=text]{width:100%}
+.quality [hidden]{display:none!important}
+"""
+
 _APP_HTML = (
     r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -338,18 +352,23 @@ textarea{width:100%;resize:vertical;line-height:1.6}
 .row-cost-val{font-size:12px;font-weight:600;color:var(--fg)}
 .row-cost-lbl{font-size:12px;color:var(--sub)}
 
-/* Mini 5-step dot bar */
-.mini-prog{width:176px;flex-shrink:0;display:flex;flex-direction:column;gap:6px}
-.mini-dots{display:flex;align-items:center}
-.mdot{width:10px;height:10px;border-radius:99px;flex-shrink:0;background:var(--bd)}
-.mdot.done{background:var(--ok)}
-.mdot.pri{background:var(--pri);box-shadow:0 0 0 3px var(--pri-soft);animation:shPulse 2s ease-in-out infinite}
-.mdot.warn{background:var(--warn);box-shadow:0 0 0 3px var(--warn-soft);animation:shPulse 2s ease-in-out infinite}
-.mdot.err{background:var(--err);box-shadow:0 0 0 3px var(--err-soft)}
-.mline{height:2px;flex:1;min-width:14px;background:var(--bd)}
-.mline.done{background:var(--ok)}
-.mini-lbl{font-size:12px;color:var(--sub)}
+.mini-prog{width:clamp(336px,30vw,450px);max-width:100%;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px;list-style:none;flex-shrink:0;margin:0;padding:0}
+.flow-cell,.jstep{--tone:var(--sub);--bar:var(--bd)}
+.flow-cell{display:grid;gap:7px;justify-items:center;font-size:12px;color:var(--tone);white-space:nowrap}
+.flow-cell:before{content:"";display:block;width:100%;height:5px;border-radius:8px;background:var(--bar)}
+.flow-cell.done,.jstep.done{--tone:var(--ok);--bar:var(--ok)}
+.flow-cell.pri,.jstep.pri{--tone:var(--pri);--bar:var(--pri)}
+.flow-cell.warn,.jstep.warn{--tone:var(--warn);--bar:var(--warn)}
+.flow-cell.err,.jstep.err{--tone:var(--err);--bar:var(--err)}
+.flow-cell.skip:before{background:repeating-linear-gradient(110deg,var(--sub) 0 2px,transparent 2px 5px);opacity:.6}
+.flow-cell[aria-current]{font-weight:700}
+.flow-cell[aria-current]:before{box-shadow:0 0 0 3px color-mix(in srgb,var(--bar) 14%,transparent)}
+.row-title,.row-meta,.kcard-title,.kcard-meta{overflow-wrap:anywhere}
+.row-meta .mono{min-width:0;white-space:normal}
 
+@media(max-width:420px){
+  .mini-prog{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:10px}
+}
 /* Toolbar & Recessed Segmented Controls */
 .toolbar{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;box-shadow:var(--shadow)}
 .tb-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:0}
@@ -367,10 +386,6 @@ textarea{width:100%;resize:vertical;line-height:1.6}
 .feature-card .f-btn{background:#ffffff;color:#111827;border:none;border-radius:8px;padding:8px 14px;font-size:12px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:opacity .14s}
 .feature-card .f-btn:hover{opacity:.92}
 
-.review-nav{background:var(--feature);color:var(--feature-fg);border-radius:12px;padding:10px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.review-nav .rn-btn{background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);color:#fff;border-radius:7px;padding:5px 11px;font-size:12px;cursor:pointer}
-.review-nav .rn-btn:hover:not(:disabled){background:rgba(255,255,255,.18)}
-.review-nav .rn-btn:disabled{opacity:.4;cursor:not-allowed}
 
 .scope-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .org-chip{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:9px;border:1px solid var(--bd);background:var(--card);color:var(--fg-2);font-size:12px;cursor:pointer;transition:background .14s,border-color .14s}
@@ -414,20 +429,29 @@ tr.drill-row.active-row .drill-ind{color:var(--pri);font-weight:600}
 .skel{border-radius:10px;background:linear-gradient(90deg,var(--content) 25%,var(--bd-soft) 50%,var(--content) 75%);background-size:200% 100%;animation:shSkel 1.4s ease infinite;min-height:68px}
 @keyframes shSkel{0%{background-position:200% 0}100%{background-position:-200% 0}}
 
-/* Team Kanban & Grouped Story List — Fluid 5-Column Grid */
+/* Team board and grouped story list */
 .sel-wrap{position:relative;display:inline-flex;align-items:center}
 .sel-wrap select{appearance:none;-webkit-appearance:none;padding:7px 28px 7px 11px;cursor:pointer}
 .sel-wrap::after{content:"▾";position:absolute;right:10px;pointer-events:none;font-size:12px;color:var(--sub)}
 .toolbar-sep{width:100%;height:1px;background:var(--bd-soft);margin:2px 0}
-.kanban{display:grid;grid-template-columns:repeat(5,minmax(224px,1fr));gap:12px;overflow-x:auto;padding-bottom:8px;align-items:stretch}
-.kcol{background:var(--content);border:1px solid var(--bd);border-radius:14px;min-width:224px;display:flex;flex-direction:column;overflow:hidden}
-.kcol-hdr{background:var(--card);border-bottom:1px solid var(--bd);padding:12px 14px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-shrink:0}
-.kcol-hdr-left{display:flex;align-items:center;gap:10px;min-width:0}
-.kcol-idx{width:24px;height:24px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:700;flex-shrink:0}
-.kcol-title{font-size:12px;font-weight:700;color:var(--fg);line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kcol-sub{font-size:12px;color:var(--sub);line-height:1.25;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kcol-cnt{min-width:24px;height:24px;padding:0 8px;border-radius:99px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
-.kcol-body{padding:12px;display:flex;flex-direction:column;gap:10px;flex:1;min-height:300px;max-height:calc(100vh - 340px);overflow-y:auto}
+.kanban{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;align-items:stretch}
+.kcol{background:var(--content);border:1px solid var(--bd);border-radius:14px;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+.kcol-hdr{background:var(--card);border-top:3px solid var(--lane);border-bottom:1px solid var(--bd);padding:12px 10px;display:flex;justify-content:space-between;align-items:center;gap:4px}
+.kcol-hdr-left{display:flex;align-items:center;gap:7px;min-width:0}
+.kcol-idx,.kcol-cnt{min-width:22px;height:22px;display:grid;place-items:center;color:var(--lane);background:color-mix(in srgb,var(--lane) 10%,transparent);font-size:12px;font-weight:600;flex-shrink:0}
+.kcol-idx{border-radius:6px}
+.kcol-cnt{border-radius:99px;padding:0 5px}
+.kcol-title{font-size:13px;font-weight:700;color:var(--fg);line-height:1.3}
+.kcol-sub{font-size:12px;color:var(--sub);line-height:1.3;margin-top:2px}
+.kcol-body{padding:8px;display:flex;flex-direction:column;gap:10px;flex:1;min-height:160px;max-height:max(320px,calc(100vh - 340px));overflow-y:auto}
+.board-group{display:grid;gap:10px}
+.board-group-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,235px),1fr));gap:10px}
+.kanban .kcard{padding:12px 10px}
+.kcard .badge{white-space:normal}
+.kcard-foot{flex-wrap:wrap}
+@media(max-width:1320px){.kanban{grid-template-columns:repeat(3,minmax(0,1fr))}.kcol-body{min-height:104px}.kanban .kcol-empty{min-height:84px}}
+@media(max-width:620px){.kanban{grid-template-columns:repeat(2,minmax(0,1fr))}.kcol-idx{display:none}.kcol-hdr{padding:10px 8px}.kcol-body{padding:5px}.kanban .kcard{padding:8px}}
+
 .kcol-empty{flex:1;min-height:140px;border:1px dashed var(--bd);border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--sub);opacity:.62}
 .kcard{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:13px 14px;display:flex;flex-direction:column;gap:9px;cursor:pointer;box-shadow:0 2px 6px rgba(15,23,42,.05),0 1px 2px rgba(15,23,42,.03);transition:transform .14s,box-shadow .14s,border-color .14s}
 .kcard:hover{border-color:var(--pri-bd);transform:translateY(-1px);box-shadow:0 8px 18px rgba(15,23,42,.09)}
@@ -445,23 +469,10 @@ tr.drill-row.active-row .drill-ind{color:var(--pri);font-weight:600}
 .sgroup-row:hover{background:var(--content)}
 
 /* Full-Workspace Requirement Detail View */
-.detail-head{display:flex;flex-direction:column;gap:8px}
-.detail-title{font-size:20px;font-weight:700;margin:0;line-height:1.35}
-.journey-card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:18px 24px;overflow-x:auto;box-shadow:var(--shadow)}
-.journey{display:flex;align-items:flex-start;min-width:520px}
-.jstep{display:flex;align-items:flex-start;flex:1}
-.jstep:last-child{flex:0 0 auto}
-.jnode{display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;min-width:86px}
-.jcircle{width:28px;height:28px;border-radius:99px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;border:1.5px solid var(--bd);background:var(--content);color:var(--sub)}
-.jcircle.done{background:var(--ok);border-color:var(--ok);color:#fff}
-.jcircle.cur{border:2px solid var(--pri);background:var(--pri-soft);color:var(--pri);animation:shPulse 2s ease-in-out infinite}
-.jcircle.warn{border:2px solid var(--warn);background:var(--warn-soft);color:var(--warn);animation:shPulse 2s ease-in-out infinite}
-.jcircle.err{border:2px solid var(--err);background:var(--err-soft);color:var(--err)}
-.jline{height:2px;flex:1;margin:13px 8px 0;background:var(--bd)}
-.jline.done{background:var(--ok)}
-.jlbl{font-size:12px;font-weight:600;color:var(--sub)}
-.jlbl.on{color:var(--fg)}
-.jsub{font-size:12px;color:var(--sub)}
+@media(max-width:1040px){
+  .row-card,.sgroup-row{flex-wrap:wrap;gap:14px}
+  .mini-prog{order:3;width:100%}
+}
 
 .callout{border:1px solid var(--bd);border-radius:12px;padding:16px 20px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
 .callout.warn{background:var(--warn-soft);border-color:var(--warn-bd)}
@@ -471,16 +482,13 @@ tr.drill-row.active-row .drill-ind{color:var(--pri);font-weight:600}
 .callout-title{font-size:14px;font-weight:600;color:var(--fg)}
 .callout-desc{font-size:12px;color:var(--sub);margin-top:3px}
 
-.detail-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:20px;align-items:start}
 .span-8{grid-column:span 8}.span-4{grid-column:span 4}
 .span-7{grid-column:span 7}.span-6{grid-column:span 6}.span-5{grid-column:span 5}.span-12{grid-column:span 12}
-.detail-main{background:var(--card);border:1px solid var(--bd);border-radius:16px;overflow:hidden;box-shadow:var(--shadow)}
 .tabs{display:flex;gap:22px;padding:0 20px;border-bottom:1px solid var(--bd);overflow-x:auto;white-space:nowrap}
 .tab-btn{padding:12px 0;border:none;border-bottom:2px solid transparent;background:none;color:var(--sub);font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
 .tab-btn:hover{color:var(--fg)}
 .tab-btn.active{color:var(--pri);border-bottom-color:var(--pri);font-weight:600}
 .tab-body{padding:20px;display:flex;flex-direction:column;gap:20px}
-.rail{display:flex;flex-direction:column;gap:14px;position:sticky;top:76px}
 .kv-row{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;font-size:12px}
 .kv-k{color:var(--sub);white-space:nowrap}
 .kv-v{text-align:right;color:var(--fg);word-break:break-word}
@@ -505,36 +513,47 @@ details.dbg>summary::-webkit-details-marker{display:none}
 details.dbg[open]>summary{color:var(--fg);margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--bd)}
 .dbg-row{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--sub);padding:3px 0;flex-wrap:wrap}
 
-/* Artifacts Full-Width Document Studio (Stage-Grouped Chinese Navigation) */
+/* Artifacts Full-Width Split-Pane Document Studio */
 .tab-body.flush{padding:0;gap:0}
-.art-studio{display:grid;grid-template-columns:272px minmax(0,1fr);min-height:660px}
-@media (max-width:960px){.art-studio{grid-template-columns:1fr}}
-.art-nav{background:var(--sidebar);border-right:1px solid var(--bd);padding:16px 12px;display:flex;flex-direction:column;justify-content:flex-start;gap:14px;overflow-y:auto;width:100%;height:auto;position:static}
-@media (max-width:960px){.art-nav{border-right:none;border-bottom:1px solid var(--bd);max-height:none}}
-.stage-grp{display:flex;flex-direction:column;gap:4px}
-.stage-hdr{display:flex;align-items:center;justify-content:space-between;padding:0 8px 4px;font-size:12px;font-weight:700;color:var(--sub)}
+.art-studio{display:grid;grid-template-columns:280px minmax(0,1fr);height:calc(100vh - 110px);min-height:560px;overflow:hidden}
+.art-studio.nav-collapsed{grid-template-columns:minmax(0,1fr)}
+.art-studio.nav-collapsed .art-nav{display:none}
+@media (max-width:960px){.art-studio{grid-template-columns:1fr;height:auto;overflow:visible}}
+.art-nav{background:var(--sidebar);border-right:1px solid var(--bd);padding:10px 10px 16px;display:flex;flex-direction:column;justify-content:flex-start;gap:10px;overflow-y:auto;overscroll-behavior:contain;width:100%;height:100%;min-height:0;position:static}
+@media (max-width:960px){.art-nav{border-right:none;border-bottom:1px solid var(--bd);height:auto;max-height:280px}}
+.art-nav-search{position:sticky;top:-10px;z-index:2;background:var(--sidebar);padding:4px 0 6px;margin:-4px 0 0}
+.art-nav-search input{width:100%;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--bd);background:var(--card);color:var(--fg);font-size:12px;outline:none}
+.art-nav-search input:focus{border-color:var(--pri)}
+.stage-grp{display:flex;flex-direction:column;gap:3px}
+.stage-hdr{width:100%;border:0;background:transparent;display:flex;align-items:center;justify-content:space-between;padding:5px 8px;border-radius:7px;font-size:12px;font-weight:700;color:var(--sub);cursor:pointer;text-align:left;transition:background .12s,color .12s}
+.stage-hdr:hover{background:var(--hover);color:var(--fg)}
+.stage-caret{display:inline-block;width:12px;font-size:11px;color:var(--sub);margin-right:4px;text-align:center}
 .stage-num{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:5px;background:var(--recessed);color:var(--fg-2);font-size:12px;font-weight:700;margin-right:6px}
-.doc-item{width:100%;text-align:left;padding:10px 11px;border-radius:9px;border:1px solid transparent;background:transparent;color:var(--fg);cursor:pointer;display:flex;flex-direction:column;gap:4px;transition:background .12s,border-color .12s;position:relative}
+.stage-grp-list{display:flex;flex-direction:column;gap:2px}
+.stage-grp.collapsed .stage-grp-list{display:none}
+.doc-item{width:100%;text-align:left;padding:8px 10px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--fg);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:background .12s,border-color .12s;position:relative}
 .doc-item:hover{background:var(--hover)}
 .doc-item.active{background:var(--card);border-color:var(--bd);box-shadow:var(--shadow-ctrl)}
-.doc-item.active::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:3px;border-radius:0 3px 3px 0;background:var(--pri)}
-.doc-item-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.doc-item-title{font-size:13px;font-weight:600;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.doc-item-sub{font-size:12px;color:var(--sub);display:flex;align-items:center;justify-content:space-between;gap:6px}
+.doc-item.active::before{content:"";position:absolute;left:0;top:7px;bottom:7px;width:3px;border-radius:0 3px 3px 0;background:var(--pri)}
+.doc-item-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.doc-item-title{font-size:12.5px;font-weight:600;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.doc-item-sub{font-size:11.5px;color:var(--sub);display:flex;align-items:center;justify-content:space-between;gap:6px}
 .art-item{width:100%;text-align:left;padding:10px 11px;border-radius:10px;border:1px solid var(--bd);background:var(--content);color:var(--fg);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:border-color .14s}
 .art-item.active{background:var(--pri-soft);border-color:var(--pri-bd)}
-.art-main{display:flex;flex-direction:column;min-width:0;background:var(--card)}
-.art-header{padding:16px 22px 14px;border-bottom:1px solid var(--bd-soft);display:flex;flex-direction:column;gap:12px}
-.art-cn-title{font-size:17px;font-weight:700;margin:0;line-height:1.3;display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--fg)}
-.art-meta-line{font-size:12px;color:var(--sub);margin-top:4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.art-main{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;overflow:hidden;background:var(--card)}
+.art-header{padding:11px 18px 10px;border-bottom:1px solid var(--bd-soft);display:flex;flex-direction:column;gap:8px;flex-shrink:0}
+.art-title-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.art-cn-title{font-size:16px;font-weight:700;margin:0;line-height:1.3;display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--fg)}
+.art-meta-line{font-size:11.5px;color:var(--sub);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .art-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .art-toolbar .spacer{flex:1 1 auto}
-.art-body-wrap{padding:14px 20px 18px;display:flex;flex-direction:column;gap:10px;flex:1;min-width:0}
-.art-ver-banner{border:1px solid var(--warn-bd);background:var(--warn-soft);color:var(--warn);border-radius:9px;padding:9px 13px;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.art-frame{width:100%;height:72vh;min-height:500px;border:1px solid var(--bd);border-radius:10px;background:var(--card);display:block}
+.art-body-wrap{padding:0;display:flex;flex-direction:column;gap:0;flex:1;min-width:0;min-height:0;overflow:hidden}
+.art-ver-banner{border-bottom:1px solid var(--warn-bd);background:var(--warn-soft);color:var(--warn);padding:7px 18px;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;flex-shrink:0}
+.art-frame{width:100%;flex:1;height:100%;min-height:0;border:0;border-radius:0;background:var(--card);display:block}
+@media (max-width:960px){.art-frame{height:68vh;flex:none}}
 .art-chk{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--sub);cursor:pointer;user-select:none}
-.art-foot{padding:9px 22px;border-top:1px solid var(--bd-soft);background:var(--content);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--sub)}
-pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.65;color:var(--fg);max-height:72vh;overflow:auto;background:var(--content);border:1px solid var(--bd);border-radius:10px;padding:14px 16px}
+.art-foot{padding:6px 18px;border-top:1px solid var(--bd-soft);background:var(--content);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--sub);flex-shrink:0}
+pre.doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.65;color:var(--fg);flex:1;height:100%;min-height:0;max-height:none;overflow:auto;background:var(--content);border:0;border-radius:0;padding:16px 20px}
 pre.code-doc{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6;color:var(--fg);background:var(--content);border:1px solid var(--bd);border-radius:10px;padding:12px}
 
 /* Token stacked bars & tables */
@@ -579,10 +598,13 @@ td.num,th.num{text-align:right}
 
 @media (max-width:1180px){
   .span-8,.span-4,.span-7,.span-6,.span-5{grid-column:span 12}
-  .rail{position:static}
   .kpi-4,.kpi-5{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .kanban{grid-template-columns:repeat(5,260px)}
+
 }
+@media (min-width:761px){.mobile-account{display:none}}
+.toolbar .tb-left{flex:1 1 540px}
+.toolbar .sel-wrap,.toolbar select{max-width:100%}
+.toolbar .seg{max-width:100%;flex-wrap:wrap}
 @media (max-width:760px){
   .app{flex-direction:column}
   .app>aside{width:100%;height:auto;position:static;border-right:none;border-bottom:1px solid var(--bd)}
@@ -590,12 +612,27 @@ td.num,th.num{text-align:right}
   .side-top{padding:10px 12px;gap:10px}
   .nav-group{display:none}
   nav{flex-direction:row;overflow-x:auto;padding-bottom:2px}
-  .nav-btn{width:auto;white-space:nowrap}
+  #admin-nav-group:not(.hidden){display:contents}
+  .nav-btn{width:auto;white-space:nowrap;flex-shrink:0}
+  .side-top{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
+  .side-top nav{grid-column:1/-1}
+  .mobile-account{display:flex;gap:14px}
+  .toolbar .tb-left{flex-basis:100%}
+  #analytics-filter-bar .seg{display:grid;grid-template-columns:repeat(5,1fr);width:100%}
+  .toolbar .pill{padding:7px 6px}
+  #analytics-filter-bar .pill{padding:7px 0;white-space:normal}
+  #team-search,#mem-search{flex-basis:100%!important;max-width:none!important}
+  .hdr-sub{display:none}
+  .kcard .badge{max-width:100%;overflow-wrap:anywhere}
+  .alert-card{flex-wrap:wrap}
+  .team-dates{flex-wrap:wrap}
+  .team-dates input{min-width:0;flex:1;width:115px}
+  .stat-cell{padding:11px 12px}
   .side-foot{display:none}
   header{padding:10px 14px}
   main{padding:16px 14px 36px}
   .row-card,.sgroup-row{flex-direction:column;align-items:stretch;gap:12px}
-  .mini-prog{width:100%}
+  .mini-prog{width:100%;order:0}
   .row-right{justify-content:space-between;padding-top:10px;border-top:1px solid var(--bd-soft)}
   .row-cost{text-align:left}
   .kpi-3{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
@@ -615,7 +652,11 @@ td.num,th.num{text-align:right}
           <div class="brand-sub">研发协作台</div>
         </div>
       </button>
-      <nav>
+      <div class="mobile-account">
+        <button class="btn-link" onclick="openAccountModal()">账号凭据</button>
+        <button class="btn-link" onclick="doLogout()">退出</button>
+      </div>
+      <nav aria-label="工作台导航">
         <button class="nav-btn active" data-view="my" onclick="switchView('my')">
           <span class="nav-lbl">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
@@ -697,17 +738,19 @@ td.num,th.num{text-align:right}
     <header>
       <div id="hdr-left" class="hdr-left">
         <h1 class="hdr-title">我的需求</h1>
-        <p class="hdr-sub">只把需要你拍板的放最上面，其余安静追踪</p>
+        <p class="hdr-sub">前端和后端分别计为一项任务</p>
       </div>
       <div class="hdr-actions">
-        <label class="chk"><input type="checkbox" id="auto-refresh" checked> 15s 自动刷新</label>
+        <label class="chk"><input type="checkbox" id="auto-refresh" title="每 15 秒尝试刷新，编辑、确认和阅读文档时暂停" checked> 每 15 秒刷新</label>
         <button class="btn" id="theme-btn" onclick="toggleTheme()">深色模式</button>
         <button class="btn" onclick="refreshCurrent(true)">刷新</button>
-        <button class="btn btn-pri" onclick="openModal('guide-modal')">+ 起单说明</button>
+        <button class="btn btn-pri" onclick="openModal('guide-modal')">发起需求指南</button>
       </div>
     </header>
 
     <main>
+      <div id="refresh-warning" class="callout warn hidden" role="status"></div>
+      <div id="history-limit" class="hidden" role="status" style="font-size:12px;color:var(--sub)">在办和暂停的需求全部显示。历史需求只加载最近更新的 300 条，列表筛选和统计仅覆盖已加载的数据。</div>
       <!-- VIEW: MY REQUIREMENTS -->
       <section id="view-my" style="display:flex;flex-direction:column;gap:20px"></section>
 
@@ -741,26 +784,26 @@ td.num,th.num{text-align:right}
         <div id="eff-hero" class="two-col" style="align-items:stretch"></div>
         <div class="two-col" style="align-items:start">
           <div class="card span-7">
-            <div class="sec-hdr"><div><h2 class="sec-title">各组织研发效能对比</h2><p class="sec-sub">父组织自动汇总全部下级子组织；点击表头排序，点击组织行锁定筛选作用域</p></div></div>
+            <div class="sec-hdr"><div><h2 class="sec-title">组织效能对比</h2><p class="sec-sub">含下级组织。无返工指任务在代码确认时从未被退回。</p></div></div>
             <div id="eff-orgs-table" class="table-wrap"></div>
           </div>
           <div class="card span-5">
-            <div class="sec-hdr"><div><h2 class="sec-title">模型 Token 构成对比</h2><p class="sec-sub">实色=输入 / 斜纹=输出 / 反斜纹=缓存命中，直接标出明细不靠悬停</p></div></div>
+            <div class="sec-hdr"><div><h2 class="sec-title">各模型 Token 用量</h2><p class="sec-sub">实色表示输入，斜纹表示输出，反斜纹表示缓存命中。</p></div></div>
             <div id="chart-models"></div>
           </div>
         </div>
         <div class="two-col">
           <div class="card span-6">
-            <div class="sec-hdr"><div><h2 class="sec-title">各角色阶段均耗与成本</h2><p class="sec-sub">含总指挥主会话成本，辅助选型 Flash 与强模型</p></div></div>
+            <div class="sec-hdr"><div><h2 class="sec-title">各角色耗时与 Token 用量</h2></div></div>
             <div id="roles-table" class="table-wrap"></div>
           </div>
           <div class="card span-6">
-            <div class="sec-hdr"><div><h2 class="sec-title">确认节点决策与等待耗时</h2><p class="sec-sub">统计通过、退回与微调比例及人均等待时长</p></div></div>
+            <div class="sec-hdr"><div><h2 class="sec-title">人工确认结果与耗时</h2><p class="sec-sub">按确认次数统计，平平均等待时间只计已处理的请求。</p></div></div>
             <div id="gates-table" class="table-wrap"></div>
           </div>
         </div>
         <div class="card">
-          <div class="sec-hdr"><div><h2 class="sec-title">规范扫描与误报豁免率</h2><p class="sec-sub">高豁免率规则需优先调优减少误报</p></div></div>
+          <div class="sec-hdr"><div><h2 class="sec-title">代码规范检查与豁免</h2><p class="sec-sub">豁免率为已豁免项占该规则全部检查结果的比例。</p></div></div>
           <div id="rules-table" class="table-wrap"></div>
         </div>
       </section>
@@ -770,12 +813,12 @@ td.num,th.num{text-align:right}
         <div id="mon-kpis" class="stat-strip"></div>
         <div class="two-col" style="align-items:start">
           <div class="card span-7">
-            <div class="sec-hdr"><div><h2 class="sec-title">需要立即介入的运行告警</h2><p class="sec-sub">熔断保护与长时在途任务优先置顶，支持直达现场处置</p></div></div>
+            <div class="sec-hdr"><div><h2 class="sec-title">需跟进的任务</h2><p class="sec-sub">运行满 10 分钟仍未返回结果的任务会在这里显示。</p></div></div>
             <div id="mon-alerts" style="display:flex;flex-direction:column;gap:10px"></div>
           </div>
           <div class="card span-5">
             <div class="sec-hdr">
-              <div><h2 class="sec-title">错误码分布排行</h2><p class="sec-sub">点击任一错误码联动过滤下方异常流水</p></div>
+              <div><h2 class="sec-title">按错误码统计</h2><p class="sec-sub">点击错误码可筛选最近 20 条记录。</p></div>
               <button id="btn-clr-err" class="btn btn-sm hidden" onclick="clearErrFilter()">清除筛选 ×</button>
             </div>
             <div id="chart-errors"></div>
@@ -783,12 +826,12 @@ td.num,th.num{text-align:right}
         </div>
         <div class="two-col" style="align-items:start">
           <div class="card span-7">
-            <div class="sec-hdr"><div><h2 class="sec-title">最近异常与拦截流水</h2><p id="err-filter-lbl" class="sec-sub">全部错误码</p></div></div>
+            <div class="sec-hdr"><div><h2 class="sec-title">最近 20 条异常与拦截记录</h2><p id="err-filter-lbl" class="sec-sub">全部错误码</p></div></div>
             <div id="recent-errors-table" class="table-wrap"></div>
           </div>
           <div class="card span-5">
             <div class="sec-hdr">
-              <div><h2 class="sec-title">MCP 工具调用热力榜</h2><p class="sec-sub">按异常数 / 调用量 / P95 排序</p></div>
+              <div><h2 class="sec-title">MCP 工具调用统计</h2><p class="sec-sub">95% 的调用耗时不超过 P95 所示的值。</p></div>
               <div class="seg">
                 <button class="pill active" data-sort="errors" onclick="setToolSort('errors')">异常</button>
                 <button class="pill" data-sort="calls" onclick="setToolSort('calls')">调用</button>
@@ -812,12 +855,12 @@ td.num,th.num{text-align:right}
       <!-- VIEW: PLATFORM SETTINGS (ADMIN ONLY) -->
       <section id="view-settings" class="hidden" style="display:flex;flex-direction:column;gap:16px">
         <div class="card">
-          <div class="sec-hdr"><div><h2 class="sec-title">服务端运行状态</h2><p class="sec-sub">个人外部平台账号（禅道 / Apifox / GitHub）仅存各自本机 <code>~/.spechub/config.json</code>（权限 <code>0600</code>），中心库不收集</p></div></div>
+          <div class="sec-hdr"><div><h2 class="sec-title">服务状态</h2><p class="sec-sub">禅道、Apifox 等外部平台的个人凭据请在本机配置。</p></div></div>
           <div id="sys-strip" class="sys-strip"></div>
         </div>
         <div class="two-col">
           <div class="card span-5">
-            <div class="sec-hdr"><div><h2 class="sec-title">登记 / 更新项目与信任仓库</h2><p class="sec-sub">写入中心库 <code>projects</code> 表，用于核验仓库归属与默认技术栈 Profile</p></div></div>
+            <div class="sec-hdr"><div><h2 class="sec-title">项目配置</h2><p class="sec-sub">项目编码相同时会更新已有配置。</p></div></div>
             <div style="display:flex;flex-direction:column;gap:10px">
               <div><label class="field-lbl" for="proj-key">项目编码 (<code>project_key</code>)</label><input id="proj-key" class="input mono" style="width:100%" placeholder="例如：sh-born"></div>
               <div><label class="field-lbl" for="proj-name">项目名称</label><input id="proj-name" class="input" style="width:100%" placeholder="例如：上海出生一件事"></div>
@@ -830,7 +873,7 @@ td.num,th.num{text-align:right}
             </div>
           </div>
           <div class="card span-7">
-            <div class="sec-hdr"><div><h2 class="sec-title">已登记项目与仓库</h2><p class="sec-sub">点击「编辑」回填左侧表单更新</p></div></div>
+            <div class="sec-hdr"><div><h2 class="sec-title">已登记项目与仓库</h2><p class="sec-sub">选择「编辑」可修改项目配置。</p></div></div>
             <div id="projects-table" class="table-wrap"></div>
           </div>
         </div>
@@ -843,14 +886,13 @@ td.num,th.num{text-align:right}
 <div id="guide-modal" class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="guide-modal-title" onclick="if(event.target===this)closeModal('guide-modal')">
   <div class="modal">
     <div style="display:flex;justify-content:space-between;align-items:center">
-      <h2 id="guide-modal-title" style="margin:0;font-size:15px;font-weight:700">在终端发起一条新需求</h2>
+      <h2 id="guide-modal-title" style="margin:0;font-size:15px;font-weight:700">在 OpenCode 中发起或继续需求</h2>
       <button class="btn btn-sm" aria-label="关闭说明弹窗" onclick="closeModal('guide-modal')">关闭</button>
     </div>
-    <p style="margin:0;font-size:12px;color:var(--sub);line-height:1.6">打开 OpenCode 2.x 并切换到 <code>spechub</code>，发送下面任意一句话即可。创建后会自动同步到这里：</p>
+    <p style="margin:0;font-size:12px;color:var(--sub);line-height:1.6">切换到 <code>spechub</code>，按实际情况替换示例中的单号、路径或仓库名。创建后可在看板查看进度。</p>
     <pre class="code-doc">用 spechub 做禅道需求 #78155
 用 spechub 做一个后端需求，文档在 ./req.docx，仓库 demo-service
-继续 SH-20261225-02（中断或重启后无损续跑）</pre>
-    <div style="display:flex;justify-content:flex-end"><button class="btn btn-pri" onclick="closeModal('guide-modal')">知道了</button></div>
+继续 SH-20261225-02</pre>
   </div>
 </div>
 
@@ -870,68 +912,36 @@ td.num,th.num{text-align:right}
 
 <script>
 const INITIAL_VIEW = "__INITIAL_VIEW__";
-const ALL_GATES = [
-  ["confirm_design_scope", "① 范围"],
-  ["confirm_design", "② 设计"],
-  ["confirm_code", "③ 代码"],
-  ["git_authorize", "④ 提交"]
+// One ordered workflow for the role strip, board lanes, detail timeline and metrics.
+// Human decisions never count as worker agents.
+const WORKFLOW = [
+  { stage:"REQUIREMENT_RUNNING", key:"requirement", label:"需求分析", sub:"梳理业务范围", color:"var(--pri)" },
+  { stage:"SCOPE_CONFIRMING", key:"confirm_design_scope", label:"范围确认", gate:1 },
+  { stage:"DESIGN_RUNNING", key:"design", label:"方案设计", sub:"设计技术方案", color:"var(--c2)" },
+  { stage:"DESIGN_CONFIRMING", key:"confirm_design", label:"方案确认", gate:2 },
+  { stage:"DEVELOPMENT_RUNNING", key:"development", label:"代码开发", sub:"实现与自检", color:"var(--c1)" },
+  { stage:"REVIEW_RUNNING", key:"code-review", label:"代码评审", sub:"独立审查变更", color:"var(--c4)" },
+  { stage:"TEST_ANALYSIS_RUNNING", key:"test-analysis", label:"测试分析", sub:"静态分析与复测", color:"var(--c3)" },
+  { stage:"CODE_CONFIRMING", key:"confirm_code", label:"代码确认", gate:3 },
+  { stage:"DELIVERY_RUNNING", key:"delivery", label:"交付准备", sub:"整理交付材料", color:"var(--ok)" },
+  { stage:"COMMIT_CONFIRMING", key:"git_authorize", label:"提交授权", gate:4 }
 ];
-const STEPS = [
-  { key: "req",      label: "需求提取", owner: "AI" },
-  { key: "scope",    label: "范围确认", owner: "你" },
-  { key: "design",   label: "方案设计", owner: "AI" },
-  { key: "dev",      label: "编码自检", owner: "AI" },
-  { key: "delivery", label: "评审交付", owner: "你 + AI" }
-];
-const STAGE_TO_STEP = {
-  REQUIREMENT_RUNNING: 0,
-  SCOPE_CONFIRMING: 1,
-  DESIGN_RUNNING: 2,
-  DESIGN_CONFIRMING: 2,
-  DEVELOPMENT_RUNNING: 3,
-  REVIEW_RUNNING: 4,
-  TEST_ANALYSIS_RUNNING: 4,
-  CODE_CONFIRMING: 4,
-  TWEAK_RUNNING: 4,
-  DELIVERY_RUNNING: 4,
-  COMMIT_CONFIRMING: 4,
-  COMPLETED: 5
-};
-const STAGE_TEXT = {
-  REQUIREMENT_RUNNING: "AI 正在提取需求",
-  SCOPE_CONFIRMING: "等你确认范围",
-  DESIGN_RUNNING: "AI 正在设计方案",
-  DESIGN_CONFIRMING: "等你确认方案",
-  DEVELOPMENT_RUNNING: "AI 正在编码自检",
-  REVIEW_RUNNING: "AI 正在评审代码",
-  TEST_ANALYSIS_RUNNING: "AI 正在执行独立测试分析",
-  CODE_CONFIRMING: "等你确认代码",
-  TWEAK_RUNNING: "AI 正在轻量微调",
-  DELIVERY_RUNNING: "AI 正在整理交付物",
-  COMMIT_CONFIRMING: "等你确认提交",
-  COMPLETED: "已完成交付"
-};
+const AGENT_STEPS = WORKFLOW.filter(step => !step.gate);
+const GATE_SHORT = Object.fromEntries(WORKFLOW.filter(step => step.gate).map(step => [step.key, step.label]));
+const ROLE_LABELS = {orchestrator:"主会话调度", ...Object.fromEntries(AGENT_STEPS.map(step => [step.key, step.label]))};
+const STAGE_TEXT = Object.fromEntries(WORKFLOW.map(step => [step.stage, step.label]));
+Object.assign(STAGE_TEXT, {TWEAK_RUNNING:"代码微调", COMPLETED:"已交付"});
+function currentStep(t){
+  const stage = t.current_stage === "TWEAK_RUNNING" ? "DEVELOPMENT_RUNNING" : t.current_stage;
+  return WORKFLOW.find(step => step.stage === stage);
+}
 const GATE_LABELS = {
-  confirm_design_scope: "确认需求范围与拟改仓库",
-  confirm_design: "确认方案设计",
-  confirm_code: "确认代码评审结果",
-  git_authorize: "确认提交与发布"
+  confirm_design_scope: "确认需求范围和待修改仓库",
+  confirm_design: "确认技术方案",
+  confirm_code: "确认代码变更、评审与测试结果",
+  git_authorize: "授权提交和推送代码"
 };
-const GATE_SHORT = {
-  confirm_design_scope: "范围确认",
-  confirm_design: "方案确认",
-  confirm_code: "代码确认",
-  git_authorize: "提交确认"
-};
-const ROLE_LABELS = {
-  orchestrator: "总指挥调度（主对话）",
-  requirement: "需求提取",
-  design: "方案设计",
-  development: "编码自检",
-  "code-review": "独立评审",
-  "test-analysis": "独立测试分析",
-  delivery: "交付收尾"
-};
+
 const STATUS_LABELS = {
   succeeded: "已完成",
   failed: "失败",
@@ -940,14 +950,14 @@ const STATUS_LABELS = {
 };
 const DECISION_LABELS = { approve: "通过", reject: "退回", tweak: "微调", defer: "暂缓提交" };
 const VIEW_META = {
-  my:         ["我的需求", "只把需要你拍板的放最上面，其余安静追踪"],
-  team:       ["团队看板", "按组织与阶段看清全队前后端进展、效率与消耗"],
-  efficiency: ["效能度量", "看成本与质量：各组织对比、通过率、模型消耗与缓存命中"],
-  monitor:    ["运行监控", "看健康与排障：熔断告警、卡单与工具异常"],
-  orgs:       ["组织架构", "系统管理：维护多级树形组织、层级归属与负责人"],
-  roles:      ["角色权限", "系统管理：内置系统管理员/总监/组长/组员，成员关联角色、角色关联权限"],
-  members:    ["成员管理", "系统管理：维护团队账号密码、所属组织、关联角色与 CLI 访问 Key"],
-  settings:   ["平台配置", "系统管理：服务端运行状态与项目信任仓库登记表"]
+  my:         ["我的需求", "前端和后端分别计为一项任务"],
+  team:       ["团队看板", "前端和后端分别计为一项任务"],
+  efficiency: ["效能度量", "按任务统计交付情况、耗时和 Token 用量"],
+  monitor:    ["运行监控", "时间筛选只影响工具记录，不影响当前任务"],
+  orgs:       ["组织架构", "管理组织层级和负责人"],
+  roles:      ["角色权限", "设置各角色可查看的数据和可执行的操作"],
+  members:    ["成员管理", "管理账号、所属组织和角色"],
+  settings:   ["平台配置", "查看服务状态，设置项目和信任仓库"]
 };
 const DATA_SCOPE_LABELS = {
   all: "全部组织",
@@ -971,7 +981,7 @@ const state = {
   teamDateFrom: "",
   teamDateTo: "",
   teamShowAllDone: false,
-  teamShowOrgStats: true,
+  teamShowOrgStats: false,
   teamSearch: "",
   teamOrgId: "all",
   teamSide: "all",
@@ -991,11 +1001,15 @@ const state = {
   showCancelledMy: false,
   showCancelledTeam: false,
   selectedTrackId: null,
-  detailTab: "overview",  // overview | confirm | artifacts | findings | metrics
+  detailTab: "overview",  // detailPages, history or phase-<workflow key>
   selectedArtifactId: null,
   selectedVersionId: null,
   artifactViewMode: null,
   showArtTechPath: false,
+  artNavCollapsed: false,
+  artSearchQuery: "",
+  artStageCollapsed: {},
+  jsonWrap: true,
   showCodeFindings: true,
   showFixedFindingsOnCode: false,
   artifactBodyCache: {},
@@ -1061,6 +1075,7 @@ function fmtDur(ms){
   if(ms == null || ms <= 0) return "-";
   const s = Math.round(ms/1000);
   if(s < 60) return s + "s";
+  if(s >= 3600) return Math.floor(s/3600)+"h "+Math.floor(s%3600/60)+"m";
   return `${Math.floor(s/60)}m ${s%60}s`;
 }
 function srcText(s){
@@ -1080,7 +1095,7 @@ function isDarkTheme(){
 function applyTheme(t){
   document.documentElement.setAttribute("data-theme", t);
   const tb = $("theme-btn");
-  if(tb) tb.textContent = t === "dark" ? "浅色 · 白透黑" : "深色 · 黑透白";
+  if(tb) tb.textContent = t === "dark" ? "浅色模式" : "深色模式";
 }
 function toggleTheme(){
   const next = isDarkTheme() ? "light" : "dark";
@@ -1160,7 +1175,8 @@ function parseHashRoute(){
   const segs = path.split("/");
   const params = new URLSearchParams(qs || "");
   if(segs[0] === "detail" && segs[1]){
-    return { view: "detail", trackId: decodeURIComponent(segs[1]), tab: params.get("tab") || "overview" };
+    try { return { view: "detail", trackId: decodeURIComponent(segs[1]), tab: params.get("tab") || "overview" }; }
+    catch { return null; }
   }
   if(["my","team","efficiency","monitor","orgs","roles","members","settings"].includes(segs[0])){
     return { view: segs[0], org: params.get("org") || "" };
@@ -1171,7 +1187,7 @@ function applyHashRoute(fromNavEvent=false){
   const r = parseHashRoute();
   if(!r) return false;
   if(r.view === "detail" && r.trackId){
-    state.selectedTrackId = r.trackId;
+    if(state.selectedTrackId !== r.trackId) resetDetail(r.trackId);
     state.detailTab = r.tab || "overview";
     switchView("detail", true);
     if(findTrack(r.trackId)) reloadDetail();
@@ -1191,12 +1207,20 @@ function applyHashRoute(fromNavEvent=false){
 }
 
 async function api(path, opts={}){
-  const r = await fetch(path, { ...opts, headers: { "Content-Type":"application/json", ...(opts.headers||{}) }, credentials: "same-origin" });
-  if(r.status === 401){
-    location.href = "/login";
-    return { ok: false, message: "登录已失效" };
+  try{
+    const r = await fetch(path, { ...opts, headers: { "Content-Type":"application/json", ...(opts.headers||{}) }, credentials: "same-origin" });
+    if(r.status === 401){
+      location.href = "/login";
+      return { ok:false, message:"登录已失效" };
+    }
+    const data = await r.json();
+    if(!data || typeof data !== "object") return {ok:false, message:"服务返回的数据格式不正确"};
+    if(!r.ok) return {...data, ok:false, message:data.message || "请求失败 (HTTP "+r.status+")"};
+    return data;
+  } catch {
+    const read = !opts.method || opts.method === "GET";
+    return {ok:false, message:read ? "未能获取数据，请检查连接后刷新" : "未收到有效回执，请刷新核实操作结果后再重试"};
   }
-  return r.json();
 }
 async function doLogout(){
   await fetch("/api/v1/auth/logout", { method: "POST", credentials: "same-origin" });
@@ -1257,7 +1281,7 @@ function openSysModal(title, bodyHtml, footHtml, locked=false){
 }
 function isMyTrack(t){
   const myName = state.me ? state.me.username : "";
-  return !myName || !t.owner_username || t.owner_username === myName;
+  return !myName || t.owner_username === myName;
 }
 function findTrack(trackId){
   for(const s of state.stories){
@@ -1281,57 +1305,172 @@ function isAutoWaking(t){
 function isWakeFailed(t){
   return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run && wakeStatusOf(t) === "failed";
 }
+function waitingForCodeRequest(t){
+  return t.status === "active" && t.current_stage === "CODE_CONFIRMING" && !t.pending_gate &&
+    !t.has_active_run && ["skipped","no_retest"].includes(t.workflow?.test) &&
+    !["delivering","delivered"].includes(wakeStatusOf(t));
+}
+function manualChecks(progress){
+  return Number(progress?.counts?.NEEDS_CONFIRMATION || 0) + Number(progress?.counts?.UNVERIFIED || 0);
+}
+function testProgressText(p, current){
+  const matches = Number(p.counts.MATCH);
+  const round = current ? `本轮 ${matches - Number(p.historical_match)}/${Number(p.current_count)} 符合` : "本轮未复核";
+  const manual = manualChecks(p);
+  return `${round}，累计 ${matches}/${Number(p.total)} 符合` + (manual ? `，${manual} 条需人工核实` : "");
+}
 function isWaitingResume(t){
   return t.status === "active" && !t.pending_gate && isRunningStage(t.current_stage) && !t.has_active_run && !isAutoWaking(t) && !isWakeFailed(t);
 }
 function isDeferredCommit(t){
   return t.status === "active" && !t.pending_gate && t.current_stage === "COMMIT_CONFIRMING" && !!t.last_deferred_gate;
 }
+function receiptNotice(info){
+  if(!info) return null;
+  if(info.state==="pending"){
+    const delayed = Date.now()-Date.parse(info.since) >= 90000;
+    return {label:"待记账", tone:delayed?"warn":"pri", attention:delayed,
+      desc:delayed ? "回执已提交，尚未记账。请在终端核对本轮执行和回执，确认一致后继续记账，请勿重复派发。" : "回执已提交，正在等待记账。请勿重复派发。"};
+  }
+  if(info.state==="record_failed") return {label:"补记失败", tone:"err", attention:true,
+    desc:"自动补记多次未成功。请核对终端报错、代码版本和本轮产物，处理后再记账，请勿重复派发。"};
+  if(info.state!=="invalid") return null;
+  const reason = ({
+    RECEIPT_OUTCOME_INVALID:"缺少有效的执行结果 outcome。",
+    RECEIPT_MISMATCH:"回执与当前执行不匹配。",
+    RECEIPT_SECRET:"回执包含执行凭证，请移除凭证并核对执行结果。",
+    RECEIPT_REVIEW_INVALID:"评审结论、代码指纹、报告路径或问题清单不完整。",
+    RECEIPT_TEST_INVALID:"回执缺少测试结论。"
+  })[info.code] || "回执格式不正确。";
+  return {label:"回执异常", tone:"err", attention:true, desc:reason+"请由原角色核实并重新提交本轮回执，请勿重复派发。"};
+}
+function activeReceipt(t){
+  return t.status==="active" && t.has_active_run ? receiptNotice(t.receipt_status) : null;
+}
+function receiptAlerts(metrics){
+  return (metrics?.receipt_alerts || []).filter(item => receiptNotice(item.receipt_status)?.attention);
+}
+function longRunning(t){
+  // Same ten-minute signal as the monitor. An open Run alone cannot prove that the client is still working.
+  return !activeReceipt(t) && t.has_active_run && t.active_run_started_at && Date.now()-Date.parse(t.active_run_started_at) >= 600000;
+}
+function needsAttention(t){
+  return t.status === "blocked" || (t.status === "active" &&
+    (t.pending_gate || waitingForCodeRequest(t) || isWaitingResume(t) || isDeferredCommit(t) || isWakeFailed(t) || activeReceipt(t)?.attention || longRunning(t)));
+}
 function statusMeta(t){
-  if(t.status === "cancelled") return { label: "已作废", cls: "", dot: "var(--sub)" };
-  if(t.status === "blocked")   return { label: "已暂停·待排查", cls: "b-err", dot: "var(--err)" };
-  if(t.status === "completed") return { label: "已完成", cls: "b-ok", dot: "var(--ok)" };
-  if(t.pending_gate)           return { label: STAGE_TEXT[t.current_stage] || "等你确认", cls: "b-warn", dot: "var(--warn)" };
-  if(isDeferredCommit(t))      return { label: "已暂缓提交", cls: "", dot: "var(--sub)" };
-  if(isAutoWaking(t))          return { label: wakeStatusOf(t) === "delivering" ? "唤醒指令投递中…" : "已唤醒续跑中", cls: "b-pri", dot: "var(--pri)" };
-  if(isWakeFailed(t))          return { label: "自动唤醒未送达", cls: "b-err", dot: "var(--err)" };
-  if(isWaitingResume(t))       return { label: `待终端接手 · ${STEPS[STAGE_TO_STEP[t.current_stage]??0]?.label || ""}`, cls: "b-warn", dot: "var(--warn)" };
-  return { label: STAGE_TEXT[t.current_stage] || "进行中", cls: "b-pri", dot: "var(--pri)" };
+  const stage = currentStep(t);
+  const label = t.current_stage === "TWEAK_RUNNING" ? "代码微调"
+    : (stage?.key === "test-analysis" && t.workflow?.test_mode === "retest" ? "失败项复测" : stage?.label || "任务");
+  const meta = (label, tone, sub) => ({label, tone, sub, cls:tone ? "b-"+tone : "", dot:"var(--"+(tone||"sub")+")"});
+  if(t.status === "cancelled") return meta("已作废","","已作废");
+  if(t.status === "blocked") return meta(label+" · 已暂停","err","已暂停");
+  if(t.status === "completed") return meta("已交付","ok","已完成");
+  if(t.pending_gate) return meta("待"+(GATE_SHORT[t.pending_gate.gate_type] || label),"warn","待确认");
+  const receipt = activeReceipt(t);
+  if(receipt) return meta(label+" · "+receipt.label,receipt.tone,receipt.label);
+  if(isDeferredCommit(t)) return meta("已暂缓提交","warn","暂缓提交");
+  if(waitingForCodeRequest(t)) return meta("待终端发起代码确认","warn","待发起");
+  if(stage?.gate){
+    if(t.workflow?.commit_authorized && stage.gate === 4) return meta("已授权 · 等待提交结果","pri","待提交");
+    return meta(label+" · 待发起","","待发起");
+  }
+  if(isAutoWaking(t)) return meta(label+" · 唤醒中","pri","唤醒中");
+  if(isWakeFailed(t)) return meta(label+" · 唤醒失败","err","唤醒失败");
+  if(isWaitingResume(t)){
+    if(stage?.key === "test-analysis" && t.workflow?.test === "need_human") return meta(label+" · 待澄清","warn","待澄清");
+    if(stage?.key === "test-analysis" && t.workflow?.test === "failed") return meta(label+" · 执行失败","err","执行失败");
+    return meta(label+" · 待接手","warn","待接手");
+  }
+  if(longRunning(t)) return meta(label+" · 长时间未结束","warn","待核实");
+  return meta(label+"中","pri",t.current_stage === "TWEAK_RUNNING" ? "微调中" : label === "失败项复测" ? "复测中" : "进行中");
+}
+function workflowSteps(t){
+  const info = t.workflow || {};
+  const current = t.status === "completed" ? WORKFLOW.length : WORKFLOW.indexOf(currentStep(t));
+  const sm = statusMeta(t);
+  return WORKFLOW.map((st, idx) => {
+    const active = current === idx && t.status !== "cancelled";
+    let tone = "", sub = "未开始", compact = st.label;
+    if(idx === current){
+      tone = sm.tone;
+      sub = sm.sub;
+      if(t.current_stage === "TWEAK_RUNNING") compact = "代码微调";
+    } else if(idx < current){
+      tone = "done";
+      sub = st.gate ? "已确认" : "已完成";
+      if(st.key === "requirement" && info.shared_requirement) sub = "复用需求";
+      if(st.key === "code-review" && info.review_reused){
+        tone = "skip"; sub = "沿用上轮"; compact = "沿用评审";
+      }
+      if(st.key === "test-analysis"){
+        if(info.test === "completed"){
+          const verdicts = {MATCH:"静态符合", MISMATCH:"存在偏差", NEEDS_CONFIRMATION:"待确认", UNVERIFIED:"证据不足"};
+          sub = verdicts[info.test_conclusion] || "已分析";
+          const manual = manualChecks(info.test_progress);
+          if(manual && info.test_conclusion === "MATCH"){
+            tone = "warn"; sub = manual+" 条待核实"; compact = "待核实";
+          } else if(info.test_conclusion && info.test_conclusion !== "MATCH"){
+            tone = info.test_conclusion === "MISMATCH" ? "err" : "warn";
+            compact = info.test_conclusion === "MISMATCH" ? "存在偏差" : "待核实";
+          }
+        } else {
+          tone = "skip";
+          sub = ({skipped:"已跳过", no_retest:"无需复测"})[info.test] || "无记录";
+          compact = ({skipped:"跳过测试", no_retest:"无需复测"})[info.test] || "无记录";
+        }
+      }
+    }
+    return {...st, active, tone, sub, compact};
+  });
 }
 function renderMiniProgress(t){
-  const cur = STAGE_TO_STEP[t.current_stage] ?? 0;
-  const isDone = t.status === "completed";
-  const isWarn = !!t.pending_gate && t.status === "active";
-  const isErr = t.status === "blocked";
-  const isCancel = t.status === "cancelled";
-  const dots = STEPS.map((st, idx) => {
-    const done = isDone || idx < cur;
-    const active = !isDone && !isCancel && idx === cur;
-    let cls = "mdot";
-    if(done) cls += " done";
-    else if(active) cls += isErr ? " err" : (isWarn ? " warn" : " pri");
-    const line = idx < STEPS.length - 1 ? `<div class="mline ${done ? 'done' : ''}"></div>` : "";
-    return `<div class="${cls}" title="${st.label}"></div>${line}`;
-  }).join("");
-  const lbl = isCancel ? "已作废" : isDone ? "5/5 全部完成" : `第 ${cur + 1}/5 步 · ${STEPS[cur]?.label || ""}`;
-  return `<div class="mini-prog"><div class="mini-dots">${dots}</div><div class="mini-lbl tnum">${lbl}</div></div>`;
+  const cells = workflowSteps(t).filter(step => !step.gate).map(step =>
+    `<li class="flow-cell ${step.tone}" ${step.active?'aria-current="step"':""} title="${step.label} · ${step.sub}" aria-label="${step.label} · ${step.sub}">${step.compact}</li>`
+  ).join("");
+  return `<ol class="mini-prog" aria-label="六个 Agent 阶段">${cells}</ol>`;
 }
+function renderJourney(t,focus=null,tr=null){
+  return workflowSteps(t).map(step => {
+    const symbol = step.tone === "done" ? "✓" : step.tone === "skip" ? "—" :
+      step.tone === "err" || (!step.active && step.tone === "warn") ? "!" : step.gate || "";
+    const rows=step.gate?tr?.gates:tr?.runs;
+    const records=(rows||[]).filter(r=>(step.gate?r.gate_type:r.role)===step.key);
+    const last=records.at(-1);
+    const at=last?.decided_at||last?.finished_at;
+    const meta=step.sub==="未开始"?"":!["已完成","已确认"].includes(step.sub)?step.sub:
+      records.length>1?records.length+" 轮":at?fmtShortTs(at).slice(-5):step.sub;
+    const tab=t.pending_gate?.gate_type===step.key||step.active&&t.status==="blocked"?"confirm":"phase-"+step.key;
+    return `<li class="jstep ${step.gate ? "human" : "worker"} ${step.tone}" ${step.active?'aria-current="step"':""}>
+      <button class="phase-btn" type="button" data-phase="${step.key}" data-act="detail-tab" data-tab="${tab}" aria-pressed="${focus===step.key}" aria-label="${step.label}，${esc(step.sub)}，查看节点记录">
+      <span class="jcircle" aria-hidden="true">${symbol}</span>
+      <span class="jlbl">${step.label}</span>
+      ${meta?`<span class="jsub">${esc(meta)}</span>`:""}
+      </button>
+    </li>`;
+  }).join("");
+}
+
 function formatEventHuman(ev){
   const p = ev.detail || {};
   switch(ev.title){
     case "story_created":
       return { cls: "", title: "创建需求", desc: `来源：${p.external_source==="zentao" && p.external_ref ? `禅道 #${p.external_ref}` : (p.external_source||"对话/文档")}` };
     case "track_initialized":
-      return { cls: "", title: "创建需求并启动流程", desc: `规范：${p.stack_profile||"-"}` };
+      return { cls: "", title: "创建任务", desc: `规范：${p.stack_profile||"-"}` };
     case "track_dispatched":
-      return { cls: "", title: `开始${ROLE_LABELS[p.role]||p.role||"子任务"}`, desc: "系统已派发后台执行" };
+      return { cls: "", title: `开始${ROLE_LABELS[p.role]||p.role||"子任务"}`, desc: "" };
+    case "test_analysis_decided":
+      if(p.trigger_source === "manual_override") return { cls:"", title:"调整测试策略", desc:p.reason || p.policy };
+      return { cls:"", title:p.depth === "skip" ? (p.skip_code === "no_mismatch" ? "无需复测" : "本轮跳过测试分析") : "安排测试分析", desc:p.reason || "" };
     case "stage_changed":
+      if(!p.role) return { cls:"", title:"流程已更新", desc:STAGE_TEXT[p.to] || p.to || "-" };
       return { cls: "ok", title: `完成${ROLE_LABELS[p.role]||p.role||"当前阶段"}`, desc: `推进至：${STAGE_TEXT[p.to]||p.to||"-"}` };
     case "gate_requested":
-      return { cls: "warn", title: `发起${GATE_SHORT[p.gate_type]||"人工确认"}，等你拍板`, desc: "确认前不会继续修改或进入下一步" };
+      return { cls: "warn", title: `发起${GATE_SHORT[p.gate_type]||"人工确认"}`, desc: "" };
     case "gate_decided": {
       const d = DECISION_LABELS[p.decision] || p.decision || "处理";
-      return { cls: p.decision==="approve"?"ok":(p.decision==="reject"?"err":"warn"), title: `你${d}了${GATE_SHORT[p.gate_type]||"确认"}`, desc: `渠道：${p.channel==="web"?"网页端":"终端"} · 下一阶段：${STAGE_TEXT[p.next_stage]||p.next_stage||"-"}` };
+      return { cls: p.decision==="approve"?"ok":(p.decision==="reject"?"err":"warn"), title: `${GATE_SHORT[p.gate_type]||"确认"} · ${d}`, desc: [p.channel==="web" ? "网页端" : (p.channel==="terminal" ? "终端" : ""), p.decision==="defer" ? "" : (p.gate_type==="git_authorize" && p.decision==="approve" ? "等待提交结果" : STAGE_TEXT[p.next_stage])].filter(Boolean).join(" · ") };
     }
     case "run_paused_need_human": {
       const qs = Array.isArray(p.questions) && p.questions.length ? p.questions.join("；") : "等待补充业务确认";
@@ -1340,14 +1479,14 @@ function formatEventHuman(ev){
     case "circuit_broken":
       return { cls: "err", title: "连续失败触发自动暂停", desc: `已达 ${p.consecutive_fail_count||3} 次上限，等待排查后恢复` };
     case "circuit_reset":
-      return { cls: "ok", title: "已解除暂停并恢复", desc: p.reason || "已清零失败计数" };
+      return { cls: "ok", title: "已解除暂停", desc: p.reason || "已清零失败计数" };
     case "lint_exempted":
-      return { cls: "warn", title: "批准规范误报豁免", desc: `${(p.rule_codes||[]).join("、")} · 理由：${p.reason||"-"}` };
+      return { cls: "warn", title: "已批准规则豁免", desc: `${(p.rule_codes||[]).join("、")} · 理由：${p.reason||"-"}` };
     case "story_cancelled":
     case "track_cancelled":
-      return { cls: "err", title: "需求已作废", desc: p.reason || "人工取消" };
+      return { cls: "err", title: ev.title === "track_cancelled" ? "任务已作废" : "需求已作废", desc: p.reason || "人工取消" };
     case "track_completed":
-      return { cls: "ok", title: "交付完成", desc: "已完成全部阶段闭环" };
+      return { cls: "ok", title: "交付完成", desc: "" };
     default:
       return { cls: "", title: ev.title, desc: Object.keys(p).length ? JSON.stringify(p) : "" };
   }
@@ -1368,6 +1507,18 @@ function artifactMeta(a, story){
   const hasZh = /[\u4e00-\u9fa5]/.test(baseNoExt);
   const scope = a && a.track_id ? (lower.includes("/frontend/") ? "前端" : "后端") : "全端共享";
 
+  const namedDocs=new Map([
+    ["api_draft.json",[2,"接口契约草案","拟定的接口与字段"]],
+    ["api_final.json",[4,"最终接口契约","交付时的接口与字段"]],
+    ["commit_message.md",[4,"提交说明","本次提交的说明文本"]],
+    ["mr_description.md",[4,"合并请求说明","合并范围与变更说明"]],
+    ["release-checklist.md",[4,"发布检查清单","交付前的核对事项"]]
+  ]);
+  const named=namedDocs.get(rawName.toLowerCase());
+  if(named&&lower.includes(named[0]===2?"02-design/":"04-delivery/")){
+    const [stage,name,shortDesc]=named;
+    return {stage,scope,name,shortDesc,label:name,badge:stage===2?"设计方案":"交付材料",cls:"b-pri"};
+  }
   if(lower === "01-requirement/req.md"){
     const locked = story && story.req_status === "confirmed";
     return {
@@ -1398,12 +1549,29 @@ function artifactMeta(a, story){
     return { stage: 2, scope, name: cn, shortDesc: "前后端联调接口定义", label: cn, badge: "接口契约", cls: "b-pri" };
   }
   if(lower.includes("03-review/") || lower.includes("review")){
-    const cn = hasZh ? baseNoExt : "独立代码评审报告";
+    const project=baseNoExt.match(/^(.+?)_(?:story|bug|hotfix)_/i)?.[1];
+    const cn = project ? project+" · 代码评审" : hasZh ? baseNoExt : "独立代码评审报告";
     return { stage: 3, scope, name: cn, shortDesc: "变更范围、风险与规范复核", label: cn, badge: "代码评审", cls: "b-ok" };
   }
   if(ext === "diff" || ext === "patch"){
     const cn = hasZh ? baseNoExt : "代码变更差异";
     return { stage: 3, scope, name: cn, shortDesc: "逐行增删变更对比", label: cn, badge: "变更差异", cls: "" };
+  }
+  if(lower.includes("03-test/")){
+    if(rawName.toLowerCase() === "test-report.html"){
+      return { stage: 3, scope, name: "独立测试分析报告", shortDesc: "业务预期对照与偏差结论", label: "独立测试分析报告", badge: "测试报告", cls: "b-pri" };
+    }
+    if(rawName.toLowerCase() === "test-cases.html"){
+      return { stage: 3, scope, name: "测试用例清单", shortDesc: "静态推演场景与边界用例", label: "测试用例清单", badge: "测试用例", cls: "b-pri" };
+    }
+    if(rawName.toLowerCase() === "test-plan.json"){
+      return { stage: 3, scope, name: "测试预期基线", shortDesc: "需求阶段冻结的预期用例", label: "测试预期基线", badge: "测试基线", cls: "" };
+    }
+    if(rawName.toLowerCase() === "test-result.json"){
+      return { stage: 3, scope, name: "测试分析结果数据", shortDesc: "结构化结论与证据明细", label: "测试分析结果数据", badge: "测试结果", cls: "" };
+    }
+    const cn = hasZh ? baseNoExt : "测试分析产物";
+    return { stage: 3, scope, name: cn, shortDesc: "独立测试分析过程资料", label: cn, badge: "测试分析", cls: "b-pri" };
   }
   if(lower.includes("03-development/") || lower.includes("self-check") || lower.includes("test")){
     const cn = hasZh ? baseNoExt : "开发自检说明";
@@ -1461,6 +1629,7 @@ function artifactSortRank(a){
   if(p.endsWith("/ddl.sql") || p === "02-design/ddl.sql") return 25;
   if(p.includes("02-design/")) return 30;
   if(p.includes("03-development/") || p.includes("review")) return 40;
+  if(p.includes("03-test/")) return 45;
   if(p.includes("04-delivery/")) return 50;
   return 60;
 }
@@ -1548,45 +1717,81 @@ function buildMdDocHtml(mdText){
     return `<h${lvl}${attrs} id="${id}">${inner}</h${lvl}>`;
   });
   const bg = dark ? "#151a24" : "#ffffff";
-  const fg = dark ? "#e2e8f0" : "#1f2328";
-  const fg2 = dark ? "#cbd5e1" : "#374151";
-  const bd = dark ? "#263042" : "#dce1ea";
-  const soft = dark ? "#1a202c" : "#f5f7fa";
-  const sub = dark ? "#94a3b8" : "#556070";
+  const fg = dark ? "#e5eaf1" : "#17202c";
+  const fg2 = dark ? "#cbd5e1" : "#2f3742";
+  const bd = dark ? "#263042" : "#e3e8ef";
+  const bdSoft = dark ? "rgba(148,163,184,.14)" : "rgba(15,23,42,.07)";
+  const codeBd = dark ? "rgba(148,163,184,.20)" : "rgba(15,23,42,.08)";
+  const soft = dark ? "#1b2230" : "#f4f6f9";
+  const sub = dark ? "#94a3b8" : "#5a6678";
   const lnk = dark ? "#60a5fa" : "#1d4ed8";
   const hasToc = tocItems.length >= 2;
   const tocHtml = hasToc
     ? `<aside class="md-toc" aria-label="本文目录"><div class="toc-title">本文目录</div>${tocItems.map(it => `<a class="toc-a lvl-${it.lvl}" href="#${it.id}">${esc(it.text)}</a>`).join("")}</aside>`
     : "";
+  // Wrap tables so horizontal scrolling works while preserving full-width table layout
+  body = body.replace(/<table>([\s\S]*?)<\/table>/gi, '<div class="md-table-wrap"><table>$1</table></div>');
+  // Pre-highlight fenced code blocks on parent page (zero <script> inside sandbox="" iframe)
+  if(window.hljs && typeof window.hljs.highlight === "function"){
+    const decodeEnt = s => String(s || "")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&#x27;/gi, "'")
+      .replace(/&amp;/g, "&");
+    body = body.replace(/<pre><code class="language-([a-z0-9_+-]+)">([\s\S]*?)<\/code><\/pre>/gi, (m, lang, inner) => {
+      try {
+        const l = String(lang || "").toLowerCase();
+        if(!window.hljs.getLanguage || !window.hljs.getLanguage(l)) return m;
+        const hl = window.hljs.highlight(decodeEnt(inner), { language: l, ignoreIllegals: true }).value;
+        return `<pre><code class="hljs language-${esc(l)}">${hl}</code></pre>`;
+      } catch(_) {
+        return m;
+      }
+    });
+  }
+  const hlCss = dark ? _HLJS_DARK_CSS : _HLJS_GITHUB_CSS;
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><base href="about:srcdoc"><style>
+${hlCss}
 html{scroll-behavior:smooth}
 *{box-sizing:border-box}
-body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;padding:0;color:${fg};line-height:1.72;font-size:14px;word-wrap:break-word;background:${bg}}
-.layout{display:grid;grid-template-columns:${hasToc ? "minmax(0,1fr) 216px" : "minmax(0,1fr)"};max-width:1160px;margin:0 auto;align-items:start}
-.prose{padding:24px 32px 44px;min-width:0;max-width:860px}
-.md-toc{position:sticky;top:0;max-height:100vh;overflow-y:auto;padding:22px 16px;border-left:1px solid ${bd};font-size:12px}
-.toc-title{font-weight:700;color:${sub};margin-bottom:8px;padding:0 6px}
-.toc-a{display:block;padding:5px 8px;border-radius:6px;color:${sub};text-decoration:none;line-height:1.45;margin-bottom:2px}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;padding:0;color:${fg2};line-height:1.75;font-size:15px;word-wrap:break-word;background:${bg};-webkit-font-smoothing:${dark ? "antialiased" : "auto"}}
+.layout{display:grid;grid-template-columns:${hasToc ? "minmax(0,1fr) 220px" : "minmax(0,1fr)"};max-width:1180px;margin:0 auto;align-items:start}
+.prose{padding:28px 36px 52px;min-width:0;max-width:920px;text-autospace:normal}
+.prose>h2,.prose>h3,.prose>h4,.prose>p,.prose>ul,.prose>ol,.prose>blockquote{max-width:72ch;max-width:46ic}
+.md-toc{position:sticky;top:0;max-height:100vh;overflow-y:auto;padding:28px 16px;border-left:1px solid ${bdSoft};font-size:12.5px}
+.toc-title{font-weight:600;font-size:11.5px;letter-spacing:.04em;color:${sub};margin-bottom:10px;padding:0 8px}
+.toc-a{display:block;padding:5px 8px;border-radius:6px;color:${sub};text-decoration:none;line-height:1.45;margin-bottom:2px;transition:background .12s,color .12s}
 .toc-a:hover{background:${soft};color:${fg}}
-.toc-a.lvl-3{padding-left:18px;font-size:12px}
-h1,h2,h3,h4{line-height:1.35;margin:1.35em 0 .6em;font-weight:700;color:${fg};scroll-margin-top:20px}
+.toc-a.lvl-3{padding-left:20px;font-size:12px}
+h1,h2,h3,h4{font-weight:700;color:${fg};scroll-margin-top:24px;text-wrap:balance}
 h1:target,h2:target,h3:target{color:${lnk}}
-h1{font-size:21px;border-bottom:1px solid ${bd};padding-bottom:8px;margin-top:0}
-h2{font-size:17px;border-bottom:1px solid ${bd};padding-bottom:6px}
-h3{font-size:15px}
-p,li{color:${fg2}}
-table{border-collapse:collapse;width:100%;margin:14px 0;display:block;overflow-x:auto;font-size:13px}
-th,td{border:1px solid ${bd};padding:7px 12px;text-align:left}
-th{background:${soft};color:${fg};font-weight:600}
-pre{background:${soft};border:1px solid ${bd};padding:13px 15px;border-radius:8px;overflow:auto;font-size:12.5px;line-height:1.58}
-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:${soft};padding:2px 5px;border-radius:4px;font-size:12.5px}
-pre code{background:none;padding:0}
-blockquote{margin:12px 0;padding:8px 14px;color:${sub};background:${soft};border-left:3px solid ${lnk};border-radius:0 8px 8px 0}
-img{max-width:100%}
+h1{font-size:23px;line-height:1.26;letter-spacing:-.02em;margin:0 0 .9em;padding-bottom:.5em;border-bottom:1px solid ${bd}}
+h2{font-size:18px;line-height:1.32;letter-spacing:-.01em;margin:2.05em 0 .55em}
+h3{font-size:15.5px;line-height:1.38;margin:1.55em 0 .45em}
+h4{font-size:14.5px;line-height:1.42;margin:1.25em 0 .35em}
+p{margin:0 0 .92em;text-wrap:pretty}
+ul,ol{margin:.2em 0 1.05em;padding-left:1.45em}
+li{margin:.32em 0;line-height:1.72;text-wrap:pretty}
+li>ul,li>ol{margin:.24em 0 .24em}
+.md-table-wrap{margin:1.2em 0 1.45em;overflow-x:auto;border:1px solid ${bd};border-radius:8px;background:${bg}}
+table{border-collapse:collapse;width:100%;display:table;font-size:13px;font-variant-numeric:tabular-nums;margin:0}
+th,td{border-bottom:1px solid ${bd};border-right:1px solid ${bdSoft};padding:9px 13px;text-align:left;line-height:1.5;vertical-align:top}
+th:last-child,td:last-child{border-right:0}
+tbody tr:last-child td{border-bottom:0}
+th{background:${soft};color:${sub};font-weight:600;font-size:12.5px;letter-spacing:.01em;white-space:nowrap}
+td{min-width:68px}
+pre{background:${soft};border:1px solid ${bd};padding:14px 16px;border-radius:8px;overflow:auto;font-size:12.8px;line-height:1.62;margin:1.05em 0 1.35em;text-autospace:no-autospace;font-variant-numeric:tabular-nums}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86em;background:${soft};border:1px solid ${codeBd};color:${fg};padding:.08em .34em;border-radius:5px;text-autospace:no-autospace}
+pre code,pre code.hljs{font-size:inherit;background:none;border:0;padding:0;color:inherit;display:block;overflow-x:visible}
+blockquote{margin:1.05em 0 1.25em;padding:10px 16px;color:${sub};background:${soft};border-left:3px solid ${lnk};border-radius:0 8px 8px 0;font-size:14px;line-height:1.7;text-wrap:pretty}
+blockquote>p:last-child{margin-bottom:0}
+img{max-width:100%;border-radius:8px}
 a{color:${lnk};text-decoration:none}
-hr{border:0;border-top:1px solid ${bd};margin:20px 0}
-input[type="checkbox"]{margin-right:6px}
-@media (max-width:820px){.layout{grid-template-columns:1fr}.md-toc{display:none}.prose{padding:18px 20px 32px}}
+a:hover{text-decoration:underline;text-underline-offset:3px}
+hr{border:0;border-top:1px solid ${bdSoft};margin:2em 0}
+input[type="checkbox"]{margin-right:7px;vertical-align:-1px}
+@media (max-width:820px){.layout{grid-template-columns:1fr}.md-toc{display:none}.prose{padding:20px 20px 36px}}
 </style></head><body><div class="layout"><article class="prose">${body}</article>${tocHtml}</div></body></html>`;
 }
 function splitHighlightedLines(html){
@@ -1613,7 +1818,7 @@ function findingsForArtifact(relPath, findings){
     return !!fp && (fp === normRel || fp.endsWith("/" + normRel) || normRel.endsWith("/" + fp));
   });
 }
-function buildCodeDocHtml(text, lang, fileFindings, showFindings, showFixed){
+function buildCodeDocHtml(text, lang, fileFindings, showFindings, showFixed, wrapLines){
   let highlighted;
   try {
     if(window.hljs && typeof window.hljs.highlight === "function"){
@@ -1670,10 +1875,10 @@ function buildCodeDocHtml(text, lang, fileFindings, showFindings, showFixed){
   const noteOkFg = dark ? "#bbf7d0" : "#116329";
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><base href="about:srcdoc"><style>
 ${hlCss}
-html,body{margin:0;padding:0;background:${bg};color:${fg}}
-.codebox{counter-reset:ln;margin:0;padding:12px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;overflow-x:auto;min-width:100%;box-sizing:border-box}
-.ln{counter-increment:ln;white-space:pre;min-height:1.55em;padding-right:16px;min-width:max-content}
-.ln::before{content:counter(ln);display:inline-block;width:3.4em;padding-right:1em;text-align:right;color:${lnFg};user-select:none;-webkit-user-select:none}
+html,body{margin:0;padding:0;background:${bg};color:${fg};-webkit-font-smoothing:${dark ? "antialiased" : "auto"}}
+.codebox{counter-reset:ln;margin:0;padding:14px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.62;font-variant-numeric:tabular-nums;overflow-x:${wrapLines ? "hidden" : "auto"};min-width:100%;box-sizing:border-box}
+.ln{counter-increment:ln;position:relative;white-space:${wrapLines ? "pre-wrap" : "pre"};${wrapLines ? "word-break:break-word;" : ""}min-height:1.62em;padding:0 18px 0 4.5em;${wrapLines ? "min-width:0;" : "min-width:max-content;"}}
+.ln::before{content:counter(ln);position:absolute;left:0;top:0;width:3.5em;padding-right:.9em;text-align:right;color:${lnFg};border-right:1px solid ${dark ? "rgba(148,163,184,.14)" : "rgba(15,23,42,.06)"};user-select:none;-webkit-user-select:none}
 .ln.f-err{background:${errBg}}
 .ln.f-err::before{color:${errFg};font-weight:700}
 .ln.f-warn{background:${warnBg}}
@@ -1708,10 +1913,10 @@ function buildDiffDocHtml(text){
   const delBg = dark ? "rgba(248,113,113,.16)" : "#ffebe9";
   const delFg = dark ? "#fca5a5" : "#a40e26";
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><base href="about:srcdoc"><style>
-html,body{margin:0;padding:0;background:${bg};color:${fg}}
-.codebox{counter-reset:ln;margin:0;padding:12px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;overflow-x:auto}
-.ln{counter-increment:ln;white-space:pre;min-height:1.55em;padding-right:16px;min-width:max-content}
-.ln::before{content:counter(ln);display:inline-block;width:3.4em;padding-right:1em;text-align:right;color:${lnFg};user-select:none;-webkit-user-select:none}
+html,body{margin:0;padding:0;background:${bg};color:${fg};-webkit-font-smoothing:${dark ? "antialiased" : "auto"}}
+.codebox{counter-reset:ln;margin:0;padding:14px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.62;font-variant-numeric:tabular-nums;overflow-x:auto}
+.ln{counter-increment:ln;white-space:pre;min-height:1.62em;padding-right:18px;min-width:max-content}
+.ln::before{content:counter(ln);display:inline-block;width:3.5em;padding-right:1em;margin-right:.6em;text-align:right;color:${lnFg};border-right:1px solid ${dark ? "rgba(148,163,184,.14)" : "rgba(15,23,42,.06)"};user-select:none;-webkit-user-select:none}
 .ln.d-meta{background:${metaBg};font-weight:600;color:${fg}}
 .ln.d-hunk{background:${hunkBg};color:${hunkFg}}
 .ln.d-add{background:${addBg};color:${addFg}}
@@ -1735,6 +1940,9 @@ function switchView(v, skipHash=false){
   state.view = v;
   if(!skipHash) syncHash();
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.view === (v === "detail" ? state.prevView : v)));
+  if(window.matchMedia("(max-width: 760px)").matches){
+    document.querySelector("nav .nav-btn.active")?.scrollIntoView({block:"nearest", inline:"nearest"});
+  }
   $("view-my").classList.toggle("hidden", v !== "my");
   $("view-team").classList.toggle("hidden", v !== "team");
   $("view-detail").classList.toggle("hidden", v !== "detail");
@@ -1745,7 +1953,7 @@ function switchView(v, skipHash=false){
   $("view-roles").classList.toggle("hidden", v !== "roles");
   $("view-members").classList.toggle("hidden", v !== "members");
   $("view-settings").classList.toggle("hidden", v !== "settings");
-  $("analytics-hint").textContent = v === "efficiency" ? "含总指挥主对话 Token" : "基于实时工具调用与运行态巡检";
+  $("analytics-hint").textContent = v === "efficiency" ? "含主会话 Token" : "基于实时工具调用与运行态巡检";
   renderHeader();
   if(v === "my") renderMyView();
   if(v === "team") renderTeamView();
@@ -1759,12 +1967,14 @@ function switchView(v, skipHash=false){
   window.scrollTo({ top: 0, behavior: "instant" });
 }
 function renderHeader(){
+  $("history-limit").classList.toggle("hidden", !state.historyLimited || !["my","team"].includes(state.view));
   const hdr = $("hdr-left");
   if(state.view === "detail"){
     const found = findTrack(state.selectedTrackId);
-    const backLbl = state.prevView === "team" ? "团队看板" : "我的需求";
+    const backLbl = VIEW_META[state.prevView]?.[0] || "我的需求";
     hdr.innerHTML = `<div class="crumb">
-      <button class="crumb-back" data-act="switch-view" data-view="${esc(state.prevView)}">← 返回${backLbl}</button>
+      <span class="detail-brand">${detailIcon("logo",22)}SpecHub</span>
+      <button class="crumb-back" data-act="switch-view" data-view="${esc(state.prevView)}">${backLbl}</button>
       <span style="color:var(--sub)">/</span>
       <span class="mono" style="font-weight:700">${found ? esc(found.story.story_key) : ""}</span>
       ${found ? `<span class="badge badge-sq">${sideLabel(found.track)}</span>` : ""}
@@ -1777,19 +1987,22 @@ function renderHeader(){
 function updateNavBadges(){
   let myActive = 0, myNeedMe = 0, teamActive = 0;
   state.stories.forEach(s => (s.tracks||[]).forEach(t => {
-    if(t.status === "cancelled") return;
+    if(!["active","blocked"].includes(t.status) || s.status === "cancelled") return;
     teamActive++;
     if(isMyTrack(t)){
       myActive++;
-      if(t.pending_gate || t.status === "blocked") myNeedMe++;
+      if(needsAttention(t)) myNeedMe++;
     }
   }));
   const mb = $("nav-my-badge");
+  mb.title = myNeedMe ? "需要你跟进的任务" : "本人在办及暂停的任务";
+  $("nav-team-badge").title = "团队在办和暂停任务";
   if(myNeedMe > 0){ mb.textContent = String(myNeedMe); mb.className = "badge b-warn tnum"; }
   else { mb.textContent = String(myActive); mb.className = "badge tnum"; }
   $("nav-team-badge").textContent = String(teamActive);
-  const alertCnt = state.metrics ? ((state.metrics.tool_error_count||0) + (state.metrics.stuck_runs||[]).length + (state.metrics.blocked_items||[]).length) : 0;
+  const alertCnt = new Set([...(state.metrics?.stuck_runs||[]), ...(state.metrics?.blocked_items||[]), ...receiptAlerts(state.metrics)].map(a=>a.track_id)).size;
   const eb = $("nav-err-badge");
+  eb.title = "当前筛选范围内需跟进的任务";
   eb.textContent = String(alertCnt);
   eb.classList.toggle("hidden", alertCnt === 0);
 }
@@ -1811,10 +2024,10 @@ function renderMyView(){
   }
   const items = [];
   state.stories.forEach(s => (s.tracks||[]).forEach(t => { if(isMyTrack(t)) items.push({ s, t }); }));
-  const needMe    = items.filter(x => x.t.status !== "cancelled" && (!!x.t.pending_gate || x.t.status === "blocked" || isWaitingResume(x.t)));
+  const needMe = items.filter(x => needsAttention(x.t));
   const actionable = getMyActionableList();
   const firstAct  = actionable[0] || needMe[0] || null;
-  const running   = items.filter(x => x.t.status === "active" && !x.t.pending_gate && !isWaitingResume(x.t));
+  const running = items.filter(x => x.t.status === "active" && !needsAttention(x.t));
   const completed = items.filter(x => x.t.status === "completed");
   const cancelled = items.filter(x => x.t.status === "cancelled");
   const myFirstPass = completed.length ? Math.round((completed.filter(x => !x.t.rework_count).length / completed.length) * 100) : null;
@@ -1823,7 +2036,7 @@ function renderMyView(){
     const sm = statusMeta(t);
     const repo = (t.change_repos||[]).length ? t.change_repos.join(", ") : "";
     const btnCls = mode === "warn" ? (t.status === "blocked" ? "btn btn-err-solid" : (t.pending_gate ? "btn btn-pri" : "btn")) : "btn";
-    const btnLbl = t.status === "blocked" ? "去处理" : (t.pending_gate ? "立即复核 →" : (isWaitingResume(t) ? "查看续跑" : "查看详情"));
+    const btnLbl = t.status === "blocked" ? "查看并处理" : (t.pending_gate ? "查看确认项 →" : (isWaitingResume(t) || waitingForCodeRequest(t) ? "如何继续" : "查看详情"));
     const targetTab = (t.pending_gate || t.status === "blocked") ? "confirm" : "overview";
     return `<div class="row-card ${mode==='warn'?'warn':(t.status==='cancelled'?'muted':'')}" tabindex="0" role="button" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="${esc(targetTab)}">
       <div class="row-main">
@@ -1836,7 +2049,7 @@ function renderMyView(){
         <div class="row-title">${esc(s.title)}</div>
         <div class="row-meta">
           <span>${esc(srcText(s))}</span><span>·</span><span>更新于 ${esc(fmtShortTs(s.updated_at))}</span>
-          ${repo ? `<span>·</span><span class="mono">${esc(repo)}</span>` : ""}
+          ${t.quality ? qualityBadge(t) : repo ? `<span>·</span><span class="mono">${esc(repo)}</span>` : ""}
         </div>
       </div>
       ${renderMiniProgress(t)}
@@ -1854,61 +2067,60 @@ function renderMyView(){
     </div>`;
 
   const nextHint = firstAct
-    ? `下一条：${esc(firstAct.s.story_key)} · ${esc(statusMeta(firstAct.t).label)}`
-    : "当前没有积压待拍板，所有需求均在自动推进";
+    ? `${esc(firstAct.s.story_key)} · ${esc(statusMeta(firstAct.t).label)}`
+    : "暂无待处理任务";
   const nextTab = firstAct && (firstAct.t.pending_gate || firstAct.t.status === "blocked") ? "confirm" : "overview";
 
   $("view-my").innerHTML = `
     <div class="two-col" style="align-items:stretch">
       <div class="feature-card span-5">
         <div>
-          <div class="f-lbl">当前需要你拍板</div>
+          <div class="f-lbl">待我处理</div>
           <div style="display:flex;align-items:baseline;gap:10px;margin-top:6px">
             <span class="f-val tnum">${needMe.length}</span>
-            <span class="f-sub">条需求等待确认或接手</span>
+            <span class="f-sub">项任务</span>
           </div>
         </div>
         <div class="f-div"></div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <div class="f-sub" style="min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${nextHint}</div>
-          ${firstAct ? `<button class="f-btn" data-act="open-detail" data-tid="${esc(firstAct.t.track_id)}" data-tab="${nextTab}">${actionable.length > 1 ? "开始连续复核 →" : "进入复核 →"}</button>` : ""}
+          ${firstAct ? `<button class="f-btn" data-act="open-detail" data-tid="${esc(firstAct.t.track_id)}" data-tab="${nextTab}">${actionable.length > 1 ? "逐项处理 →" : "查看详情 →"}</button>` : ""}
         </div>
       </div>
       <div class="card span-7" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px">
         <div class="sec-hdr" style="margin:0">
           <div>
-            <h2 class="sec-title">本人交付节奏概览</h2>
-            <p class="sec-sub">进入详情后顶部支持「上一条 / 下一条待确认」连续复核</p>
+            <h2 class="sec-title">我的任务</h2>
           </div>
           <button class="btn btn-sm" onclick="switchView('efficiency')">查看效能趋势 →</button>
         </div>
         <div class="kpi-3">
           <button class="kpi clickable" style="background:var(--content);border-color:var(--bd-soft)" onclick="document.getElementById('grp-run')?.scrollIntoView({behavior:'smooth'})">
-            <div class="kpi-lbl">AI 执行中</div>
+            <div class="kpi-lbl">进行中</div>
             <div class="kpi-val tnum">${running.length}</div>
-            <div class="kpi-sub">后台自动推进</div>
+            <div class="kpi-sub">含等待调度</div>
           </button>
           <div class="kpi" style="background:var(--content);border-color:var(--bd-soft)">
-            <div class="kpi-lbl">已完成交付</div>
+            <div class="kpi-lbl">已交付</div>
             <div class="kpi-val tnum">${completed.length}</div>
-            <div class="kpi-sub" style="color:${myFirstPass!==null?'var(--ok)':'var(--sub)'}">${myFirstPass!==null ? `一次通过率 ${myFirstPass}%` : "暂无归档"}</div>
+            <div class="kpi-sub" style="color:${myFirstPass!==null?'var(--ok)':'var(--sub)'}">${myFirstPass!==null ? `无返工交付率 ${myFirstPass}%` : "暂无记录"}</div>
           </div>
           <div class="kpi" style="background:var(--content);border-color:var(--bd-soft)">
-            <div class="kpi-lbl">本人累计需求</div>
+            <div class="kpi-lbl">任务总数</div>
             <div class="kpi-val tnum">${items.length - cancelled.length}</div>
-            <div class="kpi-sub">${cancelled.length ? `另 ${cancelled.length} 条已作废` : "状态均有效"}</div>
+            <div class="kpi-sub">${cancelled.length ? `另 ${cancelled.length} 条已作废` : "不含已作废"}</div>
           </div>
         </div>
       </div>
     </div>
-    ${section("grp-need", "需要你处理", "var(--warn)", needMe, "warn", "当前没有等你拍板的需求")}
-    ${section("grp-run", "AI 正在推进", "var(--pri)", running, "normal", "当前没有后台运行中的需求")}
+    ${section("grp-need", "待我处理", "var(--warn)", needMe, "warn", "暂无待处理任务")}
+    ${section("grp-run", "进行中", "var(--pri)", running, "normal", "暂无进行中的任务")}
     ${completed.length ? section("grp-done", "已完成", "var(--ok)", completed, "normal", "") : ""}
     ${cancelled.length ? `
       <div style="padding-top:10px;border-top:1px solid var(--bd-soft);display:flex;flex-direction:column;gap:10px">
         <button class="btn-link" onclick="state.showCancelledMy=!state.showCancelledMy;renderMyView()">
           <span class="chev ${state.showCancelledMy?'open':''}">›</span>
-          <span>已作废的需求（${cancelled.length} 条 · 默认收起不打扰）</span>
+          <span>已作废（${cancelled.length}）</span>
         </button>
         ${state.showCancelledMy ? `<div style="display:flex;flex-direction:column;gap:8px">${cancelled.map(x => rowHtml(x, "normal")).join("")}</div>` : ""}
       </div>` : ""}
@@ -1931,9 +2143,22 @@ function setTeamRange(r){
   }
   renderTeamView();
 }
+function resetTeamFilters(){
+  Object.assign(state,{teamSearch:"",teamSide:"all",teamOwner:"all",teamOrgId:"all",showCancelledTeam:false,
+    teamRange:"7d",teamDateFrom:"",teamDateTo:"",teamShowAllDone:false});
+  syncHash();
+  renderTeamView();
+}
+function setTeamDate(key, date){
+  const start = key === "teamDateFrom" ? date : state.teamDateFrom;
+  const end = key === "teamDateTo" ? date : state.teamDateTo;
+  if(start && end && start > end) toast("开始日期不能晚于结束日期","err");
+  else state[key] = date;
+  renderTeamView();
+}
 function teamRangeBounds(){
   const now = new Date();
-  if(state.teamRange === "all") return { fromMs: null, toMs: null, hint: "全部历史需求（最多近 300 条）" };
+  if(state.teamRange === "all") return { fromMs: null, toMs: null, hint: "已加载的全部需求" };
   if(state.teamRange === "custom"){
     const fromMs = state.teamDateFrom ? new Date(state.teamDateFrom + "T00:00:00").getTime() : null;
     const toMs = state.teamDateTo ? new Date(state.teamDateTo + "T23:59:59.999").getTime() : null;
@@ -1942,7 +2167,7 @@ function teamRangeBounds(){
   }
   const days = state.teamRange === "30d" ? 30 : 7;
   const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1));
-  return { fromMs: start.getTime(), toMs: null, hint: `默认近 ${days} 天 · 进行中与待确认单始终保留` };
+  return { fromMs: start.getTime(), toMs: null, hint: `近 ${days} 天 · 在办与暂停任务始终保留` };
 }
 function trackMatchesTeamRange(s, t, bounds){
   if(state.teamRange === "all") return true;
@@ -1969,11 +2194,9 @@ function renderTeamView(){
   let hiddenCancelTok = 0;
   let hiddenCancelCnt = 0;
   state.stories.forEach(s => {
-    if(q){
-      const hay = (s.story_key+" "+s.title+" "+(s.tracks||[]).map(t => (t.change_repos||[]).join(" ")+" "+(t.owner_display_name||"")+" "+(t.org_name||"")).join(" ")).toLowerCase();
-      if(!hay.includes(q)) return;
-    }
     const baseTracks = (s.tracks||[]).filter(t => {
+      if(q && ![s.story_key, s.title, s.external_ref, s.project_key, ...(t.change_repos||[]),
+          t.owner_username, t.owner_display_name, t.org_name].join(" ").toLowerCase().includes(q)) return false;
       if(state.teamSide !== "all" && sideKey(t) !== state.teamSide) return false;
       if(state.teamOwner !== "all" && t.owner_username !== state.teamOwner) return false;
       if(!trackMatchesTeamRange(s, t, bounds)) return false;
@@ -2002,7 +2225,7 @@ function renderTeamView(){
   const liveTracks = visiblePairs.filter(x => x.s.status !== "cancelled" && x.t.status !== "cancelled");
   const cancelledVisible = visiblePairs.filter(x => x.s.status === "cancelled" || x.t.status === "cancelled");
   const activeCnt = liveTracks.filter(x => x.t.status === "active" || x.t.status === "blocked").length;
-  const blockedCnt = liveTracks.filter(x => x.t.status === "blocked").length;
+  const followCnt = liveTracks.filter(x => !x.t.pending_gate && needsAttention(x.t)).length;
   const waitCnt = liveTracks.filter(x => !!x.t.pending_gate && x.t.status === "active").length;
   const doneCnt = liveTracks.filter(x => x.t.status === "completed").length;
   const sumTok = visiblePairs.reduce((a, x) => a + (x.t.total_tokens||0), 0);
@@ -2012,26 +2235,25 @@ function renderTeamView(){
     ? `${sumDur > 0 ? `AI ${fmtDur(sumDur)} · ` : ""}含已作废 ${fmtTok(cancelVisTok)}`
     : (hiddenCancelCnt > 0
       ? `${sumDur > 0 ? `AI ${fmtDur(sumDur)} · ` : ""}不含已作废 ${fmtTok(hiddenCancelTok)}`
-      : `${sumDur > 0 ? `AI 执行共 ${fmtDur(sumDur)} · ` : ""}共 ${visiblePairs.length} 条流`);
+      : `${sumDur > 0 ? `AI 执行 ${fmtDur(sumDur)} · ` : ""}共 ${visiblePairs.length} 项任务`);
 
   const kpiHtml = `<div class="kpi-4">
     <div class="kpi">
-      <div class="kpi-lbl">全队活跃流</div>
+      <div class="kpi-lbl">在办任务</div>
       <div class="kpi-val tnum" style="color:var(--pri)">${activeCnt}</div>
-      <div class="kpi-sub">${blockedCnt ? `含 ${blockedCnt} 条已暂停` : "运行平稳"}</div>
+      <div class="kpi-sub">${followCnt ? `其中 ${followCnt} 项需跟进` : "含待确认和暂停"}</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">等待人工拍板</div>
+      <div class="kpi-lbl">待人工确认</div>
       <div class="kpi-val tnum" style="color:${waitCnt ? 'var(--warn)' : 'var(--ok)'}">${waitCnt}</div>
-      <div class="kpi-sub">${waitCnt ? "优先处理琥珀色卡片" : "暂无卡点"}</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">已完成交付</div>
+      <div class="kpi-lbl">已交付</div>
       <div class="kpi-val tnum" style="color:${doneCnt ? 'var(--ok)' : 'var(--fg)'}">${doneCnt}</div>
       <div class="kpi-sub">${state.teamRange==="7d"?"近 7 天":(state.teamRange==="30d"?"近 30 天":(state.teamRange==="custom"?"所选区间":"全部时间"))}</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">累计消耗 Token</div>
+      <div class="kpi-lbl">累计 Token 用量</div>
       <div class="kpi-val tnum">${fmtTok(sumTok)}</div>
       <div class="kpi-sub tnum">${esc(tokSub)}</div>
     </div>
@@ -2068,10 +2290,10 @@ function renderTeamView(){
   const orgStatsHtml = (state.teamShowOrgStats && state.orgs.length > 0) ? `
     <div class="card" style="padding:14px 16px">
       <div class="sec-hdr" style="margin-bottom:10px">
-        <div><h2 class="sec-title">按组织统计对比</h2><p class="sec-sub">父组织自动汇总下级子组织数据；点击任意组织行锁定看板筛选范围</p></div>
+        <div><h2 class="sec-title">组织统计</h2><p class="sec-sub">含下级组织。点击组织行可筛选任务。</p></div>
         ${state.teamOrgId !== "all" ? `<button class="btn btn-sm" onclick="state.teamOrgId='all';syncHash();renderTeamView()">恢复全部组织 ×</button>` : ""}
       </div>
-      <div class="table-wrap"><table><thead><tr><th>组织名称</th><th class="num">成员数</th><th class="num">需求数</th><th class="num">进行中 / 已完成</th><th class="num">一次通过率</th><th class="num">累计 Token</th><th class="num">均 AI 耗时</th><th class="num">筛选</th></tr></thead><tbody>
+      <div class="table-wrap"><table><thead><tr><th>组织名称</th><th class="num">成员数</th><th class="num">任务数</th><th class="num">进行中 / 已完成</th><th class="num">无返工交付率</th><th class="num">累计 Token</th><th class="num">平均执行耗时</th><th class="num">筛选</th></tr></thead><tbody>
         ${orgStatsList.map(r => {
           const act = state.teamOrgId === r.o.org_id;
           return `<tr class="drill-row ${act?'active-row':''}" tabindex="0" onclick="state.teamOrgId=(state.teamOrgId==='${esc(r.o.org_id)}'?'all':'${esc(r.o.org_id)}');syncHash();renderTeamView()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();state.teamOrgId=(state.teamOrgId==='${esc(r.o.org_id)}'?'all':'${esc(r.o.org_id)}');syncHash();renderTeamView();}">
@@ -2082,18 +2304,20 @@ function renderTeamView(){
             <td class="num tnum">${r.fp!==null ? r.fp+"%" : "-"}</td>
             <td class="num mono tnum">${fmtTok(r.tok)}</td>
             <td class="num tnum">${r.avgDur ? fmtDur(r.avgDur) : "-"}</td>
-            <td class="num"><span class="drill-ind">${act ? "✓ 已聚焦" : "筛选 →"}</span></td>
+            <td class="num"><span class="drill-ind">${act ? "✓ 已筛选" : "筛选 →"}</span></td>
           </tr>`;
         }).join("")}
       </tbody></table></div>
     </div>` : "";
 
+  const filtered = q || state.teamSide !== "all" || state.teamOwner !== "all" || state.teamOrgId !== "all"
+    || state.teamRange !== "7d" || state.showCancelledTeam;
   const toolbar = `<div class="toolbar">
     <div class="tb-left">
-      <input id="team-search" class="input" style="min-width:170px;max-width:240px;flex:1" value="${esc(state.teamSearch)}" placeholder="搜索需求标题、单号、仓库、组织…" oninput="state.teamSearch=this.value;renderTeamViewKeepFocus()">
+      <input id="team-search" class="input" style="min-width:170px;max-width:240px;flex:1" value="${esc(state.teamSearch)}" type="search" aria-label="搜索团队需求" placeholder="搜单号、标题、成员或仓库" oninput="if(!event.isComposing){state.teamSearch=this.value;renderTeamViewKeepFocus()}" oncompositionend="state.teamSearch=this.value;renderTeamViewKeepFocus()">
       ${state.orgs.length ? `<span class="sel-wrap"><select aria-label="按组织筛选" onchange="state.teamOrgId=this.value;syncHash();renderTeamView()">${buildOrgOptionsHtml(state.teamOrgId, "全部组织")}</select></span>` : ""}
       <span class="sel-wrap"><select onchange="state.teamSide=this.value;renderTeamView()">
-        <option value="all" ${state.teamSide==="all"?"selected":""}>全部端</option>
+        <option value="all" ${state.teamSide==="all"?"selected":""}>全部（前后端）</option>
         <option value="backend" ${state.teamSide==="backend"?"selected":""}>仅后端</option>
         <option value="frontend" ${state.teamSide==="frontend"?"selected":""}>仅前端</option>
       </select></span>
@@ -2104,9 +2328,10 @@ function renderTeamView(){
       <label class="chk" style="margin-left:4px"><input type="checkbox" ${state.showCancelledTeam?"checked":""} onchange="state.showCancelledTeam=this.checked;renderTeamView()"> 显示已作废</label>
     </div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      ${filtered ? '<button class="btn-link" onclick="resetTeamFilters()">重置筛选</button>' : ""}
       ${state.orgs.length ? `<button class="btn btn-sm" onclick="state.teamShowOrgStats=!state.teamShowOrgStats;renderTeamView()">${state.teamShowOrgStats?"收起组织统计":"按组织统计"}</button>` : ""}
       <div class="seg">
-        <button class="pill ${state.teamLayout==="kanban"?"active":""}" onclick="state.teamLayout='kanban';renderTeamView()">按阶段泳道</button>
+        <button class="pill ${state.teamLayout==="kanban"?"active":""}" onclick="state.teamLayout='kanban';renderTeamView()">按 Agent 分组</button>
         <button class="pill ${state.teamLayout==="list"?"active":""}" onclick="state.teamLayout='list';renderTeamView()">按需求分组</button>
       </div>
     </div>
@@ -2120,10 +2345,10 @@ function renderTeamView(){
           <button class="pill ${state.teamRange==="custom"?"active":""}" onclick="setTeamRange('custom')">自定义</button>
         </div>
         ${state.teamRange==="custom" ? `
-          <div style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--sub)">
-            <input type="date" class="input" value="${esc(state.teamDateFrom)}" onchange="state.teamDateFrom=this.value;renderTeamView()">
+          <div class="team-dates" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--sub)">
+            <input type="date" class="input" value="${esc(state.teamDateFrom)}" aria-label="开始日期" onchange="setTeamDate('teamDateFrom',this.value)">
             <span>至</span>
-            <input type="date" class="input" value="${esc(state.teamDateTo)}" onchange="state.teamDateTo=this.value;renderTeamView()">
+            <input type="date" class="input" value="${esc(state.teamDateTo)}" aria-label="结束日期" onchange="setTeamDate('teamDateTo',this.value)">
           </div>` : ""}
       </div>
       <span style="font-size:12px;color:var(--sub)">${esc(bounds.hint)}</span>
@@ -2131,66 +2356,72 @@ function renderTeamView(){
   </div>`;
 
   if(state.teamLayout === "kanban"){
-    const cols = [
-      { idx: "01", lbl: "需求提取",   sub: "AI 自动抓取整理", color: "var(--sub)",  soft: "var(--mut-soft)", fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 0 },
-      { idx: "02", lbl: "范围确认",   sub: "等你拍板范围",     color: "var(--warn)", soft: "var(--warn-soft)", fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 1 },
-      { idx: "03", lbl: "方案设计",   sub: "AI 出方案 / 待确认", color: "var(--pri)",  soft: "var(--pri-soft)", fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 2 },
-      { idx: "04", lbl: "编码自检",   sub: "AI 编码与扫描",    color: "var(--c2)",   soft: "rgba(139,92,246,.13)", fn: t => (STAGE_TO_STEP[t.current_stage]??0) === 3 },
-      { idx: "05", lbl: "评审与交付", sub: "评审 · PR · 完成", color: "var(--ok)",   soft: "var(--ok-soft)", fn: t => (STAGE_TO_STEP[t.current_stage]??0) >= 4 }
-    ];
-    const html = cols.map(c => {
-      let cards = visiblePairs.filter(x => c.fn(x.t));
-      const totalCnt = cards.length;
-      let hiddenDoneCnt = 0;
-      if(c.idx === "05" && !state.teamShowAllDone){
-        const nonDone = cards.filter(x => x.t.status !== "completed");
-        const doneList = cards.filter(x => x.t.status === "completed");
-        if(doneList.length > 6){
-          hiddenDoneCnt = doneList.length - 6;
-          cards = [...nonDone, ...doneList.slice(0, 6)];
-        }
-      }
-      const cntBg = totalCnt ? c.soft : "var(--content)";
-      const cntFg = totalCnt ? c.color : "var(--sub)";
-      return `<div class="kcol">
-        <div class="kcol-hdr" style="border-top:3px solid ${c.color}">
-          <div class="kcol-hdr-left">
-            <span class="kcol-idx" style="background:${c.soft};color:${c.color}">${c.idx}</span>
-            <div style="min-width:0">
-              <div class="kcol-title">${c.lbl}</div>
-              <div class="kcol-sub">${c.sub}</div>
-            </div>
-          </div>
-          <span class="kcol-cnt tnum" style="background:${cntBg};color:${cntFg};font-weight:${totalCnt?700:500}">${totalCnt}</span>
+    if(!visiblePairs.length && filtered){
+      $("view-team").innerHTML = `${kpiHtml}${toolbar}<div class="empty">没有符合当前筛选条件的任务</div>`;
+      return;
+    }
+    const lanes = new Map(AGENT_STEPS.map(step => [step.key, []]));
+    const decisions = [], finished = [], other = [];
+    for(const pair of visiblePairs){
+      const {s,t} = pair;
+      const step = currentStep(t);
+      if(t.status === "cancelled" || s.status === "cancelled") other.push(pair);
+      else if(t.status === "completed") finished.push(pair);
+      else if(step?.gate || t.pending_gate) decisions.push(pair);
+      else if(step) lanes.get(step.key).push(pair);
+      else other.push(pair);
+    }
+    const cardsHtml = cards => cards.map(({s,t}) => {
+      const sm = statusMeta(t);
+      const owner = t.owner_display_name || t.owner_username || "未分配";
+      const hint = t.workflow?.test === "skipped" ? "测试已跳过" : t.workflow?.test === "no_retest" ? "无需复测" :
+        ({MISMATCH:"测试发现偏差", NEEDS_CONFIRMATION:"测试结果待确认", UNVERIFIED:"测试证据不足"})[t.workflow?.test_conclusion];
+      const showHint = hint && ["CODE_CONFIRMING","DELIVERY_RUNNING","COMMIT_CONFIRMING","COMPLETED"].includes(t.current_stage);
+      return `<div class="kcard ${t.status==='cancelled'?'muted':''}" tabindex="0" role="button" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="${t.pending_gate?'confirm':'overview'}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <span class="mono" style="color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.story_key)}</span>
+          <span class="badge badge-sq ${sideKey(t)==='frontend'?'b-pri':''}">${sideLabel(t)}</span>
         </div>
-        <div class="kcol-body">
-          ${cards.length ? cards.map(({ s, t }) => {
-            const sm = statusMeta(t);
-            const ownerName = t.owner_display_name || t.owner_username || "未分配";
-            return `<div class="kcard ${t.status==='cancelled'?'muted':''}" style="border-left:3px solid ${sm.dot}" tabindex="0" role="button" data-act="open-detail" data-tid="${esc(t.track_id)}" data-tab="overview">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-                <span class="mono" style="color:var(--sub);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.story_key)}</span>
-                <span class="badge badge-sq ${sideKey(t)==='frontend'?'b-pri':''}">${sideLabel(t)}</span>
-              </div>
-              <div class="kcard-title">${esc(s.title)}</div>
-              <div style="display:flex;gap:5px;flex-wrap:wrap">
-                <span class="badge ${sm.cls}"><span class="dot" style="background:${sm.dot}"></span>${esc(sm.label)}</span>
-                ${t.contract_drift_pending ? `<span class="badge b-warn">接口待对齐</span>` : ""}
-              </div>
-              <div class="kcard-meta tnum">${esc(srcText(s))}${t.org_name && t.org_name!=="未分配组织" ? ` · ${esc(t.org_name)}` : ""}${t.ai_duration_ms>0 ? ` · AI ${fmtDur(t.ai_duration_ms)}` : ""}</div>
-              <div class="kcard-foot">
-                <span style="display:inline-flex;align-items:center;gap:6px;min-width:0"><span class="kavatar">${esc(ownerName.slice(0,1))}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ownerName)}</span></span>
-                <span class="tnum" style="color:var(--fg);font-weight:600;flex-shrink:0">${fmtTok(t.total_tokens)} tok</span>
-              </div>
-            </div>`;
-          }).join("") : `<div class="kcol-empty">暂无需求</div>`}
-          ${hiddenDoneCnt > 0 ? `<button class="kmore-btn" onclick="state.teamShowAllDone=true;renderTeamView()">展开其余 ${hiddenDoneCnt} 条已完成</button>` : ""}
-          ${(c.idx==="05" && state.teamShowAllDone && visiblePairs.filter(x=>c.fn(x.t) && x.t.status==="completed").length>6) ? `<button class="kmore-btn" onclick="state.teamShowAllDone=false;renderTeamView()">收起历史已完成</button>` : ""}
+        <div class="kcard-title">${esc(s.title)}</div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap">
+          <span class="badge ${sm.cls}"><span class="dot" style="background:${sm.dot}"></span>${longRunning(t) && t.status==="active" ? "长时间未结束" : esc(sm.label)}</span>
+          ${t.quality ? qualityBadge(t) : showHint ? `<span class="badge">${hint}</span>` : ""}
+          ${manualChecks(t.workflow?.test_progress) ? `<span class="badge b-warn">${manualChecks(t.workflow.test_progress)} 条待核实</span>` : ""}
+          ${t.contract_drift_pending ? '<span class="badge b-warn">接口待对齐</span>' : ""}
+        </div>
+        <div class="kcard-meta tnum">${esc(srcText(s))}${t.org_name && t.org_name!=="未分配组织" ? " · "+esc(t.org_name) : ""}${t.ai_duration_ms>0 ? " · AI "+fmtDur(t.ai_duration_ms) : ""}</div>
+        <div class="kcard-foot">
+          <span style="display:flex;align-items:center;gap:5px;min-width:0"><span class="kavatar">${esc(owner.slice(0,1))}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(owner)}</span></span>
+          <span class="tnum" style="color:var(--fg);font-weight:600;flex-shrink:0">${fmtTok(t.total_tokens)} tok</span>
         </div>
       </div>`;
     }).join("");
+    const html = AGENT_STEPS.map((step,i) => {
+      const cards = lanes.get(step.key);
+      return `<section class="kcol" data-role="${step.key}" style="--lane:${step.color}">
+        <div class="kcol-hdr">
+          <div class="kcol-hdr-left">
+            <span class="kcol-idx">${String(i+1).padStart(2,"0")}</span>
+            <div style="min-width:0"><div class="kcol-title">${step.label}</div><div class="kcol-sub">${step.sub}</div></div>
+          </div>
+          <span class="kcol-cnt tnum">${cards.length}</span>
+        </div>
+        <div class="kcol-body">${cards.length ? cardsHtml(cards) : '<div class="kcol-empty">暂无需求</div>'}</div>
+      </section>`;
+    }).join("");
+    function group(label, pairs, fold=false){
+      if(!pairs.length) return "";
+      const hidden = fold && !state.teamShowAllDone ? Math.max(0, pairs.length-6) : 0;
+      return `<section class="board-group"><div class="grp-hdr">${label}<span class="badge tnum">${pairs.length}</span>
+        ${fold && pairs.length > 6 ? `<button class="btn-link" onclick="state.teamShowAllDone=!state.teamShowAllDone;renderTeamView()">${hidden ? "展开其余 "+hidden+" 条" : "收起"}</button>` : ""}
+      </div><div class="board-group-cards">${cardsHtml(pairs.slice(0,pairs.length-hidden))}</div></section>`;
+    }
     const prevScrolls = [...document.querySelectorAll("#view-team .kcol-body")].map(el => el.scrollTop);
-    $("view-team").innerHTML = `${kpiHtml}${toolbar}${orgChipsHtml}${orgStatsHtml}<div class="kanban">${html}</div>`;
+    $("view-team").innerHTML = `${kpiHtml}${toolbar}${orgChipsHtml}${orgStatsHtml}
+      ${group("人工确认与授权",decisions)}
+      <div class="kanban" aria-label="六个 Agent 工作阶段">${html}</div>
+      ${group("已交付",finished,true)}${group("已作废或阶段不明",other)}`;
+
     document.querySelectorAll("#view-team .kcol-body").forEach((el, i) => {
       if(prevScrolls[i]) el.scrollTop = prevScrolls[i];
     });
@@ -2239,13 +2470,26 @@ function renderTeamViewKeepFocus(){
 
 /* ===== VIEW 3: FULL-WORKSPACE REQUIREMENT DETAIL ===== */
 async function openDetail(trackId, tab="overview"){
-  const found = findTrack(trackId); if(!found) return;
-  state.selectedTrackId = trackId;
+  if(!findTrack(trackId)){ toast("该任务不在当前列表中，请刷新后重试","err"); return; }
+  resetDetail(trackId);
   state.detailTab = tab;
+  switchView("detail");
+  window.scrollTo(0,0);
+  await reloadDetail();
+}
+let detailRequest = 0;
+function resetDetail(trackId){
+  detailRequest++;
+  state.selectedTrackId = trackId;
+  state.taskReportId = null;
+  state.taskReposOpen = false;
   state.selectedArtifactId = null;
   state.selectedVersionId = null;
   state.artifactViewMode = null;
   state.showArtTechPath = false;
+  state.artNavCollapsed = false;
+  state.artSearchQuery = "";
+  state.artStageCollapsed = {};
   state.showCodeFindings = true;
   state.showFixedFindingsOnCode = false;
   state.artifactBodyCache = {};
@@ -2255,17 +2499,17 @@ async function openDetail(trackId, tab="overview"){
   state._artVerInflight = {};
   state.traceData = null;
   state.artifactsData = null;
-  switchView("detail");
-  await reloadDetail();
 }
 async function reloadDetail(){
-  if(!state.selectedTrackId) return;
-  const found = findTrack(state.selectedTrackId); if(!found) return;
+  if(state.view !== "detail") return false;
+  const found = findTrack(state.selectedTrackId); if(!found) return false;
+  const request = ++detailRequest;
   const { story, track } = found;
   const [trRes, artRes] = await Promise.all([
     api(`/api/v1/tracks/${track.track_id}/trace`),
     api(`/api/v1/stories/${story.story_id}/artifacts/latest?track_id=${track.track_id}&include_content=false`)
   ]);
+  if(request !== detailRequest || state.view !== "detail" || state.selectedTrackId !== track.track_id) return false;
   if(trRes.ok) state.traceData = trRes.data;
   if(artRes.ok){
     const rows = artRes.data || [];
@@ -2284,7 +2528,10 @@ async function reloadDetail(){
       if(sameLogical) state.selectedArtifactId = sameLogical.artifact_id;
     }
   }
-  if(state.view === "detail") renderDetailView();
+  renderDetailView();
+  const ok = trRes.ok && artRes.ok;
+  if(!ok) toast("详情未完整加载，部分信息可能过期，请刷新重试","err");
+  return ok;
 }
 async function ensureArtifactBody(artifactId){
   if(!artifactId || state.artifactBodyCache[artifactId] || state._artFetchInflight[artifactId]) return;
@@ -2320,6 +2567,9 @@ async function ensureArtifactVersions(storyId, trackId, relPath){
     const res = await api(`/api/v1/artifacts/versions?${params.toString()}`);
     if(res.ok && Array.isArray(res.data)){
       state.artifactVersionsCache[vk] = res.data;
+    } else {
+      toast("产物版本列表未加载，请刷新重试","err");
+      return;
     }
   } finally {
     delete state._artVerInflight[vk];
@@ -2377,6 +2627,19 @@ function mountArtifactPreview(story, track, tr, latestArt){
   // Toolbar (DOM event listeners only, zero inline handlers)
   const bar = document.createElement("div");
   bar.className = "art-toolbar";
+  const navToggleBtn = document.createElement("button");
+  navToggleBtn.type = "button";
+  navToggleBtn.className = "btn btn-sm";
+  navToggleBtn.textContent = state.artNavCollapsed ? "展开目录" : "收起目录";
+  navToggleBtn.title = state.artNavCollapsed ? "显示左侧文档列表" : "收起左侧列表以放大阅读区";
+  navToggleBtn.addEventListener("click", () => {
+    state.artNavCollapsed = !state.artNavCollapsed;
+    const studio = document.querySelector(".art-studio");
+    if(studio) studio.classList.toggle("nav-collapsed", state.artNavCollapsed);
+    navToggleBtn.textContent = state.artNavCollapsed ? "展开目录" : "收起目录";
+    navToggleBtn.title = state.artNavCollapsed ? "显示左侧文档列表" : "收起左侧列表以放大阅读区";
+  });
+  bar.appendChild(navToggleBtn);
   if(spec.labels){
     const seg = document.createElement("div");
     seg.className = "seg";
@@ -2396,6 +2659,21 @@ function mountArtifactPreview(story, track, tr, latestArt){
     seg.appendChild(mkPill(spec.labels[0], "preview"));
     seg.appendChild(mkPill(spec.labels[1], "source"));
     bar.appendChild(seg);
+  }
+
+  if(spec.kind === "json" && mode === "preview"){
+    const lblWrap = document.createElement("label");
+    lblWrap.className = "art-chk";
+    const chkWrap = document.createElement("input");
+    chkWrap.type = "checkbox";
+    chkWrap.checked = !!state.jsonWrap;
+    chkWrap.addEventListener("change", () => {
+      state.jsonWrap = chkWrap.checked;
+      mountArtifactPreview(story, track, tr, latestArt);
+    });
+    lblWrap.appendChild(chkWrap);
+    lblWrap.appendChild(document.createTextNode("自动换行"));
+    bar.appendChild(lblWrap);
   }
 
   if(spec.kind === "code" && fileFindings.length){
@@ -2515,6 +2793,7 @@ function mountArtifactPreview(story, track, tr, latestArt){
     isDarkTheme() ? "dark" : "light",
     state.showCodeFindings ? "1" : "0",
     state.showFixedFindingsOnCode ? "1" : "0",
+    state.jsonWrap ? "1" : "0",
     fileFindings.length
   ].join("|");
   if(tbSlot && slot.dataset.renderSig === renderSig && slot.childElementCount > 0){
@@ -2569,7 +2848,7 @@ function mountArtifactPreview(story, track, tr, latestArt){
     slot.appendChild(warn);
   }
 
-  if(mode === "preview" && (spec.kind === "md" || spec.kind === "html" || spec.kind === "code" || spec.kind === "diff")){
+  if(mode === "preview" && (spec.kind === "md" || spec.kind === "html" || spec.kind === "code" || spec.kind === "diff" || spec.kind === "json")){
     const frame = document.createElement("iframe");
     frame.className = "art-frame";
     // Security red line: empty sandbox — never add allow-same-origin or allow-scripts.
@@ -2583,25 +2862,29 @@ function mountArtifactPreview(story, track, tr, latestArt){
       frame.srcdoc = buildMdDocHtml(previewText);
     } else if(spec.kind === "diff"){
       frame.srcdoc = buildDiffDocHtml(previewText);
+    } else if(spec.kind === "json"){
+      let pretty = previewText;
+      if(!isTruncated){
+        try { pretty = JSON.stringify(JSON.parse(previewText), null, 2); } catch(_) {}
+      }
+      frame.srcdoc = buildCodeDocHtml(pretty, "json", [], false, false, !!state.jsonWrap);
     } else {
-      frame.srcdoc = buildCodeDocHtml(previewText, spec.lang, fileFindings, state.showCodeFindings, state.showFixedFindingsOnCode);
+      frame.srcdoc = buildCodeDocHtml(previewText, spec.lang, fileFindings, state.showCodeFindings, state.showFixedFindingsOnCode, false);
     }
     slot.appendChild(frame);
   } else {
-    let out = fullText;
-    if(spec.kind === "json" && mode === "preview"){
-      try { out = JSON.stringify(JSON.parse(fullText), null, 2); } catch(_) {}
-    }
     const pre = document.createElement("pre");
     pre.className = "doc";
-    pre.textContent = out.slice(0, _PREVIEW_LIMIT_TRIGGER);
+    pre.textContent = fullText.slice(0, _PREVIEW_LIMIT_TRIGGER);
     slot.appendChild(pre);
   }
 }
 function setDetailTab(tab){
   state.detailTab = tab;
+  state.taskReportId = null;
   syncHash();
   renderDetailView();
+  window.scrollTo(0,0);
 }
 function renderMiniBar(inT, outT, cacheT){
   const sum = Math.max(1, (inT||0) + (outT||0) + (cacheT||0));
@@ -2659,23 +2942,16 @@ function renderMetricsTab(track, tr){
   const tm = computeTrackTiming(track, tr);
   const { subRuns, orchRuns, gates, runs } = tm;
   const nowMs = Date.now();
-  const stageRows = [
-    { kind: "role", key: "requirement", label: "需求提取" },
-    { kind: "gate", key: "confirm_design_scope", label: "① 范围确认" },
-    { kind: "role", key: "design", label: "方案设计" },
-    { kind: "gate", key: "confirm_design", label: "② 方案确认" },
-    { kind: "role", key: "development", label: "编码自检" },
-    { kind: "role", key: "code-review", label: "独立评审" },
-    { kind: "gate", key: "confirm_code", label: "③ 代码确认" },
-    { kind: "role", key: "delivery", label: "交付收尾" },
-    { kind: "gate", key: "git_authorize", label: "④ 提交确认" }
-  ];
+  const stageRows = workflowSteps(track).map(step => ({
+    kind:step.gate ? "gate" : "role", key:step.key, label:step.gate ? "人工 · "+step.label : step.label,
+    note: step.tone === "skip" || step.active || (step.key === "requirement" && track.workflow?.shared_requirement) ? step.sub : ""
+  }));
 
   const rowsHtml = stageRows.map(sr => {
     if(sr.kind === "role"){
       const list = subRuns.filter(r => r.role === sr.key);
       if(!list.length){
-        return `<tr style="opacity:.58"><td style="font-weight:500">${sr.label}</td><td class="num tnum">-</td><td class="num">-</td><td class="num">-</td><td class="num">-</td><td class="num"><span class="badge">未开始</span></td></tr>`;
+        return `<tr style="opacity:.58"><td style="font-weight:500">${sr.label}</td><td class="num tnum">-</td><td class="num">-</td><td class="num">-</td><td class="num">-</td><td class="num"><span class="badge">${sr.note || "未开始"}</span></td></tr>`;
       }
       let dur = 0, tok = 0, inT = 0, outT = 0, cacheT = 0;
       list.forEach(r => {
@@ -2684,7 +2960,7 @@ function renderMetricsTab(track, tr){
         tok += r.total_tokens || 0; inT += r.input_tokens || 0; outT += r.output_tokens || 0; cacheT += r.cached_tokens || 0;
       });
       const last = list[list.length - 1];
-      const badge = list.some(r => r.status === "in_flight") ? runStatusBadge("in_flight") : runStatusBadge(last.status);
+      const badge = sr.note ? `<span class="badge">${sr.note}</span>` : runStatusBadge(last.status);
       return `<tr>
         <td style="font-weight:600">${sr.label}</td>
         <td class="num tnum">${list.length}</td>
@@ -2696,7 +2972,7 @@ function renderMetricsTab(track, tr){
     } else {
       const list = gates.filter(g => g.gate_type === sr.key);
       if(!list.length){
-        return `<tr style="opacity:.58"><td style="font-weight:500">${sr.label}</td><td class="num tnum">-</td><td class="num">-</td><td class="num">-</td><td class="num">-</td><td class="num"><span class="badge">未开始</span></td></tr>`;
+        return `<tr style="opacity:.58"><td style="font-weight:500">${sr.label}</td><td class="num tnum">-</td><td class="num">-</td><td class="num">-</td><td class="num">-</td><td class="num"><span class="badge">${sr.note || "未开始"}</span></td></tr>`;
       }
       let wMs = 0, pending = false;
       list.forEach(g => {
@@ -2704,7 +2980,7 @@ function renderMetricsTab(track, tr){
         else if(g.status === "pending" && g.created_at){ pending = true; wMs += Math.max(0, nowMs - new Date(g.created_at).getTime()); }
       });
       const last = list[list.length - 1];
-      const badge = pending ? `<span class="badge b-warn">等你确认</span>`
+      const badge = pending ? `<span class="badge b-warn">待确认</span>`
         : (last.decision === "approve" ? `<span class="badge b-ok">已通过</span>`
         : (last.decision === "reject" ? `<span class="badge b-err">已退回</span>`
         : `<span class="badge b-warn">${esc(DECISION_LABELS[last.decision]||last.status)}</span>`));
@@ -2713,7 +2989,7 @@ function renderMetricsTab(track, tr){
         <td class="num tnum">${list.length}</td>
         <td class="num tnum" style="color:var(--sub)">${wMs > 0 ? (pending?"已等 ":"等 ")+fmtDur(wMs) : "-"}</td>
         <td class="num" style="color:var(--sub)">-</td>
-        <td class="num" style="color:var(--sub)">人工拍板节点</td>
+        <td class="num" style="color:var(--sub)">人工确认</td>
         <td class="num">${badge}</td>
       </tr>`;
     }
@@ -2726,7 +3002,7 @@ function renderMetricsTab(track, tr){
     const oCache = orchRuns.reduce((a,r)=>a+(r.cached_tokens||0),0);
     const oHit = (oIn + oCache) > 0 ? Math.round((oCache / (oIn + oCache)) * 100) : 0;
     orchRowHtml = `<tr style="background:var(--content)">
-      <td style="font-weight:600;color:var(--sub)">总指挥调度（全程）</td>
+      <td style="font-weight:600;color:var(--sub)">主会话调度</td>
       <td class="num" style="color:var(--sub)">-</td>
       <td class="num" style="color:var(--sub)">不计入 AI 耗时</td>
       <td class="num tnum" style="font-weight:600">${fmtTok(oTot)}</td>
@@ -2739,7 +3015,7 @@ function renderMetricsTab(track, tr){
     const isOrch = r.role === "orchestrator";
     const durStr = isOrch ? "会话跨度"
       : (r.duration_ms > 0 ? fmtDur(r.duration_ms)
-      : (r.status === "in_flight" && r.started_at ? `已跑 ${fmtDur(Math.max(0, nowMs - new Date(r.started_at).getTime()))}` : "-"));
+      : (r.status === "in_flight" && r.started_at ? `已运行 ${fmtDur(Math.max(0, nowMs - new Date(r.started_at).getTime()))}` : "-"));
     const badge = isOrch ? `<span class="badge b-pri">主对话</span>` : runStatusBadge(r.status);
     return `<tr>
       <td class="tnum" style="color:var(--sub)">#${i+1}</td>
@@ -2754,31 +3030,39 @@ function renderMetricsTab(track, tr){
   }).join("");
 
   return `
-    <div class="kpi-3">
+    <div class="kpi-4">
+      <div class="kpi" style="background:var(--content)">
+        <div class="kpi-lbl">累计 Token</div>
+        <div class="kpi-val tnum">${fmtTok(track.total_tokens??runs.reduce((sum,r)=>sum+(r.total_tokens||0),0))}</div>
+        <div class="kpi-sub">子任务 ${fmtTok(subRuns.reduce((sum,r)=>sum+(r.total_tokens||0),0))} · 主会话 ${fmtTok(orchRuns.reduce((sum,r)=>sum+(r.total_tokens||0),0))}</div>
+      </div>
       <div class="kpi" style="background:var(--content)">
         <div class="kpi-lbl">AI 执行耗时</div>
         <div class="kpi-val tnum">${tm.aiMs > 0 ? fmtDur(tm.aiMs) : "-"}</div>
-        <div class="kpi-sub">${tm.aiHasLive ? "含进行中子任务 · " : ""}不含主对话跨度</div>
+        <div class="kpi-sub">${tm.aiHasLive ? "含运行中的子任务，" : ""}不含主会话</div>
       </div>
       <div class="kpi" style="background:var(--content)">
         <div class="kpi-lbl">人工确认等待</div>
         <div class="kpi-val tnum">${tm.waitMs > 0 ? fmtDur(tm.waitMs) : "-"}</div>
-        <div class="kpi-sub">${tm.waitHasLive ? "含当前待确认 · " : ""}共 ${gates.length} 次节点</div>
+        <div class="kpi-sub">${tm.waitHasLive ? "含当前待确认 · " : ""}共 ${gates.length} 次确认</div>
       </div>
       <div class="kpi" style="background:var(--content)">
-        <div class="kpi-lbl">端到端总跨度</div>
+        <div class="kpi-lbl">总历时</div>
         <div class="kpi-val tnum">${tm.spanMs > 0 ? fmtDur(tm.spanMs) : "-"}</div>
         <div class="kpi-sub">${track.status==="completed"?"创建至完成":(track.status==="cancelled"?"创建至末次执行":"创建至当前")}</div>
       </div>
     </div>
 
-    <div style="display:flex;flex-direction:column;gap:10px">
-      <div style="font-size:12px;font-weight:600;color:var(--sub)">分阶段耗时与消耗汇总</div>
+    <div class="task-sheet">
+      <div class="task-line"><h3>分阶段耗时与用量</h3>
+        <span class="task-muted">输入 / 输出 / 缓存</span>
+        <div class="task-usage">${renderMiniBar(...["input_tokens","output_tokens","cached_tokens"].map(k=>runs.reduce((sum,r)=>sum+(r[k]||0),0)))}</div>
+      </div>
       <div class="table-wrap"><table>
         <thead><tr><th>阶段</th><th class="num">轮次</th><th class="num">耗时</th><th class="num">Token</th><th class="num">输入 / 输出 / 缓存</th><th class="num">状态</th></tr></thead>
         <tbody>${rowsHtml}${orchRowHtml}</tbody>
       </table></div>
-      <div style="font-size:12px;color:var(--sub)">注：各子阶段耗时与 Token 精确统计；总指挥调度为整条交付流主对话累计，暂不按阶段拆分。</div>
+      <div style="font-size:12px;color:var(--sub)">主会话的 Token 按任务汇总，不拆分到各阶段。</div>
     </div>
 
     <div style="display:flex;flex-direction:column;gap:10px;padding-top:16px;border-top:1px solid var(--bd-soft)">
@@ -2790,82 +3074,90 @@ function renderMetricsTab(track, tr){
     </div>
   `;
 }
+/*__QUALITY_SCRIPT__*/
+/*__DETAIL_SCRIPT__*/
 function renderDetailView(){
   const root = $("view-detail");
   const found = findTrack(state.selectedTrackId);
   if(!found){
-    root.innerHTML = `<div class="empty">未找到该需求，请返回列表。</div>`; return;
+    root.innerHTML = state.bootLoaded ? '<div class="empty">该需求不在当前可见列表中，请刷新或返回列表。</div>' : '<div class="empty">正在加载需求…</div>';
+    return;
   }
   const { story: s, track: t } = found;
   const sm = statusMeta(t);
-  const curStep = STAGE_TO_STEP[t.current_stage] ?? 0;
-  const isDone = t.status === "completed";
-  const isCancel = t.status === "cancelled";
-
-  // 5-Step Journey
-  const journey = STEPS.map((st, idx) => {
-    const done = isDone || idx < curStep;
-    const cur = !isDone && !isCancel && idx === curStep;
-    const isWarn = cur && !!t.pending_gate;
-    const isErr = cur && t.status === "blocked";
-    const cCls = done ? "done" : (isErr ? "err" : (isWarn ? "warn" : (cur ? "cur" : "")));
-    const sub = done ? "已完成" : (cur ? (isErr ? "已暂停" : (isWarn ? "等你处理" : "进行中")) : st.owner);
-    const line = idx < STEPS.length - 1 ? `<div class="jline ${done ? 'done' : ''}"></div>` : "";
-    return `<div class="jstep"><div class="jnode">
-      <div class="jcircle ${cCls} tnum">${done ? "✓" : idx + 1}</div>
-      <div><div class="jlbl ${done||cur?'on':''}">${st.label}</div><div class="jsub">${sub}</div></div>
-    </div>${line}</div>`;
-  }).join("");
+  const phase=workflowSteps(t).find(st=>state.detailTab==="phase-"+st.key);
+  if(!phase&&state.detailTab!=="history"&&!Object.hasOwn(detailPages,state.detailTab))state.detailTab="overview";
+  const focus=phase?.key||(state.detailTab==="confirm"?t.pending_gate?.gate_type:null);
 
   // Hero Callout
   let callout = "";
   const allowed = canMutateTrack(t);
   if(t.status === "blocked"){
     callout = `<div class="callout err">
-      <div><div class="callout-title" style="color:var(--err)">任务已自动暂停，等你排查</div><div class="callout-desc">${esc(t.blocked_reason || "连续失败达到上限，已暂停保护。")}</div></div>
-      ${allowed ? `<button class="btn btn-err-solid" onclick="setDetailTab('confirm')">去处理</button>` : ""}
+      <div><div class="callout-title" style="color:var(--err)">任务已暂停</div><div class="callout-desc">${esc(t.blocked_reason || "连续失败次数已达上限。")}</div></div>
+      ${allowed ? `<button class="btn btn-err-solid" onclick="setDetailTab('confirm')">查看并处理</button>` : ""}
     </div>`;
   } else if(t.pending_gate && state.detailTab !== "confirm"){
     const pg = t.pending_gate;
     const qs = Array.isArray((pg.payload||{}).open_questions) ? pg.payload.open_questions : [];
     const openCnt = qs.filter(x => !String(x).includes("已关闭")).length;
-    const sumLine = pg.summary ? esc(pg.summary) : `AI 已完成当前阶段工作并停在此处等你拍板${openCnt ? `（含 ${openCnt} 条待核对问题）` : ""}。`;
+    const sumLine = pg.summary ? esc(String(pg.summary).length>160?String(pg.summary).slice(0,160)+"…":pg.summary) : (openCnt ? `还有 ${openCnt} 个问题待核实` : "");
     callout = `<div class="callout warn">
       <div style="min-width:0;flex:1">
-        <div class="callout-title">现在轮到你：${esc(GATE_LABELS[pg.gate_type] || "确认当前结果")}</div>
-        <div class="callout-desc">${sumLine}</div>
+        <div class="callout-title">${allowed ? esc(GATE_LABELS[pg.gate_type] || "确认当前结果") : esc(statusMeta(t).label)}</div>
+        ${sumLine ? `<div class="callout-desc">${sumLine}</div>` : ""}
       </div>
-      ${allowed ? `<button class="btn btn-pri" data-act="detail-tab" data-tab="confirm">去查看并确认 →</button>` : `<span class="badge">仅负责人或管理员可确认</span>`}
+      ${allowed ? `<button class="btn btn-pri" data-act="detail-tab" data-tab="confirm">查看并确认 →</button>` : `<span class="badge">当前账号无确认权限</span>`}
     </div>`;
   } else if(t.status === "completed"){
     callout = `<div class="callout ok">
-      <div class="callout-title" style="color:var(--ok)">已完成全部 5 个阶段并交付</div>
+      <div class="callout-title" style="color:var(--ok)">已交付</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">${(t.mr_links||[]).map(mr => renderMrLink(mr, "btn btn-sm")).join("")}</div>
     </div>`;
   } else if(t.status === "cancelled"){
-    callout = `<div class="callout" style="background:var(--content)"><div class="callout-desc" style="margin:0">该需求已作废取消，以下仅保留历史记录供回溯。</div></div>`;
+    callout = `<div class="callout" style="background:var(--content)"><div class="callout-desc" style="margin:0">任务已作废，历史记录仍可查看。</div></div>`;
   } else if(isDeferredCommit(t)){
     const resumeCmd = `继续 ${s.story_key}`;
     const dg = t.last_deferred_gate || {};
     const reason = dg.comment ? `暂缓说明：${esc(dg.comment)}。` : "";
     callout = `<div class="callout" style="background:var(--content)">
       <div style="min-width:0;flex:1">
-        <div class="callout-title">已暂缓提交（当前代码与交付进度已保留）</div>
-        <div class="callout-desc">${reason}就绪后可点击右侧按钮重新开启提交授权，或在 OpenCode 发送 <code>${esc(resumeCmd)}</code> 继续。</div>
+        <div class="callout-title">已暂缓提交</div>
+        <div class="callout-desc">${reason}准备好后可重新申请授权，或在 OpenCode 中发送 <code>${esc(resumeCmd)}</code> 继续。</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        ${allowed ? `<button class="btn btn-pri" onclick="reopenCommitGate()">恢复提交确认</button>` : ""}
+        ${allowed ? `<button class="btn btn-pri" onclick="reopenCommitGate()">重新申请提交授权</button>` : ""}
         <button class="btn" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">复制指令</button>
       </div>
     </div>`;
+  } else if(waitingForCodeRequest(t)){
+    const resumeCmd = `继续 ${s.story_key}`;
+    callout = `<div class="callout warn">
+      <div style="min-width:0;flex:1">
+        <div class="callout-title">待终端发起代码确认</div>
+        <div class="callout-desc">${t.workflow.test==="skipped" ? "本轮已跳过测试分析" : "本轮无需复测"}。${allowed ? `若终端没有继续，请在 OpenCode 中发送 <code>${esc(resumeCmd)}</code>。` : "请联系负责人在 OpenCode 中继续。"}</div>
+      </div>
+      ${allowed ? `<button class="btn" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">复制指令</button>` : ""}
+    </div>`;
+  } else if(activeReceipt(t)){
+    const receipt = activeReceipt(t);
+    callout = `<div class="callout ${receipt.attention ? "warn" : ""}"><div>
+      <div class="callout-title">${esc(receipt.label)}</div>
+      <div class="callout-desc">${esc(receipt.desc)}</div>
+    </div></div>`;
+  } else if(longRunning(t)){
+    callout = `<div class="callout warn"><div>
+      <div class="callout-title">${esc(STAGE_TEXT[t.current_stage])}已持续 ${Math.floor((Date.now()-Date.parse(t.active_run_started_at))/60000)} 分钟，尚未收到结束回执</div>
+      <div class="callout-desc">请在终端核对执行状态。流程仍保留在途记录，核实前请勿重复派发。</div>
+    </div></div>`;
   } else if(isAutoWaking(t)){
     const resumeCmd = `继续 ${s.story_key}`;
     const wt = (t.auto_wake && t.auto_wake.session_title) ? `「${esc(t.auto_wake.session_title)}」` : "";
     const delivering = wakeStatusOf(t) === "delivering";
     callout = `<div class="callout ok" style="background:var(--pri-soft);border-color:color-mix(in srgb,var(--pri) 28%,transparent)">
       <div style="min-width:0;flex:1">
-        <div class="callout-title" style="color:var(--pri)">${delivering ? `唤醒指令投递中${wt}…` : `已自动唤醒 OpenCode 会话${wt}`}</div>
-        <div class="callout-desc">${delivering ? "正在等待本地 Bridge 确认投递结果（超过 15 秒未回执将自动转为手动续跑提示）。" : "本地 Bridge 已确认送达拍板意见，终端通常 2～5 秒内自动接手继续执行。"}</div>
+        <div class="callout-title" style="color:var(--pri)">${delivering ? `正在发送继续执行指令${wt}…` : `已向 OpenCode 发送指令${wt}`}</div>
+        <div class="callout-desc">${delivering ? "正在等待终端确认接收。" : "指令已送达，等待终端开始执行。"}</div>
       </div>
       <button class="btn btn-sm" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">备用指令</button>
     </div>`;
@@ -2874,34 +3166,42 @@ function renderDetailView(){
     const reason = (t.auto_wake && t.auto_wake.wake_error) ? String(t.auto_wake.wake_error) : "未能确认 OpenCode 会话收到唤醒指令";
     callout = `<div class="callout warn" style="border-color:var(--err-bd);background:var(--err-soft)">
       <div style="min-width:0;flex:1">
-        <div class="callout-title" style="color:var(--err)">自动唤醒未送达</div>
-        <div class="callout-desc">${esc(reason)}。请在 OpenCode 窗口手动发送 <code>${esc(resumeCmd)}</code> 即可拉取最新拍板并继续。</div>
+        <div class="callout-title" style="color:var(--err)">未确认指令是否送达</div>
+        <div class="callout-desc">${esc(reason)}。如终端未继续，请在 OpenCode 中发送 <code>${esc(resumeCmd)}</code> 。</div>
       </div>
       <button class="btn btn-err" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">复制指令</button>
     </div>`;
+  } else if(isWaitingResume(t) && t.workflow?.test==="need_human" && t.current_stage==="TEST_ANALYSIS_RUNNING"){
+    callout = `<div class="callout warn"><div>
+      <div class="callout-title">测试分析待澄清</div>
+      <div class="callout-desc">请${allowed ? "" : "联系负责人"}在 OpenCode 中回答测试 Agent 的问题，补充信息后继续。</div>
+    </div></div>`;
   } else if(isWaitingResume(t)){
     const resumeCmd = `继续 ${s.story_key}`;
     callout = `<div class="callout warn">
       <div style="min-width:0;flex:1">
-        <div class="callout-title">等待 OpenCode 终端接手</div>
-        <div class="callout-desc">当前服务端暂无在途执行（状态已就绪）。若终端曾中断或按了 ESC，请在 OpenCode 窗口发送 <code>${esc(resumeCmd)}</code> 即可自动拉取最新意见并继续。</div>
+        <div class="callout-title">等待 OpenCode 继续执行</div>
+        <div class="callout-desc">请在 OpenCode 中发送 <code>${esc(resumeCmd)}</code> 。</div>
       </div>
       <button class="btn" data-act="copy-resume" data-cmd="${esc(resumeCmd)}">复制指令</button>
     </div>`;
   }
 
+  // Keep actionable warnings visible, avoid repeating the gate instructions on every tab.
+  if(!["overview","confirm"].includes(state.detailTab))callout="";
+  if(state.detailTab==="confirm" && (t.status==="blocked" || (!t.pending_gate && t.current_stage==="TEST_ANALYSIS_RUNNING" && !isWakeFailed(t) && !isAutoWaking(t) && !longRunning(t))))callout="";
   const lastWarns = state.lastWarningsByTrack[t.track_id] || [];
   if(lastWarns.length){
     callout = `<div class="callout warn" style="margin-bottom:10px">
       <div style="min-width:0;flex:1">
-        <div class="callout-title">操作提示与跨端影响提醒</div>
+        <div class="callout-title">操作提醒</div>
         <div class="callout-desc" style="display:flex;flex-direction:column;gap:3px">${lastWarns.map(w => `<span>• ${esc(w)}</span>`).join("")}</div>
       </div>
       <button class="btn btn-sm" data-act="dismiss-warns" data-tid="${esc(t.track_id)}">知道了</button>
     </div>` + callout;
   }
 
-  // Left Tabs Body
+  // The workflow and the five detail views share the same trace.
   const tr = state.traceData;
   const arts = state.artifactsData || [];
   const { docs: _docArts, receipts: _receiptArts } = splitAndSortArtifacts(arts);
@@ -2909,10 +3209,15 @@ function renderDetailView(){
   let activeArt = null;
   let leftHtml = "";
 
-  if(state.detailTab === "overview"){
+  if(phase){
+    leftHtml=stagePage(phase,s,t,tr,_docArts);
+  } else if(state.detailTab === "overview"){
     const pgPayload = (t.pending_gate && t.pending_gate.payload) || {};
     const pts = parseSummaryPoints(pgPayload.requirement_summary);
-    const eventsOnly = tr ? (tr.timeline||[]).filter(it => it.kind === "event") : [];
+    const allEvents = (tr?.timeline||[]).filter(it=>it.kind==="event");
+    const eventsOnly = allEvents.filter(it=>["story_created","track_initialized","track_dispatched","test_analysis_decided","stage_changed","gate_requested","gate_decided","run_paused_need_human","circuit_broken","circuit_reset","lint_exempted","story_cancelled","track_cancelled","track_completed"].includes(it.title));
+    const milestones=new Set(eventsOnly);
+    const extraEvents=allEvents.filter(it=>!milestones.has(it));
     const toolCalls = tr ? (tr.timeline||[]).filter(it => it.kind === "tool_call") : [];
 
     const summaryBlock = pts.length ? `
@@ -2937,7 +3242,7 @@ function renderDetailView(){
         }).join("")}</div>` : `<div class="empty">暂无关键进展记录</div>`);
 
     const dbgBlock = toolCalls.length ? `<details class="dbg">
-      <summary><span><span class="chev">›</span> 底层工具调用日志（仅排查平台问题用 · ${toolCalls.length} 条）</span><span class="mono">默认折叠</span></summary>
+      <summary><span><span class="chev">›</span> 工具调用记录（${toolCalls.length} 条）</span></summary>
       <div style="display:flex;flex-direction:column;gap:4px;max-height:300px;overflow:auto">
         ${toolCalls.map(it => `<div class="dbg-row">
           <span><b style="color:var(--fg)">${esc(it.title)}</b> · ${esc(ROLE_LABELS[it.actor]||it.actor)}${it.error_code ? ` · <span style="color:var(--err)">${esc(it.error_code)}</span>` : ""}${it.duration_ms!=null ? ` · ${it.duration_ms}ms` : ""}</span>
@@ -2946,32 +3251,59 @@ function renderDetailView(){
       </div>
     </details>` : "";
 
-    leftHtml = `${summaryBlock}<div style="display:flex;flex-direction:column;gap:12px"><div style="font-size:12px;font-weight:600;color:var(--sub)">关键进展</div>${mileBlock}</div>${dbgBlock}`;
+    const latestDocs=_docArts.slice().sort((a,b)=>String(b.created_at||"").localeCompare(String(a.created_at||""))).slice(0,4);
+    const timing=computeTrackTiming(t,tr);
+    leftHtml=`${summaryCards(t,tr)}<div class="task-columns">
+      <div class="task-sheet">
+        ${summaryBlock}
+        <h3>最近动态</h3>
+        ${mileBlock}
+        ${extraEvents.length?`<details class="dbg"><summary>其他流程记录（${extraEvents.length}）</summary>
+          ${extraEvents.map(e=>`<div class="dbg-row">${esc(fmtShortTs(e.ts))} · ${esc(e.title)}<div>${esc(formatEventHuman(e).desc)}</div></div>`).join("")}</details>`:""}
+        ${dbgBlock}
+      </div>
+      <div class="task-side">
+        ${t.quality?`<div class="task-info"><h3>${t.quality.gate_id===t.pending_gate?.gate_id?"质量报告":"上次质量报告"}</h3><div>${esc(t.quality.review||"暂无评审结论")}</div>
+          ${manualChecks(t.workflow?.test_progress)?`<div>${manualChecks(t.workflow.test_progress)} 条用例需人工核实</div>`:""}
+          <button class="task-link" data-act="detail-tab" data-tab="findings">${t.quality.pending} 项待跟进 · ${t.quality.conflicts} 项分歧 →</button></div>`:""}
+        <div class="task-info"><h3>最新文档</h3>
+          ${latestDocs.map(a=>`<button class="task-link task-doc" title="${esc(a.rel_path)}" data-act="pick-art-open" data-aid="${esc(a.artifact_id)}">${detailIcon("artifacts")}${esc(artifactMeta(a,s).name)}</button>`).join("")||'<span class="task-muted">暂无已同步文档</span>'}
+          ${docArtsCount?`<button class="task-link" data-act="detail-tab" data-tab="artifacts">全部文档（${docArtsCount}）→</button>`:""}
+        </div>
+        <div class="task-info"><h3>执行概况</h3>
+          <div class="kv-row">AI 执行<span>${timing.aiMs?fmtDur(timing.aiMs):"—"}</span></div>
+          <div class="kv-row">确认等待<span>${timing.waitMs?fmtDur(timing.waitMs):"—"}</span></div>
+          <button class="task-link" data-act="detail-tab" data-tab="metrics">查看用量 · ${fmtTok(t.total_tokens||0)} tok →</button>
+        </div>
+      </div></div>`;
+  } else if(state.detailTab==="history"){
+    leftHtml=gateHistory(tr);
   } else if(state.detailTab === "confirm"){
     if(t.status === "blocked"){
       leftHtml = `<div style="display:flex;flex-direction:column;gap:14px">
         <div class="callout err" style="padding:14px 16px"><div><div class="callout-title" style="color:var(--err)">已自动暂停</div><div class="callout-desc">${esc(t.blocked_reason || "连续失败达到上限")}</div></div></div>
         ${allowed ? `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between">
-          <button class="btn btn-ok" onclick="submitResetBreaker()">解除暂停并恢复</button>
-          <button class="btn btn-err-ghost" onclick="submitCancelStory()">作废该需求</button>
-        </div>` : `<div class="empty">仅负责人 ${esc(t.owner_display_name||"")} 或管理员可操作。</div>`}
+          <button class="btn btn-ok" onclick="submitResetBreaker()">解除暂停</button>
+          <button class="btn btn-err-ghost" onclick="submitCancelStory()">作废整个需求</button>
+        </div>` : `<div class="empty">当前账号无操作权限。</div>`}
       </div>`;
     } else if(t.pending_gate){
       const pg = t.pending_gate;
       if(!allowed){
-        leftHtml = `<div class="empty">该需求归属 <b>${esc(t.owner_display_name||t.owner_username)}</b>，仅负责人或管理员可执行确认。</div>`;
+        leftHtml = `<div class="empty">当前账号无确认权限。${t.owner_username ? `请联系负责人 <b>${esc(t.owner_display_name||t.owner_username)}</b>。` : "该任务尚未分配负责人。"}</div>`;
       } else {
         const isScope = pg.gate_type === "confirm_design_scope";
         const isCode = pg.gate_type === "confirm_code";
         const payload = pg.payload || {};
         const rawVerdict = String(payload.review_conclusion || payload.review_verdict || "").trim();
         const reviewPassed = ["评审通过", "approved", "passed"].includes(rawVerdict.toLowerCase());
-        const tweakAllowed = typeof payload.tweak_allowed === "boolean" ? payload.tweak_allowed : false;
         const defaultReposList = Array.isArray(payload.change_repos) && payload.change_repos.length ? payload.change_repos : (t.change_repos || []);
         const defaultRepos = defaultReposList.join(", ");
         const regRepos = Array.isArray(s.project_repos) ? s.project_repos : [];
         const defaultNotes = String(payload.scope_notes || "");
-        const qs = Array.isArray(payload.open_questions) ? payload.open_questions : [];
+        const questions=payload.open_questions?.length?payload.open_questions:payload.top_open_questions;
+        const qs=Array.isArray(questions)?questions.map(q=>typeof q==="string"?q:
+          [q?.id,q?.question||q?.title||q?.text||JSON.stringify(q)].filter(Boolean).join(" ")):[];
         const reqLocked = s.req_status === "confirmed";
         const repoPickerHtml = regRepos.length ? `
           <div class="perm-checks" id="cf-repos-checks" style="padding:10px 12px;border:1px solid var(--bd);border-radius:10px;background:var(--content)">
@@ -3005,8 +3337,8 @@ function renderDetailView(){
         const hl = Array.isArray(payload.highlights) ? payload.highlights : [];
         if(hl.length){
           ctxBlocks.push(`<div style="display:flex;flex-direction:column;gap:6px">
-            <div style="font-size:12px;font-weight:600">核心改动与核实要点</div>
-            <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px;font-size:12px;line-height:1.6">${hl.map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+            <h3>核心改动与核实要点</h3>
+            <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px;font-size:14px;line-height:1.75">${hl.map(x => `<li>${esc(x)}</li>`).join("")}</ul>
           </div>`);
         }
 
@@ -3064,47 +3396,16 @@ function renderDetailView(){
         const handledKeys = new Set([
           "phase","story_key","external_source","external_ref","directory_manifest_sha256","payload_sha256",
           "code_tree_sha","artifacts","change_repos","reference_repos","scope_notes","requirement_summary",
-          "revision_note","open_questions","review_conclusion","review_verdict","tweak_allowed","lint","compile","commit_push",
+          "revision_note","open_questions","top_open_questions","review_conclusion","review_verdict","tweak_allowed","lint","compile","commit_push",
           "highlights","issues","changed_files","design_doc","review_report","target_branch","confirmed_options","figma_url","choices",
           "is_review_stale","reviewed_diff_sha256","current_diff_sha256","scope_gaps","test_analysis_summary"
         ]);
         const extraRows = Object.entries(payload).filter(([k,v]) => !handledKeys.has(k) && v !== null && v !== undefined && v !== "");
         if(extraRows.length){
-          ctxBlocks.push(`<div style="border:1px solid var(--bd-soft);border-radius:10px;padding:10px 12px;background:var(--content);display:flex;flex-direction:column;gap:6px;font-size:12px">
-            <div style="font-weight:600;color:var(--sub)">更多待核对信息</div>
+          ctxBlocks.push(`<details class="task-more"><summary>更多待核对信息 · ${extraRows.length} 项</summary>
             ${extraRows.map(([k,v]) => `<div class="kv-row"><span class="kv-k mono">${esc(k)}</span><span class="kv-v" style="max-width:75%">${esc(typeof v === "string" ? v : JSON.stringify(v))}</span></div>`).join("")}
-          </div>`);
+          </details>`);
         }
-
-        const gateHint = isScope
-          ? "确认通过后将锁定原始 req.md 并进入「方案设计」。修改仓库会先重算确认快照再提交。"
-          : (isCode ? "确认通过后将进入「交付与提交」；若评审已通过，可选择「轻量微调」免重跑评审。"
-          : (pg.gate_type === "git_authorize" ? "确认通过后将执行最终提交、推送及创建 PR/MR。" : "确认通过后将自动推进至下一阶段。"));
-
-        const choices = Array.isArray(payload.choices)
-          ? payload.choices.filter(c => c && typeof c === "object" && c.label && ["approve","tweak","reject","defer","cancel"].includes(String(c.decision||"").toLowerCase()))
-          : [];
-        const choicesHtml = choices.length ? `
-          <div style="display:flex;flex-direction:column;gap:8px">
-            <div style="font-size:12px;font-weight:600">可选处置方案（与终端实时同步）</div>
-            <div style="display:flex;flex-direction:column;gap:8px" id="cf-choices">
-              ${choices.map((c, ci) => {
-                const dec = String(c.decision).toLowerCase();
-                const decLbl = dec==="approve"?"通过":(dec==="tweak"?"微调":(dec==="defer"?"暂缓":(dec==="reject"?"退回":"作废")));
-                const decCls = dec==="approve"?"b-ok":(dec==="reject"?"b-err":(dec==="cancel"||dec==="defer"?"":"b-warn"));
-                return `<button type="button" class="art-item" style="flex-direction:row;align-items:flex-start;justify-content:space-between;gap:10px" data-act="apply-choice" data-idx="${ci}">
-                  <div style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      <span class="badge badge-sq ${decCls}">${ci+1} · ${decLbl}</span>
-                      <span style="font-weight:600;color:var(--fg)">${esc(c.label)}</span>
-                    </div>
-                    ${c.description ? `<div style="font-size:12px;color:var(--sub);line-height:1.45">${esc(c.description)}</div>` : ""}
-                  </div>
-                  <span class="btn btn-sm ${dec==='approve'?'btn-pri':(dec==='cancel'?'btn-err':'')}" style="pointer-events:none">执行</span>
-                </button>`;
-              }).join("")}
-            </div>
-          </div>` : "";
 
         const staleWarnHtml = payload.is_review_stale === true
           ? `<div class="callout warn" style="padding:10px 12px;margin:0"><div class="callout-desc" style="margin:0;color:var(--warn)"><b>⚠ 当前代码为微调后版本，尚未重新独立评审</b>（旧评审指纹：<code>${esc(String(payload.reviewed_diff_sha256||"").slice(0,18))}</code> ≠ 当前：<code>${esc(String(payload.current_diff_sha256||"").slice(0,18))}</code>）。</div></div>`
@@ -3120,33 +3421,40 @@ function renderDetailView(){
           const st = String(taSum.status || "not_run");
           const conc = String(taSum.conclusion || "");
           const counts = taSum.counts || {};
+          const progress = taSum.progress;
+          const pendingCases = t.quality?.gate_id===pg.gate_id ? t.quality.retest : progress?.counts?.MISMATCH;
           const badgeCls = st==="completed"
-            ? (conc==="MISMATCH"?"b-err":(conc==="MATCH"&&!taSum.is_stale?"b-ok":"b-warn"))
+            ? (conc==="MISMATCH"?"b-err":(conc==="MATCH"&&!taSum.is_stale&&!manualChecks(progress)?"b-ok":"b-warn"))
             : (st==="failed"?"b-err":"");
           const stLabel = st==="completed"
-            ? (taSum.is_stale ? `已过期 (${conc||"需重跑"})` : (conc==="MATCH"?"静态符合":(conc==="MISMATCH"?"存在明确偏差":(conc==="NEEDS_CONFIRMATION"?"存在待确认项":"存在未验证项"))))
-            : (st==="skipped"?"本轮已跳过":(st==="failed"?"执行失败":(st==="running"?"分析进行中":"未执行")));
+            ? (taSum.is_stale ? `结果已过期` : (conc==="MATCH"?(manualChecks(progress)?"本轮符合，仍有待核实项":"静态符合"):(conc==="MISMATCH"?"存在明确偏差":(conc==="NEEDS_CONFIRMATION"?"存在待确认项":"存在未验证项"))))
+            : (st==="skipped"?(t.workflow?.test==="no_retest" ? "无需复测" : "本轮已跳过"):(st==="failed"?"执行失败":({running:"分析进行中",pending:"待派发",need_human:"待澄清"}[st] || "未执行")));
           const linkBtns = [];
           if(taSum.report_artifact_id){
-            linkBtns.push(`<a class="btn btn-sm" href="/api/v1/artifacts/${encodeURIComponent(taSum.report_artifact_id)}/raw" target="_blank" rel="noopener">查看测试分析报告</a>`);
+            linkBtns.push(`<button type="button" class="btn btn-sm" data-act="pick-art-open" data-aid="${esc(taSum.report_artifact_id)}">查看测试分析报告 →</button>`);
           }
           if(taSum.cases_artifact_id){
-            linkBtns.push(`<a class="btn btn-sm" href="/api/v1/artifacts/${encodeURIComponent(taSum.cases_artifact_id)}/raw" target="_blank" rel="noopener">查看测试用例清单</a>`);
+            linkBtns.push(`<button type="button" class="btn btn-sm" data-act="pick-art-open" data-aid="${esc(taSum.cases_artifact_id)}">查看测试用例清单 →</button>`);
           }
           testSummaryHtml = `<div style="border:1px solid var(--bd);border-radius:12px;padding:12px 14px;background:var(--card);display:flex;flex-direction:column;gap:8px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                 <span style="font-size:13px;font-weight:600">独立测试分析</span>
                 <span class="badge ${badgeCls}">${esc(stLabel)}</span>
-                ${taSum.depth ? `<span class="badge">深度: ${esc(taSum.depth)}</span>` : ""}
-                <span style="font-size:12px;color:var(--sub)">静态分析，实际执行 0 条</span>
+                ${taSum.depth && taSum.depth!=="skip" ? `<span class="badge">${esc(({full:"完整分析",light:"轻量分析",skip:"跳过分析"})[taSum.depth] || taSum.depth)}</span>` : ""}
+                ${st==="completed" ? `<span style="font-size:12px;color:var(--sub)">仅分析代码，未运行用例</span>` : ""}
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
                 ${linkBtns.join("")}
-                <button type="button" class="btn btn-sm" onclick="rerunTestAnalysis('${esc(t.track_id)}', ${Number(t.version||0)}, this)">重跑测试分析</button>
+                ${progress && !pendingCases ? (t.workflow?.test==="no_retest" ? "" : "无需复测") : `<button type="button" class="btn btn-sm" onclick="rerunTestAnalysis('${esc(t.track_id)}', ${Number(t.version||0)})">${progress ? "仅复测存在偏差的用例" : "发起测试分析"}</button>`}
               </div>
             </div>
+            ${progress ? `<div>${testProgressText(progress, st==="completed")}。此前符合的 ${Number(st==="completed" ? progress.historical_match : progress.counts.MATCH)} 条未重复分析。待复测 ${Number(pendingCases)}，待确认 ${Number(progress.counts.NEEDS_CONFIRMATION)}，证据不足 ${Number(progress.counts.UNVERIFIED)}，不适用 ${Number(progress.counts.NOT_APPLICABLE)}</div>` : ""}
             ${taSum.decision_reason ? `<div style="font-size:12px;color:var(--sub)">策略依据：${esc(taSum.decision_reason)}</div>` : ""}
+            ${taSum.pack_missing ? `<div style="font-size:12px;color:var(--warn)">覆盖边界：${esc(taSum.coverage_scope || "仅通用分析（未加载当前技术栈专项规范包）")}</div>` : ""}
+            ${taSum.has_evidence_gap ? `<div style="font-size:12px;color:var(--warn)">证据缺口：存在未读取的二进制/超限/不可读文件${Array.isArray(taSum.unreadable_files)&&taSum.unreadable_files.length?`（${esc(taSum.unreadable_files.join("、"))}）`:""}</div>` : ""}
+            ${taSum.rules_check_status==="unknown" ? `<div style="font-size:12px;color:var(--warn)">规则核验状态：未核验当前规则版本（缺少本地规则校验来源）</div>` : ""}
+            ${taSum.is_stale && Array.isArray(taSum.stale_reasons) && taSum.stale_reasons.length ? `<div style="font-size:12px;color:var(--warn)">过期原因：${esc(taSum.stale_reasons.join("；"))}</div>` : ""}
             ${taSum.last_error ? `<div style="font-size:12px;color:var(--err)">失败原因：${esc(taSum.last_error)}</div>` : ""}
             ${st==="completed" ? `<div style="display:flex;gap:10px;flex-wrap:wrap;font-size:12px">
               <span>明确偏差：<b>${Number(counts.MISMATCH||0)}</b></span>
@@ -3159,117 +3467,192 @@ function renderDetailView(){
         }
         const wakeInfo = t.auto_wake || {};
         const wakeChipHtml = wakeInfo.active
-          ? `<div style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--ok)"><span class="badge b-ok">自动唤醒已连接</span><span>${wakeInfo.session_title ? `会话「${esc(wakeInfo.session_title)}」· ` : ""}拍板后将自动在终端续跑，无需切回输入</span></div>`
-          : `<div style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--sub)"><span class="badge">未连自动唤醒</span><span>未检测到新版 Bridge 监听（如刚更新请执行 <code>opencode reload</code>）；拍板后如终端未动，可复制「继续」指令恢复</span></div>`;
-        leftHtml = `<div style="display:flex;flex-direction:column;gap:16px">
-          <div class="callout warn" style="padding:14px 16px;flex-direction:column;align-items:flex-start;gap:4px">
-            <div class="callout-title">${esc(GATE_LABELS[pg.gate_type] || "待确认")}</div>
-            ${pg.summary ? `<div style="font-size:13px;color:var(--fg);font-weight:500;line-height:1.5">${esc(pg.summary)}</div>` : ""}
-            <div class="callout-desc" style="margin:0">${gateHint}</div>
-            ${wakeChipHtml}
-          </div>
+          ? `确认后将尝试唤醒终端${wakeInfo.session_title ? "「"+esc(wakeInfo.session_title)+"」":""}。`
+          : `未连接自动唤醒。确认后如需继续，请在 OpenCode 输入 <code>继续 ${esc(s.story_key)}</code>。`;
+        const liveReport = isCode && t.quality?.gate_id===pg.gate_id;
+        const gateStep=WORKFLOW.find(st=>st.key===pg.gate_type);
+        const actionTitle={confirm_design_scope:"请确认需求范围",confirm_design:"请确认设计方案",confirm_code:"请确认代码",git_authorize:"请确认是否授权提交"};
+        leftHtml = `<div class="task-columns gate-work">
+          <div class="task-sheet">
+          <div class="gate-banner"><span class="role-icon">${detailIcon("confirm",23)}</span>
+            <div><div class="task-line"><h2>${actionTitle[pg.gate_type]||esc(gateStep.label)}</h2>
+            <span class="badge b-pri">确认点 ${gateStep.gate} / 4</span></div>
+            ${liveReport?`<div class="task-summary">评审与静态分析共 ${Number(t.quality.pending)||0} 项待跟进，${Number(t.quality.conflicts)||0} 项结论分歧。确认后进入交付准备，提交代码需另行授权。</div>`:pg.summary?`<div class="task-summary">${esc(pg.summary)}</div>`:""}</div>
+          <button type="button" class="task-link task-jump">前往确认区 ↓</button></div>
           ${staleWarnHtml}
           ${scopeGapsHtml}
+          ${liveReport?`<section class="quality" id="quality-live">正在核对质量报告…</section>
+            <details class="task-more"><summary>原始报告、用例与变更详情</summary>
+            ${pg.summary?`<div class="task-summary">${esc(pg.summary)}</div>`:""}`:""}
           ${testSummaryHtml}
 
           ${ctxBlocks.length ? `<div style="display:flex;flex-direction:column;gap:14px;padding:14px 16px;border:1px solid var(--bd);border-radius:12px;background:var(--card)">${ctxBlocks.join("")}</div>` : ""}
 
-          ${choicesHtml}
-
-          ${isScope ? `
-            <div><label class="field-lbl" for="cf-repos">拟修改仓库（必填${regRepos.length?"，从项目登记清单勾选":"，英文逗号分隔"}）</label>
-              ${repoPickerHtml}</div>
-            <div><label class="field-lbl" for="cf-notes">本端范围裁剪与补充口径（不会改动原始 req.md）</label>
-              <textarea id="cf-notes" rows="3" placeholder="例如：公告不改、只做提交拦截、人社失败返回 null…">${esc(defaultNotes)}</textarea></div>
-            ${reqLocked ? `<label class="chk" style="color:var(--warn)"><input type="checkbox" id="cf-unlock-req"> 退回时同时解锁共享需求原文 <code>req.md</code> 重提（会影响同需求其他端）</label>` : ""}
-          ` : `<div><label class="field-lbl" for="cf-notes">你的确认意见（退回或微调时必填）</label>
-            <textarea id="cf-notes" rows="3" placeholder="例如：同意进入提交 / 某处逻辑请按某某调整…"></textarea></div>`}
+          ${liveReport?"</details>":""}
           ${qs.length ? `<div style="display:flex;flex-direction:column;gap:8px">
-            <div style="font-size:12px;font-weight:600">AI 标记的待确认问题（${qs.filter(q => !String(q).includes("已关闭")).length} 条未闭环）</div>
+            <div style="font-size:15px;font-weight:600">待核实问题（${qs.filter(q => !String(q).includes("已关闭")).length} 条待确认）</div>
             <div class="q-list">${qs.map(q => {
               const sQ = String(q);
-              const m = sQ.match(/^(Q-\d+)\s*(.*)$/i);
+              const m = sQ.match(/^(Q-?\d+)\s*(.*)$/i);
               const code = m ? m[1] : "•";
               const body = m ? m[2] : sQ;
               const resolved = sQ.includes("已关闭");
               return `<div class="q-item ${resolved?'done':''}"><span class="badge badge-sq ${resolved?'b-ok':'b-warn'} mono">${esc(code)}</span><span>${esc(body)}</span></div>`;
             }).join("")}</div>
           </div>` : ""}
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:14px;border-top:1px solid var(--bd-soft)">
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button class="btn btn-pri" onclick="submitGateDecision('approve', this)">${isScope ? "确认通过，进入方案设计" : (isCode ? "确认通过，进入提交与交付" : "确认通过")}</button>
-              ${isCode && tweakAllowed ? `<button class="btn" onclick="submitGateDecision('tweak', this)">轻量微调（免重评）</button>` : ""}
-              ${pg.gate_type === "git_authorize" ? `<button class="btn" onclick="submitGateDecision('defer', this)">暂缓提交（保留进度）</button>` : ""}
-              <button class="btn" onclick="submitGateDecision('reject', this)">${isScope ? "退回重新提取" : (pg.gate_type === "git_authorize" ? "退回重出交付" : "退回修改")}</button>
+          ${isScope?`<div><label class="field-lbl" for="cf-repos">拟修改仓库（必填${regRepos.length?"":"，仅填目录名，英文逗号分隔，基准分支写入补充意见"}）</label>${repoPickerHtml}</div>`:""}
+          ${stageHistory(gateStep,tr,pg.gate_id)}
+          </div>
+          <div class="task-side" data-gate-form="${esc(pg.gate_id)}">
+            <div class="task-info task-decision" tabindex="-1">
+              ${gateMenu(pg)}
+              ${liveReport?'<div class="task-muted" role="status" data-q-count hidden></div>':""}
+              <div id="choice-panel" hidden>
+              <div class="choice-effect" role="status"></div>
+              <div>
+                <label class="field-lbl" for="cf-notes">${isScope?"范围补充或退回意见":"确认意见"}</label>
+                <textarea id="cf-notes" rows="3" placeholder="退回或微调时请填写具体修改要求">${isScope?esc(defaultNotes):""}</textarea>
+                <button type="button" class="task-link" id="cf-suggest" hidden>填入该选项的建议意见</button>
+              </div>
+              ${isScope&&reqLocked?`<label class="chk" id="cf-unlock-label" style="color:var(--warn)" hidden><input type="checkbox" id="cf-unlock-req"> 解锁并重新分析共享需求原文（会影响其他端）</label>`:""}
+              <button type="button" id="cf-submit" class="btn btn-pri" disabled>请先选择处理方式</button>
+              <div class="task-wake">${wakeChipHtml}</div>
+              </div>
             </div>
-            <button class="btn btn-err-ghost" onclick="submitCancelStory()">作废该需求</button>
+            ${pg.choices?.some(c=>c.decision==="cancel")?"":`<details class="task-danger"><summary>更多操作</summary>
+              <button class="btn btn-err-ghost" onclick="submitCancelStory()">作废整个需求</button>
+            </details>`}
           </div>
         </div>`;
       }
     } else {
-      const gates = (tr && tr.gates) || [];
-      leftHtml = gates.length ? `<div class="table-wrap"><table><thead><tr><th>确认节点</th><th>结果</th><th>渠道</th><th class="num">等待</th><th>意见</th></tr></thead><tbody>
-        ${gates.map(g => `<tr><td>${esc(GATE_SHORT[g.gate_type]||g.gate_type)}</td><td><span class="badge ${g.decision==="approve"?"b-ok":(g.decision==="reject"?"b-err":"b-warn")}">${esc(DECISION_LABELS[g.decision]||g.decision||g.status)}</span></td><td>${g.channel==="web"?"网页端":(g.channel==="terminal"?"终端":esc(g.channel||"-"))}</td><td class="num tnum">${fmtDur(g.wait_ms)}</td><td style="color:var(--sub)">${esc(g.comment||g.summary||"-")}</td></tr>`).join("")}
-      </tbody></table></div>` : `<div class="empty">当前没有待你确认的事项。</div>`;
+      const hasActiveRun = Boolean(t.has_active_run || t.active_run);
+      const skipButton = allowed ? `<button type="button" class="btn btn-sm" onclick="skipTestAnalysis('${esc(t.track_id)}', ${Number(t.version||0)})">跳过本轮（需填原因）</button>` : "";
+      const taActionHtml = activeReceipt(t)
+        ? `<div class="callout">${esc(activeReceipt(t).label)} · ${esc(activeReceipt(t).desc)}</div>`
+        : t.current_stage === "TEST_ANALYSIS_RUNNING"
+        ? (hasActiveRun
+            ? `<div class="callout" style="padding:14px 16px;flex-direction:column;align-items:flex-start;gap:6px;margin-bottom:14px">
+                <div class="callout-title">${longRunning(t) ? "测试分析等待回执" : '<span class="spin" style="margin-right:6px"></span>独立测试分析执行中'}</div>
+                <div class="callout-desc" style="margin:0">分析完成后进入代码确认。</div>
+              </div>`
+            : t.workflow?.test==="need_human"
+              ? `<div class="callout warn">测试分析待澄清，请${allowed ? "" : "联系负责人"}在 OpenCode 中补充信息后继续。${skipButton}</div>`
+            : (allowed
+                ? `<div class="callout warn" style="padding:14px 16px;flex-direction:column;align-items:flex-start;gap:8px;margin-bottom:14px">
+                    <div class="callout-title">测试分析尚未完成</div>
+                    <div class="callout-desc" style="margin:0">可重试，或填写原因后跳过本轮，进入代码确认。</div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap">
+                      <button type="button" class="btn btn-pri btn-sm" onclick="rerunTestAnalysis('${esc(t.track_id)}', ${Number(t.version||0)})">重试测试分析</button>
+                      ${skipButton}
+                    </div>
+                  </div>`
+                : ""))
+        : "";
+      leftHtml = taActionHtml + gateHistory(tr);
     }
   } else if(state.detailTab === "artifacts"){
     if(!_docArts.length){
-      leftHtml = `<div style="padding:28px 20px"><div class="empty">当前尚无已同步的研发文档产物（系统内部执行回执已自动过滤）。</div></div>`;
+      leftHtml = `<div style="padding:28px 20px"><div class="empty">暂无已同步的文档。</div></div>`;
     } else {
       activeArt = resolveActiveArtifact(_docArts);
       const curMeta = artifactMeta(activeArt, s);
-      // Disambiguate duplicate Chinese titles within the same list (e.g. multiple SQL scripts)
-      const nameTotals = {};
-      _docArts.forEach(a => { const n = artifactMeta(a, s).name; nameTotals[n] = (nameTotals[n] || 0) + 1; });
-      const nameSeq = {};
-      const displayTitleOf = a => {
+      // Disambiguate duplicate titles using distinguishing filename suffix (common prefix stripped)
+      const byName = {};
+      _docArts.forEach(a => {
         const n = artifactMeta(a, s).name;
-        if((nameTotals[n] || 0) <= 1) return n;
-        nameSeq[n] = (nameSeq[n] || 0) + 1;
-        return `${n}（${nameSeq[n]}）`;
-      };
+        if(!byName[n]) byName[n] = [];
+        byName[n].push(a);
+      });
       const titleById = {};
-      _docArts.forEach(a => { titleById[a.artifact_id] = displayTitleOf(a); });
+      const descById = {};
+      Object.entries(byName).forEach(([n, grp]) => {
+        if(grp.length <= 1){
+          titleById[grp[0].artifact_id] = n;
+          descById[grp[0].artifact_id] = artifactMeta(grp[0], s).shortDesc;
+          return;
+        }
+        const stems = grp.map(a => String(a.rel_path || "").split("/").pop().replace(/\.[^.]+$/, ""));
+        let lcp = stems[0] || "";
+        for(const st of stems.slice(1)){
+          let i = 0;
+          while(i < lcp.length && i < st.length && lcp[i] === st[i]) i++;
+          lcp = lcp.slice(0, i);
+        }
+        // Keep lcp ending at a separator when reasonable
+        const cut = Math.max(lcp.lastIndexOf("_"), lcp.lastIndexOf("-"), lcp.lastIndexOf("."));
+        const prefixLen = (cut >= 4) ? (cut + 1) : (lcp.length >= 6 ? lcp.length : 0);
+        grp.forEach((a, idx) => {
+          const tail = stems[idx].slice(prefixLen).replace(/^[_.-]+/, "");
+          const ext = (String(a.rel_path || "").split(".").pop() || "").toLowerCase();
+          const labelTail = tail || stems[idx] || `#${idx + 1}`;
+          titleById[a.artifact_id] = `${labelTail}${ext ? "." + ext : ""}`;
+          descById[a.artifact_id] = artifactMeta(a, s).badge ? `${n} · ${artifactMeta(a, s).shortDesc}` : artifactMeta(a, s).shortDesc;
+        });
+      });
 
       const stagesDef = [
         [1, "一", "需求基线"],
         [2, "二", "方案设计"],
-        [3, "三", "代码评审"],
+        [3, "三", "评审与测试"],
         [4, "四", "交付产物"],
         [5, "五", "其他文档"]
       ];
+      const q = String(state.artSearchQuery || "").trim().toLowerCase();
       const stageGroupsHtml = stagesDef.map(([stNum, cnIdx, stLbl]) => {
-        const grpList = _docArts.filter(a => artifactMeta(a, s).stage === stNum);
-        if(!grpList.length) return "";
-        return `<div class="stage-grp">
-          <div class="stage-hdr">
-            <span><span class="stage-num">${cnIdx}</span>${stLbl}</span>
-            <span class="tnum">${grpList.length}</span>
-          </div>
+        const rawGrp = _docArts.filter(a => artifactMeta(a, s).stage === stNum);
+        if(!rawGrp.length) return "";
+        const grpList = q
+          ? rawGrp.filter(a => {
+              const hay = `${titleById[a.artifact_id] || ""} ${descById[a.artifact_id] || ""} ${a.rel_path || ""}`.toLowerCase();
+              return hay.includes(q);
+            })
+          : rawGrp;
+        if(q && !grpList.length) return "";
+        const containsActive = grpList.some(a => activeArt && a.artifact_id === activeArt.artifact_id);
+        let collapsed = false;
+        if(!q){
+          if(state.artStageCollapsed[stNum] !== undefined){
+            collapsed = !!state.artStageCollapsed[stNum];
+          } else if(grpList.length > 8 && !containsActive){
+            collapsed = true;
+          }
+        }
+        return `<div class="stage-grp ${collapsed ? "collapsed" : ""}" data-stage="${stNum}">
+          <button type="button" class="stage-hdr" data-act="toggle-art-stage" data-stage="${stNum}" aria-expanded="${collapsed ? "false" : "true"}">
+            <span><span class="stage-caret">${collapsed ? "▸" : "▾"}</span><span class="stage-num">${cnIdx}</span>${stLbl}</span>
+            <span class="tnum">${q ? `${grpList.length}/${rawGrp.length}` : rawGrp.length}</span>
+          </button>
+          <div class="stage-grp-list">
           ${grpList.map(a => {
             const am = artifactMeta(a, s);
             const isAct = activeArt && a.artifact_id === activeArt.artifact_id;
             const dTitle = titleById[a.artifact_id] || am.name;
-            return `<button type="button" class="doc-item ${isAct?'active':''}" data-act="pick-art" data-aid="${esc(a.artifact_id)}">
+            const dSub = descById[a.artifact_id] || am.shortDesc;
+            return `<button type="button" class="doc-item ${isAct?'active':''}" data-act="pick-art" data-aid="${esc(a.artifact_id)}" title="${esc(a.rel_path || dTitle)}">
               <div class="doc-item-top">
                 <span class="doc-item-title">${esc(dTitle)}</span>
                 ${am.badge ? `<span class="badge badge-sq ${am.cls}">${esc(am.badge)}</span>` : ""}
               </div>
               <div class="doc-item-sub">
-                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(am.shortDesc)}</span>
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(dSub)}</span>
                 <span class="tnum" style="flex-shrink:0">${a.size_bytes != null ? fmtBytes(a.size_bytes) : ""}</span>
               </div>
             </button>`;
           }).join("")}
+          </div>
         </div>`;
       }).join("");
 
       const activeTitle = titleById[activeArt.artifact_id] || curMeta.name;
-      leftHtml = `<div class="art-studio">
-        <aside class="art-nav" aria-label="文档阶段目录">${stageGroupsHtml}</aside>
+      leftHtml = `<div class="art-studio ${state.artNavCollapsed ? "nav-collapsed" : ""}">
+        <aside class="art-nav" aria-label="文档阶段目录">
+          <div class="art-nav-search"><input id="art-nav-search" type="search" placeholder="筛选文档名称 / 路径…" value="${esc(state.artSearchQuery || "")}" aria-label="筛选文档"></div>
+          ${stageGroupsHtml || `<div class="empty" style="padding:14px">未匹配到相关文档</div>`}
+        </aside>
         <div class="art-main">
           <div class="art-header">
-            <div>
+            <div class="art-title-row">
               <h3 class="art-cn-title">
                 <span>${esc(activeTitle)}</span>
                 ${curMeta.badge ? `<span class="badge ${curMeta.cls}">${esc(curMeta.badge)}</span>` : ""}
@@ -3293,185 +3676,177 @@ function renderDetailView(){
     leftHtml = renderMetricsTab(t, tr);
   } else {
     const fs = (tr && tr.findings) || [];
-    leftHtml = fs.length ? `<div class="table-wrap"><table><thead><tr><th>规则</th><th>状态</th><th>位置</th><th>说明 / 豁免理由</th></tr></thead><tbody>
+    const scanHtml = fs.length ? `<div class="table-wrap"><table><thead><tr><th>规则</th><th>状态</th><th>位置</th><th>说明 / 豁免理由</th></tr></thead><tbody>
       ${fs.map(f => `<tr><td class="mono">${esc(f.rule_code)}</td><td><span class="badge ${f.status==="exempted"?"b-warn":(f.status==="fixed"?"b-ok":"b-err")}">${f.status==="exempted"?"已豁免":(f.status==="fixed"?"已修复":"待修复")}</span></td><td class="mono" style="color:var(--sub)">${esc(f.file_path)}:${f.line_no||"-"}</td><td>${esc(f.exemption_reason||f.message)}</td></tr>`).join("")}
-    </tbody></table></div>` : `<div class="empty">进入「编码自检」阶段后，这里会自动展示代码规范扫描结果。</div>`;
+    </tbody></table></div>` : `<div class="empty">${tr?"暂无规范扫描记录。":"正在加载规范扫描记录…"}</div>`;
+    leftHtml=`${t.quality?`<section class="quality" id="quality-history">正在加载质量报告…</section>`:
+      `<div class="task-sheet"><h3>阶段结论</h3>${summaryCards(t,tr)}
+      <span class="task-muted">此需求暂无综合质量报告，以下为已同步的原始资料。</span>
+      ${docList(stageDocs("confirm_code",_docArts),s)||"暂无评审和测试文档"}</div>`}
+      <div class="task-sheet"><h3>规范扫描${tr?" · "+fs.length+" 项":""}</h3>${scanHtml}</div>`;
   }
 
-  // Right Sticky Rail (compact summary — full per-stage & per-run details live in `耗时与消耗` tab!)
-  const tm = computeTrackTiming(t, tr);
-  const { subRuns, orchRuns } = tm;
-  const subTot = subRuns.reduce((a, r) => a + (r.total_tokens||0), 0);
-  const subIn = subRuns.reduce((a, r) => a + (r.input_tokens||0), 0);
-  const subOut = subRuns.reduce((a, r) => a + (r.output_tokens||0), 0);
-  const subCache = subRuns.reduce((a, r) => a + (r.cached_tokens||0), 0);
-  const orchTot = orchRuns.reduce((a, r) => a + (r.total_tokens||0), 0);
-  const orchIn = orchRuns.reduce((a, r) => a + (r.input_tokens||0), 0);
-  const orchOut = orchRuns.reduce((a, r) => a + (r.output_tokens||0), 0);
-  const orchCache = orchRuns.reduce((a, r) => a + (r.cached_tokens||0), 0);
-  const grandTot = tr ? (subTot + orchTot) : (t.total_tokens || 0);
-  const orchModel = orchRuns.length ? orchRuns[orchRuns.length - 1].model_name : "";
-  const orchHit = (orchIn + orchCache) > 0 ? Math.round((orchCache / (orchIn + orchCache)) * 100) : 0;
-
-  const tabs = [
-    { k: "overview",  lbl: "进展总览" },
-    { k: "confirm",   lbl: t.pending_gate ? (GATE_SHORT[t.pending_gate.gate_type] || "待确认") : (t.status==="blocked"?"暂停处理":"确认记录"), dot: !!t.pending_gate || t.status==="blocked" },
-    { k: "artifacts", lbl: `文档与产物${docArtsCount ? ` (${docArtsCount})` : ""}` },
-    { k: "findings",  lbl: "规范检查" },
-    { k: "metrics",   lbl: "耗时与消耗" }
-  ];
-  const isArtFull = state.detailTab === "artifacts";
-
-  const actionable = getMyActionableList();
-  const actIdx = actionable.findIndex(x => x.t.track_id === t.track_id);
-  const prevAct = actIdx > 0 ? actionable[actIdx - 1] : null;
-  const nextAct = actIdx >= 0 && actIdx < actionable.length - 1 ? actionable[actIdx + 1] : null;
-  const reviewBarHtml = actionable.length > 0 ? `
-    <div class="review-nav">
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <button class="rn-btn" data-act="switch-view" data-view="${esc(state.prevView||'my')}">← 返回${state.prevView==='team'?'团队看板':'我的需求'}</button>
-        <span style="font-size:12px;color:var(--feature-sub)">连续复核队列：${actIdx >= 0 ? `第 <b>${actIdx + 1}</b> / ${actionable.length} 条待你处理` : `当前查看历史或运行中需求（另有 ${actionable.length} 条待你处理）`}</span>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        ${actIdx >= 0 ? `
-          <button class="rn-btn" ${prevAct ? `data-act="open-detail" data-tid="${esc(prevAct.t.track_id)}" data-tab="confirm"` : "disabled"}>← 上一条待确认</button>
-          <button class="rn-btn" ${nextAct ? `data-act="open-detail" data-tid="${esc(nextAct.t.track_id)}" data-tab="confirm"` : "disabled"}>下一条待确认 →</button>
-        ` : `<button class="rn-btn" data-act="open-detail" data-tid="${esc(actionable[0].t.track_id)}" data-tab="confirm">跳转待我确认 →</button>`}
-      </div>
-    </div>` : "";
-
-  root.innerHTML = `
-    ${reviewBarHtml}
-    <div class="detail-head">
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-        <span class="badge ${sm.cls}"><span class="dot" style="background:${sm.dot}"></span>${esc(sm.label)}</span>
-        <span class="badge badge-sq">${sideLabel(t)}</span>
-        <span style="font-size:12px;color:var(--sub)">${esc(srcText(s))}</span>
-      </div>
-      <h2 class="detail-title">${esc(s.title)}</h2>
-    </div>
-
-    <div class="journey-card"><div class="journey">${journey}</div></div>
-    ${callout}
-
-    <div class="detail-grid">
-      <div class="${isArtFull ? 'span-12' : 'span-8'} detail-main">
-        <div class="tabs" style="justify-content:space-between;align-items:center">
-          <div style="display:flex;gap:22px">
-            ${tabs.map(tb => `<button class="tab-btn ${state.detailTab===tb.k?'active':''}" data-act="detail-tab" data-tab="${esc(tb.k)}">
-              <span>${tb.lbl}</span>${tb.dot ? `<span class="dot" style="background:${t.status==='blocked'?'var(--err)':'var(--warn)'}"></span>` : ""}
-            </button>`).join("")}
-          </div>
-          ${isArtFull ? `<span style="font-size:12px;color:var(--ok);white-space:nowrap">● 已展开全宽沉浸阅读</span>` : ""}
-        </div>
-        <div class="tab-body ${isArtFull ? 'flush' : ''}">${leftHtml}</div>
-      </div>
-
-      ${isArtFull ? "" : `<div class="span-4 rail">
-        <div class="card" style="display:flex;flex-direction:column;gap:12px">
-          <div style="font-size:12px;font-weight:600;color:var(--fg)">基本信息</div>
-          <div class="kv-row"><span class="kv-k">负责人</span><span class="kv-v" style="font-weight:500">${esc(t.owner_display_name||t.owner_username)}</span></div>
-          <div class="kv-row"><span class="kv-k">交付端</span><span class="kv-v">${sideLabel(t)}（${esc(t.stack_profile||"-")}）</span></div>
-          <div class="kv-row"><span class="kv-k">拟改仓库</span><span class="kv-v mono">${(t.change_repos||[]).length ? esc(t.change_repos.join(", ")) : `<span style="color:var(--warn)">待确认指定</span>`}</span></div>
-          <div class="kv-row"><span class="kv-k">需求来源</span><span class="kv-v">${esc(srcText(s))}</span></div>
-          <div class="kv-row"><span class="kv-k">最近更新</span><span class="kv-v tnum">${esc(fmtShortTs(s.updated_at))}</span></div>
-          ${(t.mr_links||[]).length ? `<div class="kv-row"><span class="kv-k">代码合并</span><span class="kv-v" style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">${t.mr_links.map(mr => renderMrLink(mr, "btn btn-sm")).join("")}</span></div>` : ""}
-        </div>
-
-        <div class="card" style="display:flex;flex-direction:column;gap:14px">
-          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
-            <span style="font-size:12px;font-weight:600">AI 消耗明细</span>
-            <span class="tnum" style="font-size:16px;font-weight:700">${fmtTok(grandTot)} tok</span>
-          </div>
-          ${!tr ? `<div style="font-size:12px;color:var(--sub)">加载中…</div>` : `
-            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding-bottom:12px;border-bottom:1px solid var(--bd-soft)">
-              <div><div style="font-size:12px;color:var(--sub)">AI 执行</div><div class="tnum" style="font-size:13px;font-weight:700;margin-top:2px">${tm.aiMs>0?fmtDur(tm.aiMs):"-"}</div></div>
-              <div><div style="font-size:12px;color:var(--sub)">等你确认</div><div class="tnum" style="font-size:13px;font-weight:700;margin-top:2px">${tm.waitMs>0?fmtDur(tm.waitMs):"-"}</div></div>
-              <div><div style="font-size:12px;color:var(--sub)">总跨度</div><div class="tnum" style="font-size:13px;font-weight:700;margin-top:2px">${tm.spanMs>0?fmtDur(tm.spanMs):"-"}</div></div>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--bd-soft)">
-              <div style="display:flex;justify-content:space-between;font-size:12px">
-                <span style="font-weight:500">具体干活（子任务 · ${subRuns.length} 次）</span>
-                <span class="tnum" style="font-weight:600">${fmtTok(subTot)}</span>
-              </div>
-              ${subRuns.length ? renderMiniBar(subIn, subOut, subCache) : ""}
-            </div>
-            ${orchRuns.length ? `
-              <div style="display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--bd-soft)">
-                <div style="display:flex;justify-content:space-between;font-size:12px">
-                  <span style="font-weight:500">总指挥调度（主对话累计）</span>
-                  <span class="tnum" style="font-weight:600">${fmtTok(orchTot)}</span>
-                </div>
-                ${renderMiniBar(orchIn, orchOut, orchCache)}
-                <div style="font-size:12px;color:var(--sub);line-height:1.5">${esc(orchModel.split("/").pop() || orchModel)} · 缓存命中约 ${orchHit}%</div>
-              </div>` : ""}
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-              <div class="legend">
-                <span><span class="lg-dot" style="background:var(--c1)"></span>输入</span>
-                <span><span class="lg-dot" style="background:var(--c2)"></span>输出</span>
-                <span><span class="lg-dot" style="background:var(--c3)"></span>缓存</span>
-              </div>
-              ${state.detailTab !== "metrics" ? `<button class="btn-link" style="color:var(--pri);font-weight:500" onclick="setDetailTab('metrics')">查看分阶段明细 →</button>` : ""}
-            </div>
-          `}
-        </div>
-      </div>`}
-    </div>
-  `;
+  const reading=state.detailTab==="artifacts";
+  const restoreReading=rememberDetailReading(root,t);
+  root.innerHTML=`<div class="workbench">
+    ${flowRail(t,tr,focus,docArtsCount)}
+    <div class="work-area">
+      ${taskHeading(s,t,sm)}
+      ${callout}
+      <div class="work-content ${reading?"reading":""}">${leftHtml}</div>
+      ${reading?"":returnDock(t)}
+    </div></div>`;
+  bindTaskDetail(root,t);
+  restoreReading();
+  const qualityLive=$("quality-live"), archive=$("quality-history");
+  if(qualityLive) mountQuality(qualityLive,t,t.quality.gate_id,true);
+  if(archive)mountQuality(archive,t,state.taskReportId||t.quality.gate_id,false);
   if(state.detailTab === "artifacts" && activeArt){
+    const navEl = document.querySelector(".art-nav");
+    if(navEl){
+      if(state._artNavScrollTop) navEl.scrollTop = state._artNavScrollTop;
+      navEl.addEventListener("scroll", () => { state._artNavScrollTop = navEl.scrollTop; }, { passive: true });
+    }
+    const searchInp = $("art-nav-search");
+    if(searchInp){
+      const applyFilter = () => {
+        const q = String(searchInp.value || "").trim().toLowerCase();
+        state.artSearchQuery = searchInp.value || "";
+        document.querySelectorAll(".art-nav .stage-grp").forEach(grp => {
+          const items = [...grp.querySelectorAll(".doc-item")];
+          let shown = 0;
+          items.forEach(it => {
+            const hay = ((it.textContent || "") + " " + (it.getAttribute("title") || "")).toLowerCase();
+            const match = !q || hay.includes(q);
+            it.style.display = match ? "" : "none";
+            if(match) shown++;
+          });
+          grp.style.display = (!q || shown > 0) ? "" : "none";
+          const stNum = Number(grp.dataset.stage || 0);
+          const countEl = grp.querySelector(".stage-hdr .tnum");
+          if(countEl) countEl.textContent = q ? `${shown}/${items.length}` : String(items.length);
+          if(q){
+            grp.classList.remove("collapsed");
+          } else if(state.artStageCollapsed[stNum] !== undefined){
+            grp.classList.toggle("collapsed", !!state.artStageCollapsed[stNum]);
+          }
+          const hdr = grp.querySelector(".stage-hdr");
+          const caret = grp.querySelector(".stage-caret");
+          const col = grp.classList.contains("collapsed");
+          if(hdr) hdr.setAttribute("aria-expanded", col ? "false" : "true");
+          if(caret) caret.textContent = col ? "▸" : "▾";
+        });
+        let emptyEl = document.getElementById("art-nav-empty");
+        const anyVisible = [...document.querySelectorAll(".art-nav .stage-grp")].some(g => g.style.display !== "none");
+        if(q && !anyVisible){
+          if(!emptyEl && navEl){
+            emptyEl = document.createElement("div");
+            emptyEl.id = "art-nav-empty";
+            emptyEl.className = "empty";
+            emptyEl.style.padding = "14px";
+            emptyEl.textContent = "未匹配到相关文档";
+            navEl.appendChild(emptyEl);
+          }
+        } else if(emptyEl){
+          emptyEl.remove();
+        }
+      };
+      searchInp.addEventListener("input", applyFilter);
+    }
     mountArtifactPreview(s, t, tr, activeArt);
   }
 }
 
 /* ===== CONFIRMATION ACTIONS ===== */
-async function applyGateChoice(idx){
-  const found = findTrack(state.selectedTrackId);
-  if(!found || !found.track.pending_gate) return;
-  const raw = (found.track.pending_gate.payload || {}).choices;
-  const list = Array.isArray(raw) ? raw.filter(c => c && typeof c === "object" && c.label && ["approve","tweak","reject","defer","cancel"].includes(String(c.decision||"").toLowerCase())) : [];
-  const ch = list[idx]; if(!ch) return;
-  const dec = String(ch.decision).toLowerCase();
-  if(dec === "cancel"){ await submitCancelStory(); return; }
-  const ta = $("cf-notes");
-  if(ta && !ta.value.trim() && ch.comment) ta.value = String(ch.comment);
-  if((dec === "reject" || dec === "tweak") && ta && !ta.value.trim()){
-    ta.value = String(ch.label || "");
-  }
-  await submitGateDecision(dec);
+function rerunTestAnalysis(trackId, expectedVersion){
+  const found = findTrack(trackId);
+  const wakeActive = Boolean(found && found.track && found.track.auto_wake && found.track.auto_wake.active);
+  openConfirmModal({
+    title: "重新发起测试分析？",
+    desc: wakeActive
+      ? "已有用例时，只复测上次发现偏差的用例。系统将尝试唤醒终端。"
+      : "已有用例时，只复测上次发现偏差的用例。请在确认后到 OpenCode 输入「继续」。",
+    warn: found?.track.pending_gate ? "当前的代码确认请求将失效。" : "",
+    okText: "确认发起",
+    danger: false,
+    onConfirm: async () => {
+      const r = await api(`/api/v1/tracks/${encodeURIComponent(trackId)}/test-analysis/action`, {
+        method: "POST",
+        body: JSON.stringify({ action: "rerun", expected_version: expectedVersion, policy: "full", reason: "看板发起重新测试分析" })
+      });
+      if(!r.ok){ toast("发起测试分析失败：" + r.message, "err"); return; }
+      closeModal("sys-modal");
+      toast(wakeActive ? "已请求终端开始测试分析" : "已发起测试分析，请在终端输入「继续」", "ok");
+      await refreshAll(false);
+    }
+  });
 }
-async function rerunTestAnalysis(trackId, expectedVersion, btn){
-  if(!confirm("确认重新执行本 Track 的独立测试分析？待处理的确认点③将被置为过期并在分析完成后重新发起。")) return;
-  if(btn) btn.disabled = true;
-  try{
-    const res = await fetch(`/api/v1/tracks/${encodeURIComponent(trackId)}/test-analysis/action`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "rerun", expected_version: expectedVersion, policy: "full", reason: "看板发起重新测试分析" })
+function skipTestAnalysis(trackId, expectedVersion){
+  openSysModal(
+    "跳过本轮独立测试分析",
+    `<p style="margin:0 0 10px;font-size:13px;color:var(--fg-2);line-height:1.6">跳过仅作用于本轮测试分析，开发自检、代码评审及安全规则保持不变。原因将被记录到审计事件中。</p>
+     <label class="field-lbl" for="ta-skip-reason">跳过原因（必填）</label>
+     <textarea id="ta-skip-reason" rows="3" placeholder="例如：本次测试分析工具超时，已人工复核相关代码分支…"></textarea>`,
+    `<button class="btn" onclick="closeModal('sys-modal')">取消</button>
+     <button class="btn btn-pri" id="ta-skip-submit">跳过并进入代码确认</button>`
+  );
+  const btn = $("ta-skip-submit");
+  if(btn) btn.onclick = async () => {
+    const reason = ($("ta-skip-reason")?.value || "").trim();
+    if(!reason){ toast("必须填写跳过原因", "err"); $("ta-skip-reason")?.focus(); return; }
+    await withBtnLoading(btn, async () => {
+      const r = await api(`/api/v1/tracks/${encodeURIComponent(trackId)}/test-analysis/action`, {
+        method: "POST",
+        body: JSON.stringify({ action: "skip", expected_version: expectedVersion, reason })
+      });
+      if(!r.ok){ toast("跳过失败：" + r.message, "err"); return; }
+      closeModal("sys-modal");
+      if(state.selectedTrackId===trackId){
+        state.detailTab = "overview";
+        syncHash();
+      }
+      toast("已跳过本轮测试分析，等待终端发起代码确认", "ok");
+      await refreshAll(false);
     });
-    const j = await res.json();
-    if(!res.ok || !j.ok){ alert(j.message || "发起重跑失败"); return; }
-    location.reload();
-  }catch(e){ alert("请求失败: " + e); }
-  finally{ if(btn) btn.disabled = false; }
+  };
 }
-async function submitGateDecision(decision, btn=null){
+async function submitGateDecision(choice, btn){
   const found = findTrack(state.selectedTrackId);
   if(!found || !found.track.pending_gate) return;
   let pg = found.track.pending_gate;
+  if(!pg.choices?.includes(choice) || choice.disabled_reason || btn.disabled) return;
+  const decision = choice.decision;
+  if(decision==="cancel")return submitCancelStory();
   const notes = ($("cf-notes")?.value || "").trim();
   if((decision === "reject" || decision === "tweak") && !notes){
-    toast("退回或微调时必须填写具体意见", "err");
+    toast("请填写修改意见", "err");
     $("cf-notes")?.focus();
     return;
   }
   await withBtnLoading(btn, async () => {
-    const options = {};
+    const options = {choice_index:choice.index};
+    const quality = $("quality-live");
+    if(pg.gate_type==="confirm_code" && quality){
+      if(!quality.dataset.sha){ toast("请等待质量报告加载完成或重试","err"); return; }
+      const rows=qRead(quality);
+      if(decision!=="reject" && rows.some(i=>i.action==="fix")){
+        toast("有需要整改的项目，请选择退回开发","err"); return;
+      }
+      if(rows.some(i=>!i.reason&&!notes)){ toast("请填写处理依据或统一确认意见","err"); return; }
+      options.quality=rows;
+      options.quality_sha=quality.dataset.sha;
+    }
     if(pg.gate_type === "confirm_design_scope" && decision === "approve"){
       const chkBox = $("cf-repos-checks");
       const repos = chkBox
         ? [...chkBox.querySelectorAll("input[data-repo-chk]:checked")].map(el => el.dataset.repoChk).filter(Boolean)
         : ($("cf-repos")?.value || "").split(",").map(s => s.trim()).filter(Boolean);
       if(!repos.length){ toast("请至少选择或填写 1 个拟修改仓库名", "err"); return; }
+      if(repos.some(name => /[，,、；;：:]|基准分支/.test(name))){
+        toast("请只填写仓库目录名，多个仓库用英文逗号分隔。基准分支写入补充意见。","err");
+        $("cf-repos")?.focus();
+        return;
+      }
       const frozen = Array.isArray((pg.payload||{}).change_repos) ? pg.payload.change_repos : [];
       const norm = arr => [...new Set(arr.map(x => String(x).trim()).filter(Boolean))].sort().join("|");
       if(norm(repos) !== norm(frozen)){
@@ -3495,11 +3870,12 @@ async function submitGateDecision(decision, btn=null){
       if(r.code === "GATE_ALREADY_DECIDED" || r.code === "GATE_EXPIRED"){
         toast(r.message || "该确认已被他人处理，已为你刷新最新状态", "err");
         await refreshAll(false);
-        await reloadDetail();
         return;
       }
       toast("操作失败：" + r.message, "err"); return;
     }
+    qDrafts.delete(pg.gate_id);
+    detailDrafts.delete(found.track.pending_gate.gate_id);
     if(Array.isArray(r.data.warnings) && r.data.warnings.length){
       state.lastWarningsByTrack[found.track.track_id] = r.data.warnings.map(String);
       toast(r.data.warnings.join("；"), "err");
@@ -3507,31 +3883,29 @@ async function submitGateDecision(decision, btn=null){
       delete state.lastWarningsByTrack[found.track.track_id];
     }
     if(decision === "defer"){
-      toast("已暂缓提交，当前代码与交付进度已保留", "ok");
+      toast("已暂缓提交，交付进度已保留", "ok");
     } else if(r.data.auto_wake_active){
       const wt = r.data.auto_wake_session_title ? `「${r.data.auto_wake_session_title}」` : "";
-      toast(`已确认，正在向 OpenCode 会话${wt}投递唤醒指令…`, "ok");
-      setTimeout(() => { if(state.view === "detail"){ refreshAll(false); reloadDetail(); } }, 3500);
-      setTimeout(() => { if(state.view === "detail"){ refreshAll(false); reloadDetail(); } }, 16500);
+      toast(`已保存处理结果，正在唤醒 OpenCode 会话${wt}…`, "ok");
+      setTimeout(() => { if(state.view==="detail" && state.detailTab==="overview" && state.selectedTrackId===found.track.track_id) refreshAll(false); }, 3500);
+      setTimeout(() => { if(state.view==="detail" && state.detailTab==="overview" && state.selectedTrackId===found.track.track_id) refreshAll(false); }, 16500);
     } else if(!(Array.isArray(r.data.warnings) && r.data.warnings.length)) {
-      toast(`已推进至 ${STAGE_TEXT[r.data.next_stage] || r.data.next_stage}`, "ok");
+      toast(pg.gate_type==="git_authorize" && decision==="approve" ? "已授权，等待提交结果" : `已进入${STAGE_TEXT[r.data.next_stage] || r.data.next_stage}`, "ok");
     }
     state.detailTab = "overview";
     syncHash();
     await refreshAll(false);
-    await reloadDetail();
   });
 }
 async function reopenCommitGate(btn=null){
   const found = findTrack(state.selectedTrackId); if(!found) return;
   await withBtnLoading(btn, async () => {
     const r = await api(`/api/v1/tracks/${found.track.track_id}/reopen-commit-gate`, { method: "POST" });
-    if(!r.ok){ toast("恢复提交确认失败：" + r.message, "err"); return; }
+    if(!r.ok){ toast("重新申请提交授权失败：" + r.message, "err"); return; }
     toast("已重新开启提交授权确认", "ok");
     state.detailTab = "confirm";
     syncHash();
     await refreshAll(false);
-    await reloadDetail();
   });
 }
 async function submitResetBreaker(btn=null){
@@ -3543,20 +3917,19 @@ async function submitResetBreaker(btn=null){
       body: JSON.stringify({ expected_version: t.version, action: "reset_circuit_breaker", payload: { reason: "网页端人工确认解除暂停" } })
     });
     if(!r.ok){ toast("解除失败：" + r.message, "err"); return; }
-    toast("已解除暂停并恢复", "ok");
+    toast("已解除暂停", "ok");
     state.detailTab = "overview";
     syncHash();
     await refreshAll(false);
-    await reloadDetail();
   });
 }
 async function submitCancelStory(){
   const found = findTrack(state.selectedTrackId); if(!found) return;
   const { story, track } = found;
   openConfirmModal({
-    title: `作废需求 ${story.story_key}？`,
-    desc: "作废后该需求将移出待办与活跃看板，历史 Token 消耗和确认记录仍会保留用于复盘统计。",
-    warn: "作废后不可直接恢复，请确认不再需要继续推进当前交付流。",
+    title: `作废整个需求 ${story.story_key}？`,
+    desc: "该需求下所有任务（包括前端和后端）都会作废，待确认事项将失效。历史记录会保留。",
+    warn: "作废后无法直接恢复，也不会撤销已提交的代码。",
     okText: "确认作废",
     danger: true,
     onConfirm: async () => {
@@ -3590,13 +3963,22 @@ function metricsQS(){
   if($("excl-cancel")?.checked) qs.push("exclude_cancelled=true");
   return qs.length ? ("?" + qs.join("&")) : "";
 }
+let metricsRequest = 0;
 async function loadMetricsOnly(){
-  const r = await api("/api/v1/metrics/overview" + metricsQS());
-  if(r.ok){
-    state.metrics = r.data; updateNavBadges();
-    if(state.view === "efficiency") renderEfficiency();
-    if(state.view === "monitor") renderMonitor();
+  const id = ++metricsRequest;
+  const qs = metricsQS();
+  state.errFilter = null;
+  state.effTrendIdx = -1;
+  const r = await api("/api/v1/metrics/overview" + qs);
+  if(id !== metricsRequest || qs !== metricsQS()) return;
+  if(!r.ok){
+    showRefreshWarning("统计数据未更新，页面可能仍显示上一次筛选的结果");
+    return;
   }
+  state.metrics = r.data;
+  updateNavBadges();
+  if(state.view === "efficiency") renderEfficiency();
+  if(state.view === "monitor") renderMonitor();
 }
 function renderEffTrendSvg(trend){
   if(!trend || !trend.length) return `<div class="empty">所选周期暂无每日趋势数据</div>`;
@@ -3633,8 +4015,8 @@ function renderEffTrendSvg(trend){
       }).join("")}
     </svg>
     <div class="chart-tip tnum">
-      <span>选中日期 <b>${esc(sel.iso_date || sel.date)}</b>：新建交付流 <b>${sel.tracks||0} 条</b> · 完成 <b>${sel.completed||0} 条</b> · 消耗 <b>${fmtTok(sel.tokens||0)} tok</b></span>
-      <button class="btn btn-sm" onclick="switchView('team')">去团队看板看明细 →</button>
+      <span>选中日期 <b>${esc(sel.iso_date || sel.date)}</b>：新建任务 <b>${sel.tracks||0} 条</b> · 完成 <b>${sel.completed||0} 条</b> · 消耗 <b>${fmtTok(sel.tokens||0)} tok</b></span>
+      <button class="btn btn-sm" onclick="switchView('team')">打开团队看板 →</button>
     </div>`;
 }
 function renderEfficiency(){
@@ -3646,33 +4028,33 @@ function renderEfficiency(){
   }
   const avgPerTrack = d.total_tracks ? Math.round((d.total_tokens||0) / d.total_tracks) : 0;
   const activeOrg = state.orgs.find(o => o.org_id === state.metricsOrgId);
-  const scopeTitle = activeOrg ? activeOrg.name : "全团队全部组织";
+  const scopeTitle = activeOrg ? activeOrg.name : "全部可见组织";
   $("eff-hero").innerHTML = `
     <div class="feature-card span-4">
       <div>
-        <div class="f-lbl">${esc(scopeTitle)} · 周期交付产出</div>
+        <div class="f-lbl">${esc(scopeTitle)} · 已交付任务</div>
         <div style="display:flex;align-items:baseline;gap:10px;margin-top:6px">
           <span class="f-val tnum">${d.completed_tracks}</span>
-          <span class="f-sub">已完成 / 共 ${d.total_tracks} 条交付流（${d.total_stories} Story）</span>
+          <span class="f-sub">共 ${d.total_tracks} 项任务，涉及 ${d.total_stories} 条需求</span>
         </div>
       </div>
       <div class="f-div"></div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
         <div>
-          <div class="f-lbl">一次评审通过率</div>
+          <div class="f-lbl">无返工交付率</div>
           <div class="tnum" style="font-size:20px;font-weight:700;margin-top:2px">${d.first_pass_rate!==null ? fmtPct(d.first_pass_rate) : "-"}</div>
         </div>
         <div>
-          <div class="f-lbl">Prompt 缓存命中</div>
+          <div class="f-lbl">缓存命中率</div>
           <div class="tnum" style="font-size:20px;font-weight:700;margin-top:2px">${fmtPct(d.cache_hit_rate)}</div>
         </div>
         <div>
-          <div class="f-lbl">累计消耗总 Token</div>
+          <div class="f-lbl">Token 总用量</div>
           <div class="tnum mono" style="font-size:15px;font-weight:600;margin-top:2px">${fmtTok(d.total_tokens)}</div>
-          <div class="f-lbl" style="margin-top:1px">单流均 ${fmtTok(avgPerTrack)}</div>
+          <div class="f-lbl" style="margin-top:1px">每项任务平均 ${fmtTok(avgPerTrack)}</div>
         </div>
         <div>
-          <div class="f-lbl">规范人工豁免</div>
+          <div class="f-lbl">已豁免</div>
           <div class="tnum" style="font-size:15px;font-weight:600;margin-top:2px">${d.exempted_findings} 处</div>
           <div class="f-lbl" style="margin-top:1px">在途 ${d.active_tracks} 条</div>
         </div>
@@ -3681,11 +4063,11 @@ function renderEfficiency(){
     <div class="card span-8" style="display:flex;flex-direction:column;justify-content:space-between">
       <div class="sec-hdr" style="margin-bottom:8px">
         <div>
-          <h2 class="sec-title">每日研发走势与周期均线</h2>
-          <p class="sec-sub">实线为每日实测，虚线为周期日均；点击任意节点查看当日产出与消耗</p>
+          <h2 class="sec-title">每日研发走势 · 最近 ${d.daily_trend?.length || 0} 个自然日</h2>
+          <p class="sec-sub">虚线表示所示日期的平均值。</p>
         </div>
         <div class="seg" role="group" aria-label="趋势图指标切换">
-          <button class="pill ${state.effTrendMetric==='tracks'?'active':''}" onclick="state.effTrendMetric='tracks';renderEfficiency()">交付流（条）</button>
+          <button class="pill ${state.effTrendMetric==='tracks'?'active':''}" onclick="state.effTrendMetric='tracks';renderEfficiency()">新建任务</button>
           <button class="pill ${state.effTrendMetric==='tokens'?'active':''}" onclick="state.effTrendMetric='tokens';renderEfficiency()">Token（万）</button>
         </div>
       </div>
@@ -3703,7 +4085,7 @@ function renderEfficiency(){
     const vb = b[k] == null ? -1 : Number(b[k]);
     return (va - vb) * (state.effOrgSortAsc ? 1 : -1);
   });
-  $("eff-orgs-table").innerHTML = orgsSum.length ? `<table><thead><tr><th>组织名称</th><th class="num">人数</th>${sortTh("total_tracks","交付流")}${sortTh("first_pass_rate","一次通过率")}${sortTh("total_tokens","总 Token")}${sortTh("avg_ai_duration_ms","均 AI 耗时")}<th class="num">筛选</th></tr></thead><tbody>
+  $("eff-orgs-table").innerHTML = orgsSum.length ? `<table><thead><tr><th>组织名称</th><th class="num">人数</th>${sortTh("total_tracks","任务")}${sortTh("first_pass_rate","无返工交付率")}${sortTh("total_tokens","总 Token")}${sortTh("avg_ai_duration_ms","平均执行耗时")}<th class="num">筛选</th></tr></thead><tbody>
     ${orgsSum.map(o => {
       const act = state.metricsOrgId === o.org_id;
       return `<tr class="drill-row ${act?'active-row':''}" tabindex="0" onclick="state.metricsOrgId=(state.metricsOrgId==='${esc(o.org_id)}'?'':'${esc(o.org_id)}');syncMetricsOrgSelect();syncHash();loadMetricsOnly()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();state.metricsOrgId=(state.metricsOrgId==='${esc(o.org_id)}'?'':'${esc(o.org_id)}');syncMetricsOrgSelect();syncHash();loadMetricsOnly();}">
@@ -3713,7 +4095,7 @@ function renderEfficiency(){
         <td class="num tnum">${o.first_pass_rate!==null ? fmtPct(o.first_pass_rate) : "-"}</td>
         <td class="num mono tnum">${fmtTok(o.total_tokens)}</td>
         <td class="num tnum">${o.avg_ai_duration_ms ? fmtDur(o.avg_ai_duration_ms) : "-"}</td>
-        <td class="num"><span class="drill-ind">${act ? "✓ 已聚焦" : "筛选 →"}</span></td>
+        <td class="num"><span class="drill-ind">${act ? "✓ 已筛选" : "筛选 →"}</span></td>
       </tr>`;
     }).join("")}
   </tbody></table>` : `<div class="empty">暂无组织效能数据</div>`;
@@ -3733,15 +4115,15 @@ function renderEfficiency(){
         <span><span class="swatch seg-cache"></span>缓存 ${fmtTok(m.cached_tokens)}</span>
       </div>
     </div>`).join("")
-    : `<div class="empty">暂无模型成本数据</div>`;
+    : `<div class="empty">暂无模型用量数据</div>`;
 
   const roles = d.roles || [];
-  $("roles-table").innerHTML = roles.length ? `<table><thead><tr><th>角色</th><th class="num">次数</th><th class="num">总 Token</th><th class="num">均 Token</th><th class="num">均耗时</th><th class="num">停下问人</th></tr></thead><tbody>
+  $("roles-table").innerHTML = roles.length ? `<table><thead><tr><th>角色</th><th class="num">次数</th><th class="num">总 Token</th><th class="num">平均 Token</th><th class="num">平均耗时</th><th class="num">请求人工确认</th></tr></thead><tbody>
     ${roles.map(r => `<tr><td style="font-weight:600">${esc(ROLE_LABELS[r.role]||r.role)}</td><td class="num tnum">${r.runs}</td><td class="num tnum">${fmtTok(r.total_tokens)}</td><td class="num tnum">${fmtTok(r.avg_tokens)}</td><td class="num tnum">${fmtDur(r.avg_duration_ms)}</td><td class="num"><span class="badge ${r.need_human_count?"b-warn":""} tnum">${r.need_human_count}</span></td></tr>`).join("")}
   </tbody></table>` : `<div class="empty">暂无角色数据</div>`;
 
   const gates = d.gates || [];
-  $("gates-table").innerHTML = gates.length ? `<table><thead><tr><th>确认节点</th><th class="num">通过</th><th class="num">退回</th><th class="num">微调</th><th class="num">均等待</th></tr></thead><tbody>
+  $("gates-table").innerHTML = gates.length ? `<table><thead><tr><th>确认节点</th><th class="num">通过</th><th class="num">退回</th><th class="num">微调</th><th class="num">平均等待</th></tr></thead><tbody>
     ${gates.map(g => `<tr><td>${esc(GATE_SHORT[g.gate_type]||g.gate_type)}</td><td class="num tnum">${g.approve}</td><td class="num tnum">${g.reject}</td><td class="num tnum">${g.tweak}</td><td class="num tnum">${g.avg_wait_s}s</td></tr>`).join("")}
   </tbody></table>` : `<div class="empty">暂无确认节点统计</div>`;
 
@@ -3754,38 +4136,52 @@ function renderMonitor(){
   const d = state.metrics;
   $("btn-clr-morg")?.classList.toggle("hidden", !state.metricsOrgId);
   if(!d) return;
+  $("analytics-hint").textContent = d.tool_calls_limited ? "工具统计仅含所选范围内最近 5,000 次调用" : "";
   const stuck = d.stuck_runs || [], blocked = d.blocked_items || [];
   $("mon-kpis").innerHTML = [
     { lbl: "MCP 工具总调用", val: d.total_tool_calls||0, color: "var(--fg)" },
     { lbl: "工具异常 / 拦截", val: `${d.tool_error_count||0} (${fmtPct(d.tool_error_rate)})`, color: (d.tool_error_count||0) ? "var(--err)" : "var(--ok)" },
-    { lbl: "当前熔断任务", val: blocked.length, color: blocked.length ? "var(--err)" : "var(--fg)" },
-    { lbl: "长时在途 (>10m)", val: stuck.length, color: stuck.length ? "var(--warn)" : "var(--fg)" }
+    { lbl: "当前暂停任务", val: blocked.length, color: blocked.length ? "var(--err)" : "var(--fg)" },
+    { lbl: "运行 ≥ 10 分钟", val: stuck.length, color: stuck.length ? "var(--warn)" : "var(--fg)" }
   ].map(k => `<div class="stat-cell"><span class="stat-k">${k.lbl}</span><span class="stat-v tnum" style="color:${k.color}">${k.val}</span></div>`).join("");
 
   const alerts = [];
   blocked.forEach(b => alerts.push(`<div class="alert-card">
     <div style="min-width:0;flex:1">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
-        <span class="badge b-err">▲ 熔断保护</span>
+        <span class="badge b-err">任务已暂停</span>
         <code class="mono">${esc(b.track_key)}</code>
-        <span style="font-size:12px;color:var(--sub)">${esc(b.current_stage)}</span>
+        <span style="font-size:12px;color:var(--sub)">${esc(STAGE_TEXT[b.current_stage] || b.current_stage)}</span>
       </div>
-      <div style="font-size:12px;color:var(--fg-2)">${esc(b.blocked_reason||"连续失败满上限，已自动中止保护")}</div>
+      <div style="font-size:12px;color:var(--fg-2)">${esc(b.blocked_reason||"请查看任务记录核实暂停原因")}</div>
     </div>
     <button class="btn btn-err btn-sm" data-act="open-detail" data-tid="${esc(b.track_id)}" data-tab="confirm">进入处理 →</button>
   </div>`));
-  stuck.forEach(s => alerts.push(`<div class="alert-card warn">
+  const receiptIds = new Set();
+  for(const item of d.receipt_alerts || []){
+    const notice = receiptNotice(item.receipt_status);
+    if(!notice) continue;
+    receiptIds.add(item.track_id);
+    if(!notice.attention && !stuck.some(s=>s.track_id===item.track_id)) continue;
+    alerts.push(`<div class="alert-card warn"><div style="min-width:0;flex:1">
+      <span class="badge b-${notice.tone}">${esc(notice.label)}</span>
+      <code class="mono">${esc(findTrack(item.track_id)?.story.story_key || item.execution_id)}</code>
+      <div>${esc(notice.desc)}</div></div>
+      <button class="btn btn-sm" data-act="open-detail" data-tid="${esc(item.track_id)}" data-tab="overview">查看详情 →</button>
+    </div>`);
+  }
+  stuck.filter(s=>!receiptIds.has(s.track_id)).forEach(s => alerts.push(`<div class="alert-card warn">
     <div style="min-width:0;flex:1">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
-        <span class="badge b-warn">● 长时在途</span>
-        <code class="mono">${esc(s.execution_id)}</code>
-        <span style="font-size:12px;color:var(--sub)">${esc(ROLE_LABELS[s.role]||s.role)} · 已运行 ${Math.round(s.elapsed_s/60)} 分钟</span>
+        <span class="badge b-warn">● 等待结果</span>
+        <code class="mono" title="${esc(s.execution_id)}">${esc(findTrack(s.track_id)?.story.story_key || s.execution_id)}</code>
+        <span style="font-size:12px;color:var(--sub)">${esc(ROLE_LABELS[s.role]||s.role)} · 已等待 ${fmtDur(s.elapsed_s*1000)}</span>
       </div>
-      <div style="font-size:12px;color:var(--fg-2)">尚未收到结账回执，建议核查终端是否等待人工输入</div>
+      <div style="font-size:12px;color:var(--fg-2)">请在终端核实任务是否仍在执行。</div>
     </div>
-    <button class="btn btn-sm" data-act="open-detail" data-tid="${esc(s.track_id)}" data-tab="overview">查看现场 →</button>
+    <button class="btn btn-sm" data-act="open-detail" data-tid="${esc(s.track_id)}" data-tab="overview">查看详情 →</button>
   </div>`));
-  $("mon-alerts").innerHTML = alerts.length ? alerts.join("") : `<div class="empty" style="color:var(--ok);border-color:var(--ok-bd);background:var(--ok-soft)">当前零熔断、零长时卡住任务，运行健康。</div>`;
+  $("mon-alerts").innerHTML = alerts.length ? alerts.join("") : `<div class="empty" style="color:var(--ok);border-color:var(--ok-bd);background:var(--ok-soft)">暂无需要跟进的任务。</div>`;
 
   const errs = d.error_codes || [];
   $("btn-clr-err").classList.toggle("hidden", !state.errFilter);
@@ -3795,7 +4191,7 @@ function renderMonitor(){
       <span style="display:flex;align-items:center;gap:8px;min-width:0"><span class="chk-mark" aria-hidden="true">${act?'✓':''}</span><code class="mono">${esc(e.error_code)}</code></span>
       <span class="mono tnum" style="font-weight:700">${e.count} 次</span>
     </button>`;
-  }).join("")}</div>` : `<div class="empty">当前零异常记录</div>`;
+  }).join("")}</div>` : `<div class="empty">所选范围内暂无异常</div>`;
 
   const tools = [...(d.tools||[])].sort((a,b) => (b[state.toolSort]||0)-(a[state.toolSort]||0));
   $("tools-table").innerHTML = tools.length ? `<table><thead><tr><th>工具名</th><th class="num">调用</th><th class="num">异常</th><th style="min-width:90px">异常率</th><th class="num">P95</th></tr></thead><tbody>
@@ -3805,10 +4201,10 @@ function renderMonitor(){
   </tbody></table>` : `<div class="empty">暂无工具调用数据</div>`;
 
   const rec = (d.recent_errors||[]).filter(e => !state.errFilter || e.error_code===state.errFilter);
-  $("err-filter-lbl").textContent = state.errFilter ? `已筛选错误码：${state.errFilter}` : "显示全部错误码";
+  $("err-filter-lbl").textContent = state.errFilter ? `已筛选错误码：${state.errFilter}` : "显示最近记录中的全部错误码";
   $("recent-errors-table").innerHTML = rec.length ? `<table><thead><tr><th>时间</th><th>工具 / 角色</th><th>错误码</th><th>详情</th></tr></thead><tbody>
     ${rec.map(e => `<tr><td class="mono tnum" style="white-space:nowrap;color:var(--sub)">${fmtShortTs(e.created_at)}</td><td style="white-space:nowrap"><code>${esc(e.tool_name)}</code><div style="color:var(--sub);font-size:12px">${esc(ROLE_LABELS[e.role]||e.role)}</div></td><td><span class="badge b-err mono">${esc(e.error_code)}</span></td><td style="color:var(--sub)">${esc(e.message)}</td></tr>`).join("")}
-  </tbody></table>` : `<div class="empty">无匹配异常记录</div>`;
+  </tbody></table>` : `<div class="empty">最近 20 条记录中没有匹配项</div>`;
 }
 
 function syncMetricsOrgSelect(){
@@ -3889,6 +4285,7 @@ async function loadOrgsPage(){
     state.selectedOrgId = state.orgs[0] ? state.orgs[0].org_id : null;
   }
   renderOrgsPage();
+  return oRes.ok && (!hasPerm("admin:users") || uRes.ok);
 }
 function renderOrgsPage(){
   const flat = flattenOrgTree(state.orgs);
@@ -3907,7 +4304,7 @@ function renderOrgsPage(){
     <div class="two-col" style="align-items:start">
       <div class="card span-4" style="padding:14px">
         <div class="sec-hdr" style="margin-bottom:10px">
-          <div><h2 class="sec-title">多级组织树</h2><p class="sec-sub">数字为含下级汇总人数</p></div>
+          <div><h2 class="sec-title">组织列表</h2><p class="sec-sub">人数包含下级组织成员。</p></div>
           <button class="btn btn-sm btn-pri" onclick="openOrgModal(null)">+ 新建</button>
         </div>
         <div style="display:flex;flex-direction:column;gap:4px">
@@ -3947,7 +4344,7 @@ function renderOrgsPage(){
         <div class="card">
           <div class="sec-hdr">
             <div><h2 class="sec-title">组织成员（${orgMembers.length} 人）</h2></div>
-            <label class="chk"><input type="checkbox" ${state.orgIncludeChildren?'checked':''} onchange="state.orgIncludeChildren=this.checked;renderOrgsPage()"> 包含下级子组织成员</label>
+            <label class="chk"><input type="checkbox" ${state.orgIncludeChildren?'checked':''} onchange="state.orgIncludeChildren=this.checked;renderOrgsPage()"> 包含下级组织成员</label>
           </div>
           <div class="table-wrap">${orgMembers.length ? `<table><thead><tr><th>成员 / 账号</th><th>所属组织</th><th>关联角色</th><th>状态</th></tr></thead><tbody>
             ${orgMembers.map(u => `<tr>
@@ -4041,6 +4438,7 @@ async function loadRolesPage(){
   }
   syncRoleDraftFromSelected();
   renderRolesPage();
+  return rRes.ok && pRes.ok;
 }
 function syncRoleDraftFromSelected(){
   const sel = state.roles.find(r => r.role_id === state.selectedRoleId) || state.roles[0];
@@ -4060,7 +4458,7 @@ function renderRolesPage(){
     <div class="two-col" style="align-items:start">
       <div class="card span-4" style="padding:14px">
         <div class="sec-hdr" style="margin-bottom:10px">
-          <div><h2 class="sec-title">角色列表</h2><p class="sec-sub">内置 4 角色 + 自定义角色</p></div>
+          <div><h2 class="sec-title">角色列表</h2><p class="sec-sub">内置角色和自定义角色</p></div>
           <button class="btn btn-sm btn-pri" onclick="openNewRoleModal()">+ 新建角色</button>
         </div>
         <div style="display:flex;flex-direction:column;gap:6px">
@@ -4088,7 +4486,7 @@ function renderRolesPage(){
               <span class="badge mono">${esc(sel.role_code)}</span>
               <span class="badge">关联 ${sel.member_count||0} 名成员</span>
             </div>
-            <p class="sec-sub">${esc(sel.description || "成员关联角色，角色关联权限；日常 4 个研发流程确认默认对所有参与研发流程的成员开放")}</p>
+            <p class="sec-sub">${esc(sel.description || "成员通过角色获得权限。能否确认任务还取决于任务归属和管理权限。")}</p>
           </div>
           <div style="display:flex;gap:8px">
             ${!sel.is_system ? `<button class="btn btn-sm btn-err" onclick="deleteRole('${esc(sel.role_id)}','${esc(sel.name)}')">删除角色</button>` : ""}
@@ -4100,9 +4498,9 @@ function renderRolesPage(){
           <div><label class="field-lbl">角色说明</label><input id="role-edit-desc" class="input" style="width:100%" value="${esc(sel.description||"")}"></div>
         </div>
         <div>
-          <div style="font-size:12px;font-weight:700;margin-bottom:8px">数据可见范围（团队看板、效能度量、协同管理范围）</div>
+          <div style="font-size:12px;font-weight:700;margin-bottom:8px">数据可见范围</div>
           <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
-            ${[["all","全部组织","可查看全团队所有组织的数据"],["org_and_children","本组织及下级","仅看所属组织及其全部子组织"],["self","仅本人","仅查看与操作本人负责的需求"]].map(([val,lbl,desc]) => `
+            ${[["all","全部组织","可查看全团队所有组织的数据"],["org_and_children","本组织及下级","本人负责的任务和本组织及下级组织的任务"],["self","仅本人","仅本人负责的任务"]].map(([val,lbl,desc]) => `
               <label style="padding:10px 12px;border-radius:10px;border:1px solid ${state.roleDraftScope===val?'var(--pri)':'var(--bd)'};background:${state.roleDraftScope===val?'var(--pri-soft)':'var(--content)'};cursor:pointer;display:flex;gap:8px;align-items:flex-start">
                 <input type="radio" name="role-dscope" value="${val}" ${state.roleDraftScope===val?'checked':''} ${isSuper && val!=='all'?'disabled':''} onchange="state.roleDraftScope='${val}';renderRolesPage()" style="margin-top:2px">
                 <div><div style="font-weight:600;font-size:12px">${lbl}</div><div style="font-size:12px;color:var(--sub);margin-top:2px">${desc}</div></div>
@@ -4207,6 +4605,7 @@ async function loadMembers(){
   if(oRes.ok) state.orgs = oRes.data || [];
   if(rRes.ok) state.roles = rRes.data || [];
   renderMembersPage();
+  return uRes.ok && oRes.ok && rRes.ok;
 }
 function renderMembersPage(){
   const kw = state.memberSearch.trim().toLowerCase();
@@ -4222,7 +4621,7 @@ function renderMembersPage(){
   $("view-members").innerHTML = `
     <div class="toolbar">
       <div class="tb-left">
-        <input id="mem-search" class="input" style="min-width:170px;max-width:240px;flex:1" value="${esc(state.memberSearch)}" placeholder="搜索姓名或登录账号…" oninput="state.memberSearch=this.value;renderMembersKeepFocus()">
+        <input id="mem-search" class="input" style="min-width:170px;max-width:240px;flex:1" value="${esc(state.memberSearch)}" placeholder="搜索姓名或登录账号…" oninput="if(!event.isComposing){state.memberSearch=this.value;renderMembersKeepFocus()}" oncompositionend="state.memberSearch=this.value;renderMembersKeepFocus()">
         <span class="sel-wrap"><select onchange="state.memberOrgFilter=this.value;renderMembersPage()">${buildOrgOptionsHtml(state.memberOrgFilter, "全部组织")}</select></span>
         <span class="sel-wrap"><select onchange="state.memberRoleFilter=this.value;renderMembersPage()">
           <option value="all" ${state.memberRoleFilter==="all"?"selected":""}>全部角色</option>
@@ -4250,7 +4649,7 @@ function renderMembersPage(){
                 <div>
                   <div style="font-weight:600;display:flex;align-items:center;gap:6px">
                     <span>${esc(u.display_name)}${isSelf?"（当前）":""}</span>
-                    ${u.must_change_password ? `<span class="badge b-warn">待首登改密</span>` : ""}
+                    ${u.must_change_password ? `<span class="badge b-warn">首次登录需改密</span>` : ""}
                   </div>
                   <div class="mono" style="color:var(--sub)">${esc(u.username)}</div>
                 </div>
@@ -4313,7 +4712,7 @@ function openMemberModal(uid){
       <div id="mm-role-prev">${rolePreviewHtml(defRole)}</div>
       ${!u ? `
         <div style="border-top:1px solid var(--bd-soft);padding-top:10px;display:flex;flex-direction:column;gap:8px">
-          <div><label class="field-lbl">初始登录密码（留空则自动生成强密码）</label><input id="mm-pwd" class="input mono" style="width:100%" placeholder="至少 6 位，或留空自动生成"></div>
+          <div><label class="field-lbl">初始登录密码（留空自动生成）</label><input id="mm-pwd" class="input mono" style="width:100%" placeholder="至少 6 位"></div>
           <label class="chk"><input id="mm-must-chg" type="checkbox" checked> 要求成员首次登录时修改初始密码</label>
         </div>` : ""}
     `,
@@ -4345,7 +4744,7 @@ function showOneTimeCredsModal(title, username, password, cliKey){
   openSysModal(
     title,
     `
-      <div class="callout warn" style="padding:10px 12px"><div class="callout-desc" style="margin:0">以下明文凭据<b>仅展示这一次</b>，请复制发给对应成员。</div></div>
+      <div class="callout warn" style="padding:10px 12px"><div class="callout-desc" style="margin:0">以下明文凭据<b>仅展示这一次</b>，请妥善保存，仅提供给对应成员。</div></div>
       ${password ? `<div><div class="field-lbl">网页登录账号与密码</div>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 11px;border-radius:9px;background:var(--content);border:1px solid var(--bd)">
           <code class="mono" style="border:none;background:none;padding:0">账号：${esc(username)}　密码：${esc(password)}</code>
@@ -4406,9 +4805,9 @@ async function loadSettings(){
     $("sys-strip").innerHTML = [
       `<span class="badge b-ok">服务运行中</span>`,
       `<span class="badge b-pri">数据库：${esc(s.db_engine)}</span>`,
-      `<span class="badge ${s.auth_mode==="off"?"b-warn":"b-ok"}">认证模式：${esc(s.auth_mode)}</span>`,
-      `<span class="badge">熔断阈值：连续失败 ${s.max_consecutive_failures} 次</span>`,
-      `<span class="badge tnum">${s.org_count||0} 组织 · ${s.role_count||0} 角色 · ${s.user_count||0} 成员 · ${s.story_count||0} Story</span>`
+      `<span class="badge ${s.auth_mode==="off"?"b-warn":"b-ok"}">${s.auth_mode==="off" ? "未启用登录验证" : "已启用登录验证"}</span>`,
+      `<span class="badge">连续失败 ${s.max_consecutive_failures} 次后暂停</span>`,
+      `<span class="badge tnum">${s.org_count||0} 组织 · ${s.role_count||0} 角色 · ${s.user_count||0} 成员 · ${s.story_count||0} 条需求</span>`
     ].join("");
   }
   if(pRes.ok){
@@ -4422,6 +4821,9 @@ async function loadSettings(){
       </tr>`).join("")}
     </tbody></table>` : `<div class="empty">暂未登记项目，可在左侧表单录入项目编码与信任仓库清单。</div>`;
   }
+  if(!sRes.ok) $("sys-strip").textContent = "无法获取服务状态";
+  if(!pRes.ok) $("projects-table").textContent = "无法获取项目列表，请刷新重试";
+  return sRes.ok && pRes.ok;
 }
 function editProject(key){
   const p = state.projects.find(x => x.project_key===key); if(!p) return;
@@ -4448,10 +4850,27 @@ async function saveProject(){
 }
 
 /* ===== REFRESH LOOP ===== */
+function showRefreshWarning(message){
+  const banner = $("refresh-warning");
+  banner.textContent = message;
+  banner.classList.toggle("hidden", !message);
+}
+let boardRequest = 0;
 async function refreshAll(manual=false){
+  const id = ++boardRequest;
+  const statsId = ++metricsRequest;
+  const qs = metricsQS();
   const [meRes, stRes, mtRes, sysRes, orgRes] = await Promise.all([
-    api("/api/v1/me"), api("/api/v1/board/stories"), api("/api/v1/metrics/overview" + metricsQS()), api("/api/v1/system/info"), api("/api/v1/orgs")
+    api("/api/v1/me"), api("/api/v1/board/stories"), api("/api/v1/metrics/overview" + qs), api("/api/v1/system/info"), api("/api/v1/orgs")
   ]);
+  if(id !== boardRequest) return;
+  const currentStats = statsId === metricsRequest && qs === metricsQS();
+  const failures = [];
+  if(!meRes.ok) failures.push("账号");
+  if(!stRes.ok) failures.push("需求");
+  if(!sysRes.ok) failures.push("服务状态");
+  if(!orgRes.ok) failures.push("组织");
+  if(currentStats && !mtRes.ok) failures.push("统计");
   if(orgRes.ok){
     state.orgs = orgRes.data || [];
     syncMetricsOrgSelect();
@@ -4462,7 +4881,7 @@ async function refreshAll(manual=false){
     $("foot-user").textContent = dname;
     $("foot-avatar").textContent = dname.slice(0,1);
     const roleOrg = [meRes.data.role_name, meRes.data.org_name].filter(Boolean).join(" · ");
-    $("foot-role").textContent = roleOrg + (sysRes.ok && sysRes.data.auth_mode==="off" ? " · 免密" : "");
+    $("foot-role").textContent = roleOrg + (sysRes.ok && sysRes.data.auth_mode==="off" ? " · 未启用登录验证" : "");
     const pOrgs = hasPerm("admin:orgs"), pRoles = hasPerm("admin:roles"), pUsers = hasPerm("admin:users"), pProj = hasPerm("admin:projects");
     $("nav-orgs").classList.toggle("hidden", !pOrgs);
     $("nav-roles").classList.toggle("hidden", !pRoles);
@@ -4477,28 +4896,31 @@ async function refreshAll(manual=false){
       openAccountModal(true);
     }
   }
-  if(stRes.ok) state.stories = stRes.data || [];
-  if(mtRes.ok) state.metrics = mtRes.data;
+  if(stRes.ok){ state.stories = stRes.data || []; state.historyLimited = stRes.history_limited; renderHeader(); }
+  if(currentStats && mtRes.ok) state.metrics = mtRes.data;
   if(sysRes.ok) $("foot-db").textContent = sysRes.data.db_engine;
   state.bootLoaded = true;
   updateNavBadges();
   if(state.view === "my") renderMyView();
   if(state.view === "team") renderTeamView();
   if(state.view === "detail"){
-    renderDetailView();
-    if(!state.traceData && findTrack(state.selectedTrackId)) reloadDetail();
+    if(!findTrack(state.selectedTrackId)) renderDetailView();
+    else if(!await reloadDetail() && state.view==="detail") failures.push("详情");
   }
   if(state.view === "efficiency") renderEfficiency();
   if(state.view === "monitor") renderMonitor();
-  if(state.view === "orgs" && manual) loadOrgsPage();
-  if(state.view === "roles" && manual) loadRolesPage();
-  if(state.view === "members" && manual) loadMembers();
-  if(state.view === "settings" && manual) loadSettings();
-  if(manual) toast("已刷新最新数据", "ok");
+  const loaders = {orgs:loadOrgsPage, roles:loadRolesPage, members:loadMembers, settings:loadSettings};
+  const view = state.view;
+  if(manual && loaders[view] && !await loaders[view]()) failures.push(VIEW_META[view][0]);
+  if(id !== boardRequest) return;
+  if(failures.length) showRefreshWarning(failures.join("、")+"未更新，部分数据可能过期，请刷新重试");
+  else {
+    if(currentStats) showRefreshWarning("");
+    if(manual && currentStats) toast("数据已更新", "ok");
+  }
 }
 async function refreshCurrent(manual=false){
   await refreshAll(manual);
-  if(state.view === "detail") await reloadDetail();
 }
 
 setInterval(() => {
@@ -4507,10 +4929,10 @@ setInterval(() => {
   if(document.querySelector(".modal-bg.open")) return;
   const tag = document.activeElement && document.activeElement.tagName;
   if(tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-  if(state.view === "detail" && (state.detailTab === "confirm" || state.detailTab === "artifacts")) return;
+  if(state.view==="detail" && (["confirm","artifacts","findings"].includes(state.detailTab)
+    || document.querySelector(".flow-rail.expanded"))) return;
   if(["orgs","roles","members","settings"].includes(state.view)) return;
   refreshAll(false);
-  if(state.view === "detail") reloadDetail();
 }, 15000);
 
 document.addEventListener("keydown", ev => {
@@ -4525,8 +4947,10 @@ document.addEventListener("keydown", ev => {
   }
 });
 
-window.addEventListener("popstate", () => applyHashRoute(true));
-window.addEventListener("hashchange", () => applyHashRoute(true));
+// pushState does not fire hashchange. Back/forward fires it once per route change.
+window.addEventListener("hashchange", () => {
+  if(!applyHashRoute(true)) switchView(INITIAL_VIEW || "my", true);
+});
 
 document.addEventListener("click", ev => {
   const el = ev.target.closest("[data-act]");
@@ -4538,6 +4962,17 @@ document.addEventListener("click", ev => {
   else if(act === "detail-tab") setDetailTab(el.dataset.tab);
   else if(act === "toggle-err") toggleErrFilter(el.dataset.code);
   else if(act === "edit-project") editProject(el.dataset.key);
+  else if(act === "toggle-art-stage"){
+    const stNum = Number(el.dataset.stage || 0);
+    const grp = el.closest(".stage-grp");
+    const isNowCollapsed = grp ? grp.classList.contains("collapsed") : !!state.artStageCollapsed[stNum];
+    const nextCollapsed = !isNowCollapsed;
+    state.artStageCollapsed[stNum] = nextCollapsed;
+    if(grp) grp.classList.toggle("collapsed", nextCollapsed);
+    el.setAttribute("aria-expanded", nextCollapsed ? "false" : "true");
+    const caret = el.querySelector(".stage-caret");
+    if(caret) caret.textContent = nextCollapsed ? "▸" : "▾";
+  }
   else if(act === "pick-art"){
     const aid = el.dataset.aid || null;
     if(aid && aid !== state.selectedArtifactId){
@@ -4549,19 +4984,25 @@ document.addEventListener("click", ev => {
     renderDetailView();
   }
   else if(act === "pick-art-open"){
-    state.selectedArtifactId = el.dataset.aid || null;
-    state.selectedVersionId = null;
-    state.artifactViewMode = null;
-    state.showArtTechPath = false;
-    state.detailTab = "artifacts";
-    syncHash();
-    renderDetailView();
+    const aid = el.dataset.aid || null;
+    const trackId = state.selectedTrackId;
+    const ensureAndOpen = async () => {
+      if(aid && (!Array.isArray(state.artifactsData) || !state.artifactsData.some(a => a.artifact_id === aid))){
+        if(!await reloadDetail()) return;
+      }
+      if(state.selectedTrackId !== trackId || state.view !== "detail") return;
+      state.selectedArtifactId = aid;
+      state.selectedVersionId = null;
+      state.artifactViewMode = null;
+      state.showArtTechPath = false;
+      setDetailTab("artifacts");
+    };
+    ensureAndOpen();
   }
   else if(act === "dismiss-warns"){
     delete state.lastWarningsByTrack[el.dataset.tid || ""];
     renderDetailView();
   }
-  else if(act === "apply-choice"){ applyGateChoice(Number(el.dataset.idx || 0)); }
   else if(act === "copy-resume"){
     const cmd = el.dataset.cmd || "";
     copyText(cmd).then(ok => toast(ok ? `已复制：${cmd}` : `请手动复制：${cmd}`, ok ? "ok" : ""));
@@ -4578,6 +5019,11 @@ refreshAll(false);
 </html>
 """
 )
+
+
+_APP_HTML = _APP_HTML.replace("</style>", _QUALITY_CSS + (_STATIC_DIR / "detail.css").read_text(encoding="utf-8") + "</style>", 1)
+_APP_HTML = _APP_HTML.replace("/*__DETAIL_SCRIPT__*/", (_STATIC_DIR / "detail.js").read_text(encoding="utf-8"))
+_APP_HTML = _APP_HTML.replace("/*__QUALITY_SCRIPT__*/", (_STATIC_DIR / "quality.js").read_text(encoding="utf-8"))
 
 
 @web_router.get("/", include_in_schema=False)

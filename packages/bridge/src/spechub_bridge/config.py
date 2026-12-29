@@ -22,6 +22,18 @@ class AdapterConfig(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
+class SpecialistPilot(BaseModel):
+    stack_profile: str
+    roles: list[str]
+    repos: list[str]
+    methods: bool = True
+    rules: bool = True
+    preflight: bool = True
+    knowledge: bool = True
+    agents_dir: str = ""
+    environment: str = ""
+
+
 class LocalBridgeConfig(BaseModel):
     server_url: str = "http://127.0.0.1:8765"
     personal_key: str = ""
@@ -29,6 +41,7 @@ class LocalBridgeConfig(BaseModel):
     code_roots: list[str] = Field(default_factory=list)
     knowledge_root: str = ""
     pack_paths: list[str] = Field(default_factory=list)
+    specialist_pilots: list[SpecialistPilot] = Field(default_factory=list)
     default_stack_profile: str = "java-backend"
 
     # Pluggable SPI adapter selections (credentials live safely in 0600 config, NOT global env!)

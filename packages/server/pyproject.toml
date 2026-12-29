@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "SpecHub Team Server (FastAPI + PostgreSQL)"
 requires-python = ">=3.11"
 dependencies = [
+    "spechub-content",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
     "sqlalchemy[asyncio]>=2.0.36",
@@ -22,3 +23,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/spechub_server"]
+
+[tool.uv.sources]
+spechub-content = { workspace = true }

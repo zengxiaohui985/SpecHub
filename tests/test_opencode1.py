@@ -40,6 +40,8 @@ def test_profiles_and_isolation(tmp_path):
             continue
         assert "opencode2" not in prompt and "sessionID" not in prompt and "<background-result>" not in prompt
         assert all(s in prompt for s in ["opencode1", "task_id", "subagent_type", "track_version", "gate_wait"])
+        assert "禁止传 task_id" in prompt and "不要用 question 阻塞网页确认" in prompt
+        assert "workflow_next(track_id)" in prompt and "省略消耗行" in prompt
         assert primary["permission"]["question"] == "allow"
         assert primary["permission"]["task"]["*"] == "allow"
         for key, meta in UNIVERSAL_ROLE_META.items():
@@ -90,6 +92,50 @@ def test_sync_cli_and_backup(tmp_path, monkeypatch):
     obj["mcp"]["spechub"]["timeout"] = 30000
     cfg.write_text(json.dumps(obj))
     assert not opencode1.diagnose(target, "1.19.6")["ok"]
+
+
+def test_doctor_requires_all_v1_agents(tmp_path):
+    opencode1.register(tmp_path)
+    missing = opencode1.diagnose(tmp_path, "1.19.6")
+    assert not missing["ok"] and missing["mcp_config_ok"]
+    assert len(missing["agent_errors"]) == 7
+    compile_opencode_target(target_opencode_dir=tmp_path, stack_profile="demo", pack_paths=[], version=1)
+    assert opencode1.diagnose(tmp_path, "1.19.6")["ok"]
+    agents = tmp_path / "agents"
+    (agents / "spechub-test-analysis.md").unlink()
+    (agents / "spechub.md").write_text("---\nmode: primary\npermissions: []\n---\nbody")
+    (agents / "spechub-design.md").write_text("---\nbroken: [\n---\nbody")
+    invalid = opencode1.diagnose(tmp_path, "1.19.6")
+    assert not invalid["ok"]
+    assert set(invalid["agent_errors"]) == {"spechub-test-analysis", "spechub", "spechub-design"}
+
+
+@pytest.mark.parametrize("host,trust_env", [
+    ("localhost", False), ("127.0.0.1", False), ("[::1]", False),
+    ("team.example.org", True), ("localhost.example.org", True),
+])
+def test_bridge_proxy_policy(host, trust_env, tmp_path, monkeypatch):
+    monkeypatch.setenv("SPECHUB_HOME", str(tmp_path))
+    api = SpecHubBridgeRuntime(LocalBridgeConfig(server_url=f"http://{host}:8765")).api
+    with api._client(5) as client:
+        assert client.trust_env is trust_env
+
+
+def test_doctor_does_not_post_pending_artifacts(monkeypatch, tmp_path):
+    monkeypatch.setenv("SPECHUB_HOME", str(tmp_path))
+    monkeypatch.delenv("SPECHUB_CONFIG", raising=False)
+    calls = []
+
+    def request(self, method, path, **kwargs):
+        calls.append((method, path, kwargs.get("flush_outbox", True)))
+        return {}
+
+    monkeypatch.setattr(cli.ServerApiClient, "request", request)
+    monkeypatch.setattr(sys, "argv", ["spechub", "doctor"])
+    with pytest.raises(SystemExit) as result:
+        cli.main()
+    assert result.value.code == 0
+    assert calls == [("GET", "/api/v1/health", False), ("GET", "/api/v1/me", False)]
 
 
 @pytest.mark.parametrize("name,content", [
@@ -170,3 +216,45 @@ def test_v2_target_blocked_on_v1_path(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2 and not target.exists()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_agent_config_privacy(tmp_path, version):
+    path = tmp_path / "personal.json"
+    compile_opencode_target(target_opencode_dir=tmp_path, stack_profile="demo", pack_paths=[],
+                            version=version, config_path=path)
+    for meta in UNIVERSAL_ROLE_META.values():
+        header, text = _agent(tmp_path, meta["agent_name"])
+        assert "凭据由 Bridge 管理" in text
+        rules = header["permission"] if version == 1 else _v1_permissions(header["permissions"])
+        for key in ("read", "edit", "bash"):
+            for pattern in ("*.spechub/config.json*", "*.spechub/backups/*", f"*{path.resolve().as_posix()}*"):
+                assert rules[key][pattern] == "deny"
+
+
+def test_file_requirement_protects_config(tmp_path, monkeypatch):
+    from spechub_bridge.adapters.requirement_builtin import FileRequirementAdapter
+    from spechub_bridge.local_store import BridgeError
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPECHUB_HOME", str(tmp_path / "hub"))
+    custom = tmp_path / "personal.json"
+    monkeypatch.setenv("SPECHUB_CONFIG", str(custom))
+    dst = tmp_path / "output"
+    adapter = FileRequirementAdapter()
+    for path in (custom, tmp_path / ".spechub/config.json", tmp_path / "hub/config.json",
+                 tmp_path / "hub/backups/old.json", tmp_path / ".spechub/config.json.bak"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("private")
+        with pytest.raises(BridgeError, match="个人配置"):
+            adapter.fetch(source_ref=str(path), inline_content=None, target_dir=dst)
+    link = tmp_path / "notes.md"
+    link.symlink_to(custom)
+    with pytest.raises(BridgeError, match="个人配置"):
+        adapter.fetch(source_ref=str(link), inline_content=None, target_dir=dst)
+    assert not dst.exists()
+    public = tmp_path / "hub/workspaces/config.json"
+    public.parent.mkdir()
+    public.write_text("public")
+    adapter.fetch(source_ref=str(public), inline_content=None, target_dir=dst)
+    assert (dst / "source-config.json").read_text() == "public"

@@ -222,3 +222,31 @@ def resolve_gate_decision(
         return GateTransitionResult(next_stage="DELIVERY_RUNNING")
 
     raise DomainError("INVALID_GATE_TYPE", f"未处理的门禁类型: {gate_type}")
+
+
+def next_action(stage, status, *, active=False, pending=False, gate=None, decision=None,
+                outcome=None, contract_drift=False):
+    """Advice only. Existing transition checks, CAS and human gates remain authoritative."""
+    if status != "active":
+        return {"type": "resolve_block" if status == "blocked" else "stop"}
+    if pending:
+        return {"type": "wait_gate"}
+    if active:
+        return {"type": "wait_run"}
+    if outcome == "need_human":
+        return {"type": "clarify"}
+    if outcome == "failed":
+        return {"type": "inspect_failure"}
+    if stage == "COMMIT_CONFIRMING" and gate == "git_authorize":
+        if decision == "defer":
+            return {"type": "deferred"}
+        if decision == "approve":
+            return {"type": "check_delivery_receipt"}
+    if contract_drift:
+        return {"type": "check_contract"}
+    if stage in STAGE_ALLOWED_DISPATCH_ROLES:
+        return {"type": "dispatch", "role": STAGE_ALLOWED_DISPATCH_ROLES[stage][0]}
+    for name, required in GATE_REQUIRED_STAGE.items():
+        if stage == required:
+            return {"type": "request_gate", "gate_type": name}
+    return {"type": "inspect"}

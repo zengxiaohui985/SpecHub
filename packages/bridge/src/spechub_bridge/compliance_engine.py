@@ -13,16 +13,24 @@ from pathlib import Path
 from typing import Any
 import yaml
 
+from spechub_content.compiler import merge_three_tier_profile, _deep_merge_profile
 from spechub_bridge.adapters.base import LinterRulePlugin, load_external_plugin_dirs
 from spechub_bridge.diff_filter import DiffScope, parse_unified_diff_hunks
 from spechub_bridge.executors.git_exec import build_review_snapshot, resolve_repo_path
 from spechub_bridge.local_store import BridgeError
 
 
+def _matches(path, pattern):
+    return fnmatch.fnmatchcase(path, pattern) or (
+        pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:]))
+
+
 class PackManager:
     """Loads pluggable Stack / Company Packs (`profile.yaml` + `skills/*/spec_index.yaml` + `linter_rules/*.py`)."""
 
-    def __init__(self, pack_paths: list[str]) -> None:
+    def __init__(self, pack_paths: list[str], personal=None, projects=None) -> None:
+        self.personal = personal
+        self.projects = projects or {}
         self.pack_dirs = [Path(p).expanduser().resolve() for p in pack_paths if p.strip()]
         self._loaded_plugins = False
 
@@ -33,15 +41,110 @@ class PackManager:
         load_external_plugin_dirs(rule_dirs)
         self._loaded_plugins = True
 
+    def bind(self, repos, roots):
+        projects = {}
+        for name in repos:
+            if not name or "/" in name or "\\" in name or name in (".", ".."):
+                raise BridgeError("REPO_OUTSIDE_ROOT", "请指定已授权的工程名称。")
+            root = resolve_repo_path(name, roots)[0].resolve()
+            if not any(root.is_relative_to(Path(p).expanduser().resolve()) for p in roots):
+                raise BridgeError("REPO_OUTSIDE_ROOT", "工程目录超出已配置根目录。")
+            projects[name] = root
+        return PackManager([str(d) for d in self.pack_dirs], self.personal, projects)
+
+    def profiles(self, stack):
+        return {name: merge_three_tier_profile(
+            stack_profile=stack, pack_paths=[str(d) for d in self.pack_dirs],
+            project_dir=root, personal_override=self.personal)
+            for name, root in (self.projects or {"@default": None}).items()}
+
     def load_profile(self, stack_profile: str) -> dict[str, Any]:
-        for d in self.pack_dirs:
-            pf = d / "profile.yaml"
-            if pf.exists():
-                raw = yaml.safe_load(pf.read_text(encoding="utf-8")) or {}
-                profiles = raw.get("profiles") or {}
-                if stack_profile in profiles:
-                    return profiles[stack_profile]
-        return {}
+        merged = {}
+        for prof in self.profiles(stack_profile).values():
+            if merged and prof.get("linter") != merged.get("linter"):
+                raise BridgeError("PROFILE_CONFLICT", "绑定仓库指定了不同扫描器，请统一配置后再派发。")
+            merged = _deep_merge_profile(merged, prof)
+        return merged if merged.get("roles") or merged.get("linter") else {}
+
+    def manifest(self, stack, role, agents_dir=""):
+        """No source/config text in the persisted manifest. Include complete references in the digest."""
+        from spechub_content.case_suite import digest
+        from spechub_content.specialists import DUTIES
+        profiles = self.profiles(stack)
+        profile = self.load_profile(stack)
+        cfg = profile.get("roles", {}).get(role)
+        if cfg is None:
+            raise BridgeError("PROFILE_MISSING", f"缺少 {stack}/{role} 配置，请检查绑定工程和规范包。")
+        required = cfg.get("required", [])
+        for p in profiles.values():
+            if set(p.get("roles", {}).get(role, {}).get("required", [])) & set(cfg.get("deny", [])):
+                raise BridgeError("PROFILE_CONFLICT", "必读包与其他工程的禁用包冲突。")
+        skills, fingerprints, definitions = {}, {}, {}
+        triggered = [n for t in cfg.get("triggers", []) for n in t.get("require", []) if n not in cfg.get("deny", [])]
+        for name in dict.fromkeys(required + cfg.get("optional", []) + triggered):
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".", ".."):
+                raise BridgeError("PACK_INVALID", "规范包名称非法。")
+            for d in self.pack_dirs:
+                folder = (d / "skills" if (d / "skills").is_dir() else d) / name
+                md = folder / "SKILL.md"
+                if not md.is_file():
+                    continue
+                raw = md.read_text(encoding="utf-8")
+                header = (yaml.safe_load(raw[4:].split("\n---", 1)[0]) or {}) if raw.startswith("---\n") else {}
+                native = header.get("name")
+                if not isinstance(native, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", native):
+                    raise BridgeError("SKILL_NAME_MISSING", f"{name} 缺少原生 Skill 名称。")
+                index = folder / "spec_index.yaml"
+                refs = {"SKILL.md"}
+                if index.is_file():
+                    refs.add("spec_index.yaml")
+                    obj = yaml.safe_load(index.read_text(encoding="utf-8")) or {}
+                    if not isinstance(obj, dict) or obj.get("pack", name) != name:
+                        raise BridgeError("PACK_INVALID", f"{name} 索引与包名不一致。")
+                    for group in [{"rules": obj.get("baseline_rules", [])}, *obj.get("triggers", [])]:
+                        if group.get("match_diff_regex"):
+                            try:
+                                re.compile(group["match_diff_regex"])
+                            except re.error as exc:
+                                raise BridgeError("PACK_INVALID", f"{name} 触发规则格式错误。") from exc
+                        refs.update(group.get("inject_files", []))
+                        for rule in group.get("rules", []):
+                            if rule.get("file"):
+                                refs.add(rule["file"])
+                            code = rule["rule_code"]
+                            identity = digest([rule, group.get("inject_files", [])])
+                            if definitions.setdefault(code, identity) != identity:
+                                raise BridgeError("RULE_CONFLICT", f"规范 {code} 在多个位置定义不一致。")
+                elif name in cfg.get("indexed", []):
+                    raise BridgeError("PACK_INDEX_MISSING", f"{name} 缺少必需的规则索引。")
+                parts = {}
+                for ref in sorted(refs):
+                    fp = (folder / ref).resolve()
+                    if not fp.is_relative_to(folder.resolve()) or not fp.is_file():
+                        raise BridgeError("PACK_REFERENCE_MISSING", f"{name} 缺少规范引用，请重新安装。")
+                    parts[ref] = hashlib.sha256(fp.read_bytes()).hexdigest()
+                if fingerprints.setdefault(name, digest(parts)) != digest(parts):
+                    raise BridgeError("RULE_CONFLICT", f"同名规范包 {name} 内容不一致。")
+                if any(n != name and row["native"] == native for n, row in skills.items()):
+                    raise BridgeError("SKILL_NAME_CONFLICT", f"{name} 存在重复的原生 Skill 名称。")
+                if agents_dir and name in required:
+                    installed = Path(agents_dir).expanduser().parent / "skills" / name
+                    if any(not (installed / f).is_file() or hashlib.sha256((installed / f).read_bytes()).hexdigest() != sha
+                           for f, sha in parts.items()):
+                        raise BridgeError("SKILL_OUTDATED", f"请重新同步 {name} 及其索引和引用。")
+                skills[name] = dict(native=native, indexed=index.is_file(), required=name in required)
+            if name in required and name not in skills:
+                raise BridgeError("PACK_MISSING", f"缺少 {role} 必读包 {name}，请安装并同步角色。")
+        if agents_dir:
+            file = Path(agents_dir).expanduser() / f"spechub-{role}.md"
+            body = file.read_text(encoding="utf-8") if file.is_file() else ""
+            expected = digest([stack, role, cfg, profile["compile_policy"]])
+            if (f"spec-policy:{expected}" not in body or DUTIES[role] not in body or f"Profile: `{stack}`" not in body
+                    or any(skills[name]["native"] not in body for name in required)
+                    or f"**：`{profile['compile_policy']}`" not in body):
+                raise BridgeError("ROLE_OUTDATED", f"请按当前绑定工程重新同步 {role} 角色和规范。")
+        return dict(profiles={n: digest(p) for n, p in profiles.items()}, skills=skills,
+                    content_sha256=digest([role, 1, DUTIES[role], profiles, fingerprints]))
 
     def load_spec_indices(self, pack_names: list[str] | None = None) -> list[tuple[Path, dict[str, Any]]]:
         indices: list[tuple[Path, dict[str, Any]]] = []
@@ -56,6 +159,28 @@ class PackManager:
                         continue
                     indices.append((idx_file.parent, data))
         return indices
+
+    def select_snapshot(self, stack, role, snapshot, files=(), tags=()):
+        """Evaluate a repo's triggers only on its own diff, then union by rule id."""
+        from spechub_bridge.executors.test_report_exec import collect_snapshot_local_texts, classify_snapshot_risk_signals
+        by_code = {}
+        parts = (snapshot or {}).get("snapshots", [])
+        groups = [(self, parts)]
+        if len(self.projects) > 1:
+            groups = [(PackManager([str(d) for d in self.pack_dirs], self.personal, {name: path}),
+                       [r for r in parts if r["repo"] == name]) for name, path in self.projects.items()]
+        for manager, rows in groups:
+            local = {"snapshots": rows}
+            paths = list(files or []) + [f for r in rows for f in r.get("changed_files", [])]
+            signals = classify_snapshot_risk_signals(local)
+            rules = manager.select_rules_for_context(stack_profile=stack, role=role, changed_files=paths,
+                diff_text=collect_snapshot_local_texts(local)[0],
+                extra_tags=[*(tags or []), *signals.get("risk_tags", [])])
+            for rule in rules:
+                code = rule["rule_code"]
+                if by_code.setdefault(code, rule) != rule:
+                    raise BridgeError("RULE_CONFLICT", f"工程间规则 {code} 正文不一致。")
+        return list(by_code.values())
 
     def select_rules_for_context(
         self,
@@ -76,7 +201,7 @@ class PackManager:
         # Dynamic file triggers in profile.yaml (e.g. `**/*.sql` -> require `database-standards`)
         for trig in role_cfg.get("triggers") or []:
             patterns = trig.get("when_files") or []
-            if any(fnmatch.fnmatch(f, pat) or f.endswith(pat.lstrip("*")) for f in files for pat in patterns):
+            if any(_matches(f, pat) for f in files for pat in patterns):
                 for p in trig.get("require") or []:
                     if p not in required_packs:
                         required_packs.append(p)
@@ -88,6 +213,11 @@ class PackManager:
         if not active_packs:
             return []
         indices = self.load_spec_indices(active_packs)
+        if self.projects:
+            for name in set(required_packs) - denied_packs:
+                if not any(((d / "skills" if (d / "skills").is_dir() else d) / name / "SKILL.md").is_file()
+                           for d in self.pack_dirs):
+                    raise BridgeError("PACK_MISSING", f"缺少本轮触发的必读包 {name}。")
 
         selected: list[dict[str, Any]] = []
         seen_codes: set[str] = set()
@@ -110,7 +240,7 @@ class PackManager:
             for trig in idx_data.get("triggers") or []:
                 matched = False
                 for pat in trig.get("match_files") or []:
-                    if any(fnmatch.fnmatch(f, pat) or f.endswith(pat.lstrip("*")) for f in files):
+                    if any(_matches(f, pat) for f in files):
                         matched = True
                         break
                 if not matched and diff_text and trig.get("match_diff_regex"):
@@ -204,6 +334,7 @@ class PackManager:
         all_findings: list[dict[str, Any]] = []
         all_changed_files: list[str] = []
         combined_diff = ""
+        snap = None
         scanned_hunks = 0
         scanned_added_lines = 0
         code_tree_sha: dict[str, Any] | None = None
@@ -256,15 +387,13 @@ class PackManager:
                     )
                     all_findings.append({**f, "file_path": f"02-design/{f['file_path']}", "finding_fingerprint": fp})
 
-        triggered = [
-            r["rule_code"]
-            for r in self.select_rules_for_context(
-                stack_profile=stack_profile,
-                role=run_context.get("role", "development"),
-                changed_files=all_changed_files,
-                diff_text=combined_diff,
-            )
-        ]
+        if self.projects:
+            design_files = [f for f in all_changed_files if f.startswith("02-design/")]
+            applicable = self.select_snapshot(stack_profile, run_context.get("role", "development"), snap, design_files)
+        else:
+            applicable = self.select_rules_for_context(stack_profile=stack_profile,
+                role=run_context.get("role", "development"), changed_files=all_changed_files, diff_text=combined_diff)
+        triggered = [r["rule_code"] for r in applicable]
         # Deduplicate by fingerprint
         dedup = {item["finding_fingerprint"]: item for item in all_findings}
         cleaned = [{k: v for k, v in val.items() if k != "anchor"} for val in dedup.values()]
@@ -292,6 +421,8 @@ def enforce_spec_admission_gate(
     if run_ctx.get("spec_acknowledged"):
         return
     expected_bundle = run_ctx.get("spec_bundle_id") or ""
+    if (run_ctx.get("specialist") or {}).get("rules"):
+        raise BridgeError("SPEC_NOT_LOADED", "请先调用本轮 spec_get_rules，不能用包名摘要代替正文。", retryable=True)
     if ack_spec_bundle_id and ack_spec_bundle_id == expected_bundle:
         rules = pack_mgr.select_rules_for_context(
             stack_profile=run_ctx.get("stack_profile", "java-backend"),

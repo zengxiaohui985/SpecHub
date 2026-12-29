@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from spechub_bridge.executors.git_process import run_git
 from spechub_bridge.local_store import BridgeError
 
 _FORBIDDEN_TOP_DIRS = {"templates", "standards", ".git"}
@@ -13,16 +13,8 @@ _FORBIDDEN_TOP_DIRS = {"templates", "standards", ".git"}
 
 def _kb_short_commit(kb_root: Path) -> str | None:
     try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(kb_root),
-            capture_output=True,
-            text=True,
-            timeout=3.0,
-            check=False,
-        )
-        return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
-    except (OSError, subprocess.SubprocessError):
+        return run_git(kb_root, ["rev-parse", "--short", "HEAD"], timeout=3.0).strip() or None
+    except BridgeError:
         return None
 
 

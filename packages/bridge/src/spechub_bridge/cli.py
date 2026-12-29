@@ -26,6 +26,10 @@ from spechub_bridge.config import (
     load_local_config,
     save_local_config,
 )
+from spechub_bridge.local_store import BridgeError, LocalBridgeStore
+from spechub_bridge.executors.git_exec import resolve_repo_path
+from spechub_bridge.remote_client import ServerApiClient
+from spechub_bridge.repo_locks import reconcile, release_confirmed
 from spechub_bridge.server import SpecHubBridgeRuntime, create_mcp_server
 from spechub_content.compiler import compile_codex_target, compile_opencode_target
 
@@ -61,7 +65,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_sync(args: argparse.Namespace) -> int:
     cfg = load_local_config()
     stack_prof = args.stack_profile or cfg.default_stack_profile
-    proj_dir = Path(args.project_dir).expanduser().resolve() if args.project_dir else Path.cwd()
+    proj_dir = Path(args.project_dir).expanduser().resolve() if args.project_dir else None
     results: list[dict[str, Any]] = []
 
     if args.client in ("opencode1", "opencode", "both"):
@@ -91,6 +95,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                     return 2
         res_oc = compile_opencode_target(
             target_opencode_dir=oc_dir,
+            config_path=config_file_path(),
             version=1 if v1 else 2,
             stack_profile=stack_prof,
             pack_paths=cfg.pack_paths,
@@ -135,6 +140,34 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pilot_preview(args: argparse.Namespace) -> int:
+    from spechub_bridge.pilot_preview import preview
+    from yaml import YAMLError
+
+    try:
+        project = Path(args.project_dir).expanduser().resolve(strict=True) if args.project_dir else None
+        if project and not project.is_dir():
+            raise ValueError("project-dir")
+        report = preview(load_local_config(), version=1 if args.client == "opencode1" else 2,
+                         stack=args.stack_profile, project=project,
+                         installed=Path(args.compare_dir).expanduser() if args.compare_dir else None)
+        if args.output:
+            with Path(args.output).expanduser().open("x", encoding="utf-8") as out:
+                out.write(report)
+        else:
+            print(report, end="")
+    except BridgeError as exc:
+        print(f"{exc.code} {exc.message}", file=sys.stderr)
+        return 2
+    except FileExistsError:
+        print("目标已存在，请使用新的预览文件名。", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, TypeError, KeyError, YAMLError) as exc:
+        print(f"预览失败（{type(exc).__name__}），请核对工程、规范包和输出路径。", file=sys.stderr)
+        return 2
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = load_local_config()
     rt = SpecHubBridgeRuntime(cfg)
@@ -147,7 +180,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     checks: dict[str, Any] = {
         "config_path": str(config_file_path()),
         "mcp_tool_count": len(tool_names),
-        "mcp_tools_expected_25": len(tool_names) == 25,
+        "mcp_tools_expected_27": len(tool_names) == 27,
         "registered_spi_plugins": {
             "requirement_sources": RequirementSourceAdapter.registered_names(),
             "api_platforms": ApiPlatformAdapter.registered_names(),
@@ -166,13 +199,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     # Check server connectivity
     try:
-        health = rt.api.request("GET", "/api/v1/health", timeout=5.0)
-        me = rt.api.request("GET", "/api/v1/me", timeout=5.0)
+        health = rt.api.request("GET", "/api/v1/health", timeout=5.0, flush_outbox=False)
+        me = rt.api.request("GET", "/api/v1/me", timeout=5.0, flush_outbox=False)
         checks["server"] = {"reachable": True, "url": cfg.server_url, "health": health, "user": me}
     except Exception as exc:  # noqa: BLE001
         checks["server"] = {"reachable": False, "url": cfg.server_url, "error": str(exc)}
 
-    ok = checks["mcp_tools_expected_25"] and checks["server"]["reachable"]
+    ok = checks["mcp_tools_expected_27"] and checks["server"]["reachable"]
+    if getattr(args, "repo", None):
+        try:
+            path, _ = resolve_repo_path(args.repo, cfg.code_roots)
+            checks["repo"] = {"name": args.repo, "path": str(path)}
+        except BridgeError as exc:
+            checks["repo"] = {"name": args.repo, "error": exc.code, "message": exc.message, **exc.details}
+            ok = False
     if args.client == "opencode1":
         checks["opencode1"] = opencode1.diagnose(opencode1.config_dir(args.opencode_dir), opencode1.detect_version())
         ok = ok and checks["opencode1"]["ok"]
@@ -212,9 +252,51 @@ def cmd_test_adapter(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_locks(args: argparse.Namespace) -> int:
+    cfg = load_local_config()
+    store = LocalBridgeStore(cfg.local_db_path)
+    api = ServerApiClient(cfg, store)
+    if not args.release and args.stash:
+        print("--stash 须与 --release TRACK_ID 一起使用。", file=sys.stderr)
+        return 2
+    check = reconcile(store, api, release=False, track_ids={args.release} if args.release else None)
+    print(json.dumps({"server": api.base_url, "owners": check}, ensure_ascii=False, indent=2))
+    if not args.release:
+        return 0
+    if not check:
+        print("本机没有该任务持有的锁。", file=sys.stderr)
+        return 1
+    item = check[0]
+    if item["state"] not in ("missing", "verify_writer_stopped", "deferred", "completed", "cancelled"):
+        print("无法核实、仍在执行或未结束的任务不能人工解锁。", file=sys.stderr)
+        return 1
+    if not sys.stdin.isatty():
+        print("必须在交互式终端由开发者确认。", file=sys.stderr)
+        return 1
+    print("请核实服务地址、原任务、分支和全部工作目录，确认旧执行已停止。", file=sys.stderr)
+    if args.stash:
+        print("将暂存该任务全部仓库的改动，包含未跟踪文件。请保留输出的 stash 提交号。", file=sys.stderr)
+    phrase = ("STASH " if args.stash else "RELEASE ") + item["story_key"]
+    try:
+        if input(f"确认请输入 {phrase} ，其他输入退出 ").strip() != phrase:
+            return 1
+        count = release_confirmed(store, api, item, stash=args.stash,
+                                  notify=lambda msg: print(msg, file=sys.stderr, flush=True))
+    except (BridgeError, EOFError, KeyboardInterrupt) as exc:
+        print(str(exc) or "已取消", file=sys.stderr)
+        return 1
+    print(f"已释放 {count} 个本机目录锁。")
+    return 0
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="spechub", description="SpecHub CLI (init / sync / doctor / test-adapter)")
+    parser = argparse.ArgumentParser(prog="spechub", description="SpecHub CLI (init / sync / doctor / locks / test-adapter)")
     sub = parser.add_subparsers(dest="subcmd", required=True)
+
+    locks = sub.add_parser("locks", help="核实本机工程锁，默认仅读取")
+    locks.add_argument("--release", metavar="TRACK_ID", help="人工核实后释放指定 Track 的本机锁")
+    locks.add_argument("--stash", action="store_true", help="仅暂缓提交时，先按仓库执行 git stash push -u")
+    locks.set_defaults(func=cmd_locks)
 
     p_init = sub.add_parser("init", help="Initialize or update ~/.spechub/config.json (0600)")
     p_init.add_argument("--server-url")
@@ -237,9 +319,18 @@ def main() -> None:
     p_sync.add_argument("--skip-mcp-register", action="store_true")
     p_sync.set_defaults(func=cmd_sync)
 
-    p_doc = sub.add_parser("doctor", help="Run 30-second health check across Server, PG, 23 MCP tools & SPI plugins")
+    pilot = sub.add_parser("pilot-preview", help="在临时目录核验新版角色，可只读比较已安装目录")
+    pilot.add_argument("--client", choices=["opencode1", "opencode"], default="opencode1")
+    pilot.add_argument("--stack-profile")
+    pilot.add_argument("--project-dir")
+    pilot.add_argument("--compare-dir", help="现有 OpenCode 配置目录，只读")
+    pilot.add_argument("--output", help="新建 Markdown 文件，默认输出到终端")
+    pilot.set_defaults(func=cmd_pilot_preview)
+
+    p_doc = sub.add_parser("doctor", help="Run 30-second health check across Server, PG, 27 MCP tools & SPI plugins")
     p_doc.add_argument("--client", choices=["opencode1"])
     p_doc.add_argument("--opencode-dir")
+    p_doc.add_argument("--repo", help="Check local repository discovery by directory name without switching branches")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_test = sub.add_parser("test-adapter", help="Verify custom SPI adapter registration and interface")

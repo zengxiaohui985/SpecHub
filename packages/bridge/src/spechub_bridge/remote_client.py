@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ipaddress import ip_address
 from typing import Any
 import httpx
 
@@ -18,6 +19,15 @@ class ServerApiClient:
     def base_url(self) -> str:
         return self.cfg.server_url.rstrip("/")
 
+    def _client(self, timeout: float) -> httpx.Client:
+        # Local Bridge traffic must stay on the machine even with a global proxy.
+        host = httpx.URL(self.base_url).host
+        try:
+            local = ip_address(host).is_loopback
+        except ValueError:
+            local = host.rstrip(".").lower() == "localhost"
+        return httpx.Client(timeout=timeout, trust_env=not local)
+
     def _headers(self) -> dict[str, str]:
         h = {"Content-Type": "application/json"}
         if self.cfg.personal_key.strip():
@@ -33,10 +43,11 @@ class ServerApiClient:
         params: dict[str, Any] | None = None,
         timeout: float = 25.0,
         is_write: bool = False,
+        flush_outbox: bool = True,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         try:
-            with httpx.Client(timeout=timeout) as client:
+            with self._client(timeout) as client:
                 resp = client.request(method, url, headers=self._headers(), json=json_body, params=params)
         except httpx.HTTPError as exc:
             hint = "写操作结果未知，严禁盲目自动重试，请先调用 task_inspect 核对服务端真实状态！" if is_write else "请检查服务端是否已启动。"
@@ -58,16 +69,18 @@ class ServerApiClient:
             raise BridgeError(code, msg, details=details, retryable=(resp.status_code == 409))
 
         # Best-effort drain offline artifact outbox whenever server is reachable
-        self.flush_outbox_best_effort()
+        if flush_outbox:
+            self.flush_outbox_best_effort()
         return body["data"]
 
     def flush_outbox_best_effort(self) -> int:
-        pending = self.store.drain_outbox()
         flushed = 0
-        if not pending:
-            return 0
         try:
-            with httpx.Client(timeout=10.0) as client:
+            # A local outbox failure cannot invalidate an acknowledged server write.
+            pending = self.store.drain_outbox()
+            if not pending:
+                return 0
+            with self._client(10.0) as client:
                 for item_id, story_id, payload in pending:
                     r = client.post(
                         f"{self.base_url}/api/v1/stories/{story_id}/artifacts",
@@ -77,6 +90,10 @@ class ServerApiClient:
                     if r.status_code < 400 and r.json().get("ok"):
                         self.store.delete_outbox_item(item_id)
                         flushed += 1
+                    elif r.status_code in (400, 409) and str(r.json().get("code", "")).startswith("RECEIPT_"):
+                        # Retain rejected evidence for inspection, but a completed
+                        # Run can never accept its stale receipt on a later flush.
+                        continue
                     else:
                         break
         except Exception:  # noqa: BLE001
@@ -96,7 +113,7 @@ class ServerApiClient:
         summary: dict[str, Any] | None = None,
     ) -> None:
         try:
-            with httpx.Client(timeout=3.0) as client:
+            with self._client(3.0) as client:
                 client.post(
                     f"{self.base_url}/api/v1/audit/tool-calls",
                     headers=self._headers(),

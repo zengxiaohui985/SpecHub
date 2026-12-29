@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
+from spechub_content.case_suite import expand, merge_round
 from spechub_bridge.executors.git_exec import resolve_repo_path
 from spechub_bridge.local_store import BridgeError
 
@@ -37,12 +38,16 @@ _HIGH_RISK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("file_handling", re.compile(r"MultipartFile|FileInputStream|FileOutputStream|Files\.(read|write|copy)|upload|download", re.I)),
     ("third_party_call", re.compile(r"RestTemplate|WebClient|FeignClient|HttpClient|OkHttp|httpx\.|requests\.|axios\.|fetch\(", re.I)),
     ("persistence_write", re.compile(r"@Transactional|\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b|\.(save|insert|update|delete)\w*\(", re.I)),
-    ("sensitive_data", re.compile(r"\b(password|passwd|idCard|id_card|bankCard|secret|privateKey|accessToken|mobile|phone)\b", re.I)),
-    ("state_transition", re.compile(r"\b(status|state|stage|workflow|approve|reject|withdraw|cancel)\b", re.I)),
-    ("core_submit", re.compile(r"\b(submit|apply|dispatch|commit|order|pay|refund|born|subsidy)\b", re.I)),
+    ("sensitive_data", re.compile(r"(?:^|[^a-zA-Z])(password|passwd|idCard|id_card|bankCard|secret|privateKey|accessToken|mobile|phone)(?=[A-Z0-9_(\s.,;:=\"']|$)|[a-z](Password|Passwd|IdCard|BankCard|Secret|PrivateKey|AccessToken|Mobile|Phone)(?=[A-Z0-9_(\s.,;:=\"']|$)")),
+    ("state_transition", re.compile(r"(?:^|[^a-zA-Z])(status|state|stage|workflow|approve|reject|withdraw|cancel)(?=[A-Z0-9_(\s.,;:=\"']|$)|[a-z](Status|State|Stage|Workflow|Approve|Reject|Withdraw|Cancel)(?=[A-Z0-9_(\s.,;:=\"']|$)")),
+    # CamelCase-safe core business & submit keywords (matches `submitMotherOrder` & `BornMotherServiceImpl`, avoids `border`)
+    ("core_submit", re.compile(r"(?:^|[^a-zA-Z])(submit|apply|dispatch|commit|order|pay|refund|born|subsidy)(?=[A-Z0-9_(\s.,;:=\"'/-]|$)|[a-z](Submit|Apply|Dispatch|Commit|Order|Pay|Refund|Born|Subsidy)(?=[A-Z0-9_(\s.,;:=\"'/-]|$)")),
 ]
 
-_INTERACTIVE_STYLE_RE = re.compile(r"\b(display\s*:\s*none|visibility\s*:|pointer-events\s*:|z-index\s*:|opacity\s*:\s*0|disabled)\b", re.I)
+_INTERACTIVE_STYLE_RE = re.compile(
+    r"(display\s*:\s*none|visibility\s*:|pointer-events\s*:|z-index\s*:|opacity\s*:\s*0(?:\.0+)?\b|disabled\b)",
+    re.I,
+)
 _LINE_RANGE_RE = re.compile(r"^(\d+)(?:-(\d+))?$")
 
 
@@ -58,8 +63,118 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def collect_snapshot_local_texts(snapshot: dict[str, Any] | None) -> tuple[str, list[str]]:
+    """Combine local diff texts and untracked new text file bodies (never uploaded to server)."""
+    if not isinstance(snapshot, dict):
+        return "", []
+    chunks: list[str] = []
+    unreadable: list[str] = []
+    for rs in snapshot.get("snapshots") or []:
+        if not isinstance(rs, dict):
+            continue
+        d_txt = str(rs.get("diff_text") or rs.get("diff") or "")
+        if d_txt:
+            chunks.append(d_txt)
+        ut = rs.get("untracked_texts")
+        if isinstance(ut, dict):
+            for fname, body in sorted(ut.items()):
+                if body:
+                    chunks.append(f"/* untracked:{fname} */\n{body}")
+        for uf in rs.get("unreadable_untracked_files") or []:
+            unreadable.append(f"{rs.get('repo') or ''}/{uf}".lstrip("/"))
+    return "\n".join(chunks), unreadable
+
+
+_C_LINE_COMMENT_EXTS = frozenset(
+    {".java", ".kt", ".go", ".rs", ".js", ".jsx", ".ts", ".tsx", ".c", ".cpp", ".h", ".scss", ".sass", ".less", ".styl"}
+)
+_BLOCK_COMMENT_EXTS = _C_LINE_COMMENT_EXTS | {".css", ".sql"}
+_HASH_COMMENT_EXTS = frozenset({".py", ".sh", ".bash", ".zsh", ".yml", ".yaml", ".toml", ".properties", ".ini", ".cfg"})
+_HTML_COMMENT_EXTS = frozenset({".vue", ".html", ".htm", ".xml", ".svg", ".md", ".markdown"})
+_INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
+_INLINE_HTML_COMMENT_RE = re.compile(r"<!--.*?-->")
+
+
+def _file_ext(path: str) -> str:
+    p = path.strip().lower()
+    idx = p.rfind(".")
+    return p[idx:] if idx >= 0 else ""
+
+
+def _is_pure_comment_line_for_ext(line: str, ext: str, *, in_block_comment: bool = False) -> bool:
+    """Strictly verify whether a single line is 100% comment for `ext`.
+
+    Without enclosing full-file block-comment context (`in_block_comment=True`),
+    lines starting with `*` (e.g. `* 0.75;`) or unclosed openers are NEVER treated as comments.
+    Lines with code after `-->` or `*/` (e.g. `<!-- submit --> <button @click="submit">`) return False.
+    """
+    if in_block_comment:
+        return True
+    s = line.strip()
+    if not s:
+        return True
+    if ext in _C_LINE_COMMENT_EXTS and s.startswith("//"):
+        return True
+    if ext in _HASH_COMMENT_EXTS and s.startswith("#"):
+        return True
+    if ext == ".sql" and s.startswith("--"):
+        return True
+    if ext in _HTML_COMMENT_EXTS and "<!--" in s:
+        stripped = _INLINE_HTML_COMMENT_RE.sub("", s).strip()
+        if not stripped:
+            return True
+        return False
+    if ext in _BLOCK_COMMENT_EXTS and "/*" in s:
+        stripped = _INLINE_BLOCK_COMMENT_RE.sub("", s).strip()
+        if not stripped:
+            return True
+        return False
+    return False
+
+
+def _untracked_file_lines_are_pure_comments(body: str, ext: str) -> bool:
+    """Linear state-machine check for complete untracked text files (supports multi-line block comments)."""
+    in_block: str | None = None  # "/*" | "<!--" | None
+    for raw_ln in body.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        if in_block == "/*":
+            end_i = s.find("*/")
+            if end_i < 0:
+                continue
+            rest = s[end_i + 2 :].strip()
+            in_block = None
+            if rest and not _is_pure_comment_line_for_ext(rest, ext):
+                return False
+            continue
+        if in_block == "<!--":
+            end_i = s.find("-->")
+            if end_i < 0:
+                continue
+            rest = s[end_i + 3 :].strip()
+            in_block = None
+            if rest and not _is_pure_comment_line_for_ext(rest, ext):
+                return False
+            continue
+        if ext in _BLOCK_COMMENT_EXTS and s.startswith("/*") and "*/" not in s:
+            in_block = "/*"
+            continue
+        if ext in _HTML_COMMENT_EXTS and s.startswith("<!--") and "-->" not in s:
+            in_block = "<!--"
+            continue
+        if not _is_pure_comment_line_for_ext(s, ext):
+            return False
+    return in_block is None
+
+
 def classify_snapshot_risk_signals(snapshot: dict[str, Any] | None) -> dict[str, Any]:
-    """Classify local git review snapshot into structured risk signals without exposing raw diffs."""
+    """Classify local git review snapshot into structured risk signals without exposing raw diffs.
+
+    Inspects BOTH added (`+`) and removed (`-`) diff lines, hunk headers (`@@ ... @@ ctx`),
+    changed file paths, and local untracked text file bodies so behavioral removals,
+    camelCase methods, interactive CSS toggles, and brand-new files are never mis-skipped.
+    """
     if not isinstance(snapshot, dict):
         return {"classified": False, "snapshot_empty": True, "unknown_executable": False, "risk_tags": []}
 
@@ -68,22 +183,57 @@ def classify_snapshot_risk_signals(snapshot: dict[str, Any] | None) -> dict[str,
         return {"classified": True, "snapshot_empty": True, "unknown_executable": False, "risk_tags": []}
 
     all_files: list[str] = []
-    added_lines: list[str] = []
+    changed_lines: list[tuple[str, str]] = []  # (ext, line_text)
+    context_headers: list[str] = []
+    untracked_items: list[tuple[str, str]] = []  # (ext, full_body)
+    unreadable_files: list[str] = []
+
     for rs in snaps:
         if not isinstance(rs, dict):
             continue
-        files = rs.get("changed_files") or []
-        all_files.extend(str(f) for f in files if f)
+        files = [str(f) for f in (rs.get("changed_files") or []) if f]
+        all_files.extend(files)
+        default_ext = _file_ext(files[0]) if len(files) == 1 else ""
+        cur_ext = default_ext
         diff_txt = str(rs.get("diff_text") or rs.get("diff") or "")
         for line in diff_txt.splitlines():
-            if line.startswith("+") and not line.startswith("+++"):
-                added_lines.append(line[1:])
+            if line.startswith("diff --git "):
+                parts = line.split()
+                if len(parts) >= 4:
+                    b_path = parts[3]
+                    if b_path.startswith("b/"):
+                        b_path = b_path[2:]
+                    cur_ext = _file_ext(b_path)
+            elif line.startswith("+++ "):
+                b_path = line[4:].strip()
+                if b_path and b_path != "/dev/null":
+                    if b_path.startswith("b/"):
+                        b_path = b_path[2:]
+                    cur_ext = _file_ext(b_path)
+            elif line.startswith("@@"):
+                parts = line.split("@@")
+                if len(parts) >= 3 and parts[2].strip():
+                    context_headers.append(parts[2].strip())
+            elif (line.startswith("+") and not line.startswith("+++")) or (
+                line.startswith("-") and not line.startswith("---")
+            ):
+                changed_lines.append((cur_ext or default_ext, line[1:]))
+        ut = rs.get("untracked_texts")
+        if isinstance(ut, dict):
+            for fname, body in ut.items():
+                if body:
+                    untracked_items.append((_file_ext(str(fname)), str(body)))
+        for uf in rs.get("unreadable_untracked_files") or []:
+            unreadable_files.append(f"{rs.get('repo') or ''}/{uf}".lstrip("/"))
 
     if not all_files:
         return {"classified": True, "snapshot_empty": True, "unknown_executable": False, "risk_tags": []}
 
     risk_tags: set[str] = set()
-    unknown_exec = False
+    unknown_exec = bool(unreadable_files)
+    if unknown_exec:
+        risk_tags.add("unknown_executable")
+
     only_docs = True
     only_styles = True
     has_interactive_style = False
@@ -124,26 +274,30 @@ def classify_snapshot_risk_signals(snapshot: dict[str, Any] | None) -> dict[str,
             unknown_exec = True
             risk_tags.add("unknown_executable")
 
-    joined_added = "\n".join(added_lines)
+    changed_texts = [ln for _, ln in changed_lines]
+    untracked_bodies = [body for _, body in untracked_items]
+    analysis_corpus = "\n".join([*changed_texts, *context_headers, *untracked_bodies, *all_files])
 
-    if only_docs:
+    if only_docs and not unknown_exec:
         risk_tags.add("docs_only")
-    elif only_styles:
-        if _INTERACTIVE_STYLE_RE.search(joined_added):
+    elif only_styles and not unknown_exec:
+        style_corpus = "\n".join([*changed_texts, *untracked_bodies])
+        if _INTERACTIVE_STYLE_RE.search(style_corpus):
             has_interactive_style = True
             risk_tags.add("style_interactive")
         else:
             risk_tags.add("non_interactive_style")
     else:
-        # Check if all non-empty added lines are pure comments
-        non_empty = [ln.strip() for ln in added_lines if ln.strip()]
-        if non_empty and all(
-            ln.startswith(("//", "#", "/*", "*", "*/", "<!--", "-->")) for ln in non_empty
-        ):
+        non_empty_diff = [(ext, ln) for ext, ln in changed_lines if ln.strip()]
+        non_empty_ut = [(ext, body) for ext, body in untracked_items if body.strip()]
+        has_any_change = bool(non_empty_diff or non_empty_ut)
+        all_diff_comments = all(_is_pure_comment_line_for_ext(ln, ext) for ext, ln in non_empty_diff)
+        all_ut_comments = all(_untracked_file_lines_are_pure_comments(body, ext) for ext, body in non_empty_ut)
+        if not unknown_exec and has_any_change and all_diff_comments and all_ut_comments:
             risk_tags.add("comments_only")
         else:
             for tag, pat in _HIGH_RISK_PATTERNS:
-                if pat.search(joined_added):
+                if pat.search(analysis_corpus):
                     risk_tags.add(tag)
             if not (risk_tags - {"unknown_executable"}):
                 if has_ui_files:
@@ -155,13 +309,15 @@ def classify_snapshot_risk_signals(snapshot: dict[str, Any] | None) -> dict[str,
         "classified": True,
         "snapshot_empty": False,
         "unknown_executable": unknown_exec,
+        "has_unreadable_file": bool(unreadable_files),
+        "unreadable_files": unreadable_files[:10],
         "has_interactive_style": has_interactive_style,
         "file_count": len(all_files),
         "risk_tags": sorted(risk_tags),
     }
 
 
-def save_test_plan(plan: dict[str, Any], output_dir: Path) -> dict[str, Any]:
+def normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
     """Validate and persist Step-1 requirement-first baseline (`test-plan.json`)."""
     if not isinstance(plan, dict):
         raise BridgeError("INVALID_TEST_PLAN", "plan 必须为 JSON 对象。")
@@ -210,6 +366,7 @@ def save_test_plan(plan: dict[str, Any], output_dir: Path) -> dict[str, Any]:
         norm_cases.append(
             {
                 "id": cid,
+                **({"check_id": c["check_id"]} if "check_id" in c else {}),
                 "point_ids": [str(p) for p in pids],
                 "origin": str(c.get("origin") or "REQUIREMENT"),
                 "priority": str(c.get("priority") or "P1"),
@@ -228,6 +385,12 @@ def save_test_plan(plan: dict[str, Any], output_dir: Path) -> dict[str, Any]:
         "cases": norm_cases,
         "open_questions": [str(q) for q in (plan.get("open_questions") or []) if str(q).strip()],
     }
+    return normalized
+
+
+def save_test_plan(plan: dict[str, Any], output_dir: Path) -> dict[str, Any]:
+    normalized = normalize_plan(plan)
+    norm_points, norm_cases = normalized["points"], normalized["cases"]
     plan_text = json.dumps(normalized, ensure_ascii=False, indent=2) + "\n"
     plan_sha = _sha256(_canonical_json(normalized))
 
@@ -260,10 +423,18 @@ def save_test_plan(plan: dict[str, Any], output_dir: Path) -> dict[str, Any]:
     }
 
 
-def compute_test_conclusion(counts: dict[str, int], total_cases: int, has_baseline: bool = True) -> str:
+def compute_test_conclusion(
+    counts: dict[str, int],
+    total_cases: int,
+    has_baseline: bool = True,
+    *,
+    has_rule_gap: bool = False,
+    has_evidence_gap: bool = False,
+    pack_missing: bool = False,
+) -> str:
     """Deterministic conclusion priority (Section 6.3):
     Empty cases / all NOT_APPLICABLE / missing baseline -> UNVERIFIED (never MATCH).
-    Otherwise: MISMATCH > NEEDS_CONFIRMATION > UNVERIFIED > MATCH.
+    Otherwise: MISMATCH > NEEDS_CONFIRMATION > (UNVERIFIED or uncovered rule/evidence/pack gap) > MATCH.
     """
     if not has_baseline or total_cases <= 0:
         return "UNVERIFIED"
@@ -273,12 +444,18 @@ def compute_test_conclusion(counts: dict[str, int], total_cases: int, has_baseli
         return "MISMATCH"
     if counts.get("NEEDS_CONFIRMATION", 0) > 0:
         return "NEEDS_CONFIRMATION"
-    if counts.get("UNVERIFIED", 0) > 0:
+    if counts.get("UNVERIFIED", 0) > 0 or has_rule_gap or has_evidence_gap or pack_missing:
         return "UNVERIFIED"
     return "MATCH"
 
 
-def _verify_evidence_location(ev: dict[str, Any], code_roots: list[str], allowed_repos: set[str]) -> None:
+def _verify_evidence_location(
+    ev: dict[str, Any],
+    code_roots: list[str],
+    allowed_repos: set[str],
+    *,
+    require_lines: bool = False,
+) -> None:
     repo = str(ev.get("repo") or "").strip()
     rel_file = str(ev.get("file") or "").strip().replace("\\", "/").lstrip("/")
     if not repo or not rel_file:
@@ -287,6 +464,12 @@ def _verify_evidence_location(ev: dict[str, Any], code_roots: list[str], allowed
         raise BridgeError("INVALID_TEST_EVIDENCE", f"证据引用了未授权仓库 '{repo}'（允许: {sorted(allowed_repos)}）。")
     if ".." in rel_file.split("/"):
         raise BridgeError("INVALID_TEST_EVIDENCE", f"证据文件路径越界: {rel_file}")
+    lines_raw = ev.get("lines")
+    if require_lines and (not isinstance(lines_raw, list) or not [x for x in lines_raw if str(x).strip()]):
+        raise BridgeError(
+            "MISSING_EVIDENCE",
+            f"确定性结论证据必须包含非空行号 (lines): {repo}/{rel_file}",
+        )
     if not code_roots:
         return
     resolved = resolve_repo_path(repo, code_roots)
@@ -294,7 +477,6 @@ def _verify_evidence_location(ev: dict[str, Any], code_roots: list[str], allowed
     target = (repo_root / rel_file).resolve()
     if not target.is_relative_to(repo_root) or not target.is_file():
         raise BridgeError("INVALID_TEST_EVIDENCE", f"证据文件在本地仓库中不存在: {repo}/{rel_file}")
-    lines_raw = ev.get("lines") or []
     if lines_raw:
         total_lines = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
         for item in lines_raw:
@@ -310,6 +492,17 @@ def _verify_evidence_location(ev: dict[str, Any], code_roots: list[str], allowed
                 )
 
 
+def _norm_case_value(c: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "point_ids": [str(p) for p in (c.get("point_ids") or [])],
+        "title": str(c.get("title") or "").strip(),
+        "preconditions": [str(x) for x in (c.get("preconditions") or [])],
+        "input": c.get("input") if c.get("input") is not None else {},
+        "steps": [str(s) for s in (c.get("steps") or [])],
+        "expected": str(c.get("expected") or "").strip(),
+    }
+
+
 def render_test_analysis_report(
     *,
     result: dict[str, Any],
@@ -322,6 +515,18 @@ def render_test_analysis_report(
     code_roots: list[str],
     allowed_repos: list[str] | None = None,
     required_rule_codes: list[str] | None = None,
+    locked_code_tree_sha: dict[str, Any] | None = None,
+    rules_sha256: str | None = None,
+    input_sha256: str | None = None,
+    req_snapshot_sha: str | None = None,
+    design_snapshot_sha: str | None = None,
+    contract_version: int | None = None,
+    pack_missing: bool = False,
+    coverage_scope: str | None = None,
+    require_step2_lock: bool = False,
+    step2_meta: dict[str, Any] | None = None,
+    unreadable_files: list[str] | None = None,
+    test_scope: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate Step-2 test analysis result against Step-1 plan & local files, then render JSON + 2 HTML files."""
     if not isinstance(result, dict):
@@ -335,6 +540,11 @@ def render_test_analysis_report(
         )
     plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
     plan_sha = _sha256(_canonical_json(plan_data))
+
+    try:
+        result = expand(plan_data, result, (test_scope or {}).get("mode") == "retest")
+    except ValueError as exc:
+        raise BridgeError("TEST_SUITE_CONFLICT", str(exc)) from exc
 
     # Reject forged runtime execution counts
     if result.get("executed_count") not in (None, 0):
@@ -368,6 +578,8 @@ def render_test_analysis_report(
         oid = orig_pt["id"]
         if oid not in point_map:
             raise BridgeError("PLAN_TAMPERED", f"首轮测试点 {oid} 被删除，禁止删改首轮预期基线。")
+        if str(point_map[oid].get("rule") or "").strip() != str(orig_pt.get("rule") or "").strip():
+            raise BridgeError("PLAN_TAMPERED", f"首轮测试点 {oid} 的规则 (rule) 被篡改。")
         if str(point_map[oid].get("basis") or "").strip() != str(orig_pt.get("basis") or "").strip():
             raise BridgeError("PLAN_TAMPERED", f"首轮测试点 {oid} 的依据 (basis) 被篡改。")
 
@@ -435,10 +647,11 @@ def render_test_analysis_report(
         ev_list = c.get("evidence") or []
         if not isinstance(ev_list, list):
             raise BridgeError("INVALID_TEST_EVIDENCE", f"用例 {cid} 的 evidence 必须为数组。")
+        need_lines = status in ("MATCH", "MISMATCH")
         for ev in ev_list:
             if not isinstance(ev, dict):
                 raise BridgeError("INVALID_TEST_EVIDENCE", f"用例 {cid} 包含非对象证据项。")
-            _verify_evidence_location(ev, code_roots, allowed_repo_set)
+            _verify_evidence_location(ev, code_roots, allowed_repo_set, require_lines=need_lines)
 
         inferred = str(c.get("inferred") or "").strip()
         retest = str(c.get("retest") or "").strip()
@@ -473,13 +686,19 @@ def render_test_analysis_report(
                     f"用例 {cid} 标记为 NOT_APPLICABLE（不适用），必须在 inferred 中写明排除理由。",
                 )
 
-    # Check Step-1 cases were NOT deleted or had their `expected` modified
+    # Check Step-1 cases were NOT deleted or substantially modified (`point_ids`, `title`, `preconditions`, `input`, `steps`, `expected`)
     for orig_c in plan_data.get("cases") or []:
         oid = orig_c["id"]
         if oid not in case_map:
             raise BridgeError("PLAN_TAMPERED", f"首轮业务用例 {oid} 被删除，禁止删改首轮业务预期。")
-        if str(case_map[oid].get("expected") or "").strip() != str(orig_c.get("expected") or "").strip():
-            raise BridgeError("PLAN_TAMPERED", f"首轮业务用例 {oid} 的 expected（业务预期）被改写，发现冲突应标 MISMATCH 而非改预期！")
+        orig_norm = _norm_case_value(orig_c)
+        cur_norm = _norm_case_value(case_map[oid])
+        for fk in ("expected", "point_ids", "input", "steps", "preconditions", "title"):
+            if _canonical_json(cur_norm[fk]) != _canonical_json(orig_norm[fk]):
+                raise BridgeError(
+                    "PLAN_TAMPERED",
+                    f"首轮业务用例 {oid} 的实质字段 '{fk}' 被篡改！禁止改写首轮业务场景（可新增独立 ID 的实现用例）。",
+                )
 
     # Check reverse references from branches & findings to cases
     for bid, br in branch_map.items():
@@ -491,8 +710,9 @@ def render_test_analysis_report(
             if str(cid) not in case_map:
                 raise BridgeError("DANGLING_REFERENCE", f"问题 {fid} 引用了不存在的用例 ID: {cid}")
 
-    # 5. Verify required security/company rules are all accounted for (either linked to a case or have gap_reason)
+    # 5. Verify required security/company rules: bidirectional case_ids integrity + gap tracking
     rule_by_code: dict[str, dict[str, Any]] = {}
+    has_rule_gap = False
     for r in rules:
         if not isinstance(r, dict):
             raise BridgeError("INVALID_TEST_RESULT", "rules 项必须为对象。")
@@ -501,11 +721,24 @@ def render_test_analysis_report(
             rule_by_code[rc] = r
             applicable = r.get("applicable", True)
             linked = r.get("case_ids") or []
+            if not isinstance(linked, list):
+                raise BridgeError("INVALID_TEST_RESULT", f"规范 {rc} 的 case_ids 必须为数组。")
+            for cid in linked:
+                if str(cid) not in case_map:
+                    raise BridgeError("DANGLING_REFERENCE", f"规范 {rc} 引用了不存在的用例 ID: {cid}")
             reason = str(r.get("gap_reason") or r.get("reason") or "").strip()
-            if applicable and not linked and not reason:
+            if applicable:
+                if not linked:
+                    if not reason:
+                        raise BridgeError(
+                            "RULE_COVERAGE_GAP",
+                            f"适用强制规范 {rc} 既未关联用例 (case_ids)，也未写明未验证原因 (gap_reason)。",
+                        )
+                    has_rule_gap = True
+            elif not reason:
                 raise BridgeError(
-                    "RULE_COVERAGE_GAP",
-                    f"适用强制规范 {rc} 既未关联用例 (case_ids)，也未写明未验证原因 (gap_reason)。",
+                    "RULE_REASON_REQUIRED",
+                    f"标记为不适用的规范 {rc} 必须填写排除理由 (reason 或 gap_reason)。",
                 )
     for req_code in required_rule_codes or []:
         if req_code not in rule_by_code:
@@ -514,12 +747,76 @@ def render_test_analysis_report(
                 f"本轮已加载的强制规范 {req_code} 在测试结果 rules 清单中被遗漏，请补充关联用例或不适用依据。",
             )
 
-    # 6. Compute deterministic conclusion & assemble canonical result JSON
-    baseline = dict(result.get("baseline") or {})
+    # 6. Strict baseline, Step-2 lock & snapshot lock check (never silently bypass or overwrite!)
+    if require_step2_lock:
+        if not isinstance(step2_meta, dict) or step2_meta.get("phase") != "step2":
+            raise BridgeError(
+                "TEST_STEP2_RULES_REQUIRED",
+                "尚未在保存 test-plan.json 后完成第二步 spec_get_rules（基于真实代码与未跟踪文件正文装配规范），"
+                "首轮规则或零规则不能替代第二步！",
+            )
+        if step2_meta.get("plan_sha256") != plan_sha:
+            raise BridgeError(
+                "TEST_BASELINE_MISMATCH",
+                "第二步规则锁定的 plan_sha256 与当前 test-plan.json 不一致，请重新调用第二步 spec_get_rules。",
+            )
+        if allowed_repos and not (isinstance(locked_code_tree_sha, dict) and locked_code_tree_sha):
+            raise BridgeError(
+                "TEST_SNAPSHOT_REQUIRED",
+                "本 Track 存在变更仓库，尚未完成代码快照锁取证（git_review_snapshot / 第二步 spec_get_rules），禁止生成报告！",
+            )
+        if allowed_repos and step2_meta.get("snapshot_ok") is not True:
+            raise BridgeError(
+                "TEST_SNAPSHOT_REQUIRED",
+                "第二步取证快照未成功完成，禁止生成报告。",
+            )
+
+    if isinstance(locked_code_tree_sha, dict) and locked_code_tree_sha and code_tree_sha != locked_code_tree_sha:
+        raise BridgeError(
+            "TEST_SNAPSHOT_STALE",
+            "读取代码后本地快照发生变更，当前结果无法绑定到新代码版本，请重新执行测试分析。",
+            details={"locked_code_tree_sha": locked_code_tree_sha, "current_code_tree_sha": code_tree_sha},
+        )
+    incoming_baseline = dict(result.get("baseline") or {})
+    if incoming_baseline.get("code_tree_sha") and isinstance(incoming_baseline["code_tree_sha"], dict):
+        if _canonical_json(incoming_baseline["code_tree_sha"]) != _canonical_json(code_tree_sha):
+            raise BridgeError(
+                "TEST_BASELINE_MISMATCH",
+                "传入的 baseline.code_tree_sha 与当前锁定快照不一致，禁止将旧代码分析结果绑定到新版本！",
+                details={"incoming": incoming_baseline["code_tree_sha"], "current": code_tree_sha},
+            )
+    if incoming_baseline.get("plan_sha256") and str(incoming_baseline["plan_sha256"]) != plan_sha:
+        raise BridgeError(
+            "TEST_BASELINE_MISMATCH",
+            "传入的 baseline.plan_sha256 与首轮基线 test-plan.json 不一致。",
+        )
+
+    baseline = dict(incoming_baseline)
     baseline["plan_sha256"] = plan_sha
     baseline["code_tree_sha"] = code_tree_sha
+    if rules_sha256 is not None:
+        baseline["rules_sha256"] = rules_sha256
+    if input_sha256 is not None:
+        baseline["input_sha256"] = input_sha256
+    if req_snapshot_sha is not None:
+        baseline["req_snapshot_sha"] = req_snapshot_sha
+    if design_snapshot_sha is not None:
+        baseline["design_snapshot_sha"] = design_snapshot_sha
+    if contract_version is not None:
+        baseline["contract_version"] = contract_version
+
+    norm_unreadable = sorted({str(x) for x in (unreadable_files or []) if str(x).strip()})
+    has_evidence_gap = bool(norm_unreadable)
     has_baseline = bool(plan_sha)
-    conclusion = compute_test_conclusion(counts, len(cases), has_baseline=has_baseline)
+    conclusion = compute_test_conclusion(
+        counts,
+        len(cases),
+        has_baseline=has_baseline,
+        has_rule_gap=has_rule_gap,
+        has_evidence_gap=has_evidence_gap,
+        pack_missing=bool(pack_missing),
+    )
+    eff_cov_scope = coverage_scope or ("仅通用分析（未加载当前技术栈专项规范包）" if pack_missing else None)
 
     final_result = {
         "schema_version": "1.0",
@@ -532,6 +829,12 @@ def render_test_analysis_report(
         "test_conclusion": conclusion,
         "counts": counts,
         "total_cases": len(cases),
+        "has_rule_gap": has_rule_gap,
+        "has_evidence_gap": has_evidence_gap,
+        "unreadable_files": norm_unreadable,
+        "pack_missing": bool(pack_missing),
+        "coverage_scope": eff_cov_scope,
+        "step2_meta": step2_meta,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "baseline": baseline,
         "points": points,
@@ -541,6 +844,13 @@ def render_test_analysis_report(
         "findings": findings,
         "limitations": limitations,
     }
+
+    if test_scope:
+        try:
+            suite = merge_round(test_scope, plan_data, final_result)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise BridgeError("TEST_SUITE_CONFLICT", str(exc)) from exc
+        final_result.update(progress=suite["progress"], ledger=suite["rows"])
 
     output_dir.mkdir(parents=True, exist_ok=True)
     result_path = output_dir / "test-result.json"
@@ -555,20 +865,28 @@ def render_test_analysis_report(
     cases_html_path.write_text(cases_html, encoding="utf-8")
     report_html_path.write_text(report_html, encoding="utf-8")
 
+    files_meta = {
+        "test-plan.json": {"path": str(plan_path), "sha256": _sha256(plan_path.read_text(encoding="utf-8"))},
+        "test-result.json": {"path": str(result_path), "sha256": _sha256(result_text)},
+        "test-cases.html": {"path": str(cases_html_path), "sha256": _sha256(cases_html)},
+        "test-report.html": {"path": str(report_html_path), "sha256": _sha256(report_html)},
+    }
     return {
         "test_conclusion": conclusion,
         "counts": counts,
         "total_cases": len(cases),
+        "has_rule_gap": has_rule_gap,
+        "has_evidence_gap": has_evidence_gap,
+        "unreadable_files": norm_unreadable,
+        "pack_missing": bool(pack_missing),
+        "coverage_scope": eff_cov_scope,
         "executed_count": 0,
         "method": "STATIC_ANALYSIS",
         "depth": depth,
         "baseline": baseline,
-        "files": {
-            "test-plan.json": {"path": str(plan_path), "sha256": _sha256(plan_path.read_text(encoding="utf-8"))},
-            "test-result.json": {"path": str(result_path), "sha256": _sha256(result_text)},
-            "test-cases.html": {"path": str(cases_html_path), "sha256": _sha256(cases_html)},
-            "test-report.html": {"path": str(report_html_path), "sha256": _sha256(report_html)},
-        },
+        "artifact_shas": {k: v["sha256"] for k, v in files_meta.items()},
+        "files": files_meta,
+        "progress": final_result.get("progress"),
     }
 
 
@@ -592,6 +910,7 @@ th{background:#f1f5f9;color:#334155;}
 details{border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;margin-bottom:10px;background:#fff;}
 summary{cursor:pointer;font-weight:600;}
 pre{background:#0f172a;color:#e2e8f0;padding:10px;border-radius:6px;overflow-x:auto;font-size:12px;white-space:pre-wrap;}
+.q-box{margin-top:6px;padding:7px 10px;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;color:#92400e;font-size:12px;}
 .muted{color:#64748b;font-size:12px;}
 """
 
@@ -616,6 +935,27 @@ def _render_evidence_html(ev_list: list[dict[str, Any]]) -> str:
     return "<br/>".join(parts)
 
 
+def _progress_html(data):
+    p = data.get("progress")
+    if not p:
+        return ""
+    counts = p["counts"]
+    rows = []
+    for row in data["ledger"]:
+        label = "本轮" if row["execution_id"] == data["execution_id"] else "历史，未复核"
+        fields = [row["id"], row["title"], label, row["status"], row.get("reason", ""),
+                  row["execution_id"], row["snapshot"][:12]]
+        rows.append("<tr>" + "".join(f"<td>{_esc(x)}</td>" for x in fields) + "</tr>")
+    return f"""<section class="card"><h2>固定用例集 · {_esc(p["suite_version"])}</h2>
+    <p>本轮复核 {p["current_count"]} 条，符合 {data["counts"]["MATCH"]} 条，仍不符合 {counts["MISMATCH"]} 条。
+    历史符合 {p["historical_match"]} 条本轮未复核。累计符合 {counts["MATCH"]}/{p["total"]}，不代表当前快照全部重验。</p>
+    <p>人工测试交接 · 待确认 {counts["NEEDS_CONFIRMATION"]}，证据不足 {counts["UNVERIFIED"]}，不适用 {counts["NOT_APPLICABLE"]}。
+    回归风险由人工测试复核，历史证据见来源执行目录的 test-result.json。</p>
+    <details><summary>累计清单与来源快照</summary><table><thead><tr><th>ID</th><th>用例</th><th>范围</th>
+    <th>最近结论</th><th>原因或待办</th><th>来源执行</th><th>快照摘要</th></tr></thead><tbody>{"".join(rows)}</tbody></table></details>
+    </section><h2>本轮静态分析明细</h2>"""
+
+
 def _render_report_html(data: dict[str, Any]) -> str:
     conc = str(data["test_conclusion"])
     counts = data["counts"]
@@ -632,14 +972,32 @@ def _render_report_html(data: dict[str, Any]) -> str:
             f"<td>{_esc(fd.get('impact'))}</td><td>{_esc(fd.get('suggestion'))}</td></tr>"
         )
 
+    point_basis_map = {
+        str(pt.get("id")): str(pt.get("basis") or "")
+        for pt in (data.get("points") or [])
+        if isinstance(pt, dict) and pt.get("id")
+    }
     case_rows = ""
     for c in sorted_cases:
         st = str(c.get("status"))
+        q_txt = str(c.get("question") or "").strip()
+        basis_txt = "；".join(
+            b for pid in (c.get("point_ids") or []) if (b := point_basis_map.get(str(pid), ""))
+        )
+        inferred_cell = _esc(c.get("inferred"))
+        if q_txt:
+            q_extra = f"<div class='q-box'><strong>待确认问题：</strong>{_esc(q_txt)}"
+            if basis_txt:
+                q_extra += f"<br/><span class='muted'>依据：{_esc(basis_txt)}</span>"
+            if c.get("impact"):
+                q_extra += f"<br/><span class='muted'>影响：{_esc(c.get('impact'))}</span>"
+            q_extra += "</div>"
+            inferred_cell = (inferred_cell + q_extra) if inferred_cell else q_extra
         case_rows += (
             f"<tr><td><a id='case-{_esc(c.get('id'))}'>{_esc(c.get('id'))}</a></td>"
             f"<td><span class='badge b-{_esc(st)}'>{_esc(st)}</span></td>"
             f"<td>{_esc(c.get('title'))}</td>"
-            f"<td>{_esc(c.get('inferred'))}</td>"
+            f"<td>{inferred_cell}</td>"
             f"<td>{_render_evidence_html(c.get('evidence') or [])}</td>"
             f"<td>{_esc(c.get('retest'))}</td></tr>"
         )
@@ -657,10 +1015,12 @@ def _render_report_html(data: dict[str, Any]) -> str:
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"/><title>测试分析报告 - {_esc(data['story_key'])} / {_esc(data['track_key'])}</title>
 <style>{_BASE_CSS}</style></head><body><div class="wrap">
+{_progress_html(data)}
 <div class="banner"><strong>静态分析，实际执行 0 条</strong> ｜ 结论仅基于需求基线与本地源码路径推演，未执行编译、接口请求或数据库操作。</div>
 <div class="card">
   <h2 style="margin:0 0 8px 0;">测试分析报告：{_esc(data['story_key'])} / {_esc(data['track_key'])}</h2>
   <div class="muted">执行 ID：{_esc(data['execution_id'])} ｜ 分析深度：{_esc(data['depth'])} ｜ 生成时间：{_esc(data['generated_at'])}</div>
+  {f"<div class='q-box' style='margin-top:8px'><strong>覆盖边界：</strong>{_esc(data['coverage_scope'])}</div>" if data.get("coverage_scope") else ""}
   <div style="margin-top:10px;">综合结论：<span class="badge b-{_esc(conc)}">{_esc(_CONCLUSION_LABELS.get(conc, conc))} ({_esc(conc)})</span></div>
   <div class="grid">
     <div class="kpi"><div class="lbl">实际执行数</div><div class="val">0</div></div>
@@ -685,6 +1045,11 @@ def _render_report_html(data: dict[str, Any]) -> str:
 
 
 def _render_cases_html(data: dict[str, Any]) -> str:
+    point_basis_map = {
+        str(pt.get("id")): str(pt.get("basis") or "")
+        for pt in (data.get("points") or [])
+        if isinstance(pt, dict) and pt.get("id")
+    }
     blocks = []
     for c in data["cases"]:
         cid = _esc(c.get("id"))
@@ -692,15 +1057,25 @@ def _render_cases_html(data: dict[str, Any]) -> str:
         inp_txt = _esc(json.dumps(c.get("input"), ensure_ascii=False, indent=2)) if isinstance(c.get("input"), (dict, list)) else _esc(c.get("input"))
         steps_html = "".join(f"<li>{_esc(s)}</li>" for s in (c.get("steps") or []))
         pre_html = "".join(f"<li>{_esc(p)}</li>" for p in (c.get("preconditions") or [])) or "<li>无</li>"
+        basis_txt = "；".join(
+            b for pid in (c.get("point_ids") or []) if (b := point_basis_map.get(str(pid), ""))
+        )
+        q_txt = str(c.get("question") or "").strip()
+        q_html = f"<div class='q-box'><strong>待确认问题：</strong>{_esc(q_txt)}"
+        if c.get("impact"):
+            q_html += f"<br/><span class='muted'>影响：{_esc(c.get('impact'))}</span>"
+        q_html += "</div>"
         blocks.append(
             f"<details id='case-{cid}' open><summary>[{cid}] <span class='badge b-{st}'>{st}</span> "
             f"{_esc(c.get('title'))} <span class='muted'>({_esc(c.get('priority'))} / {_esc(c.get('level'))} / {_esc(c.get('origin'))})</span></summary>"
-            f"<div style='margin-top:8px;'><strong>测试点：</strong>{', '.join(_esc(p) for p in (c.get('point_ids') or []))}</div>"
+            f"<div style='margin-top:8px;'><strong>测试点：</strong>{', '.join(_esc(p) for p in (c.get('point_ids') or []))}"
+            f"{(f' ｜ <strong>依据：</strong>{_esc(basis_txt)}') if basis_txt else ''}</div>"
             f"<div><strong>前置条件：</strong><ul>{pre_html}</ul></div>"
             f"<div><strong>输入：</strong><pre>{inp_txt}</pre></div>"
             f"<div><strong>操作步骤：</strong><ol>{steps_html}</ol></div>"
             f"<div><strong>业务预期：</strong>{_esc(c.get('expected'))}</div>"
             f"<div><strong>源码推演：</strong>{_esc(c.get('inferred'))}</div>"
+            f"{q_html if q_txt else ''}"
             f"<div><strong>源码证据：</strong>{_render_evidence_html(c.get('evidence') or [])}</div>"
             f"<div><strong>复测建议：</strong>{_esc(c.get('retest'))}</div>"
             f"</details>"
@@ -708,6 +1083,7 @@ def _render_cases_html(data: dict[str, Any]) -> str:
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"/><title>测试用例清单 - {_esc(data['story_key'])} / {_esc(data['track_key'])}</title>
 <style>{_BASE_CSS}</style></head><body><div class="wrap">
+{_progress_html(data)}
 <div class="banner"><strong>静态分析，实际执行 0 条</strong> ｜ 共 {len(data['cases'])} 条测试用例，可供人工复测与逐条核对。</div>
 <h2>测试用例清单：{_esc(data['story_key'])} / {_esc(data['track_key'])}</h2>
 <div class="muted" style="margin-bottom:14px;">执行 ID：{_esc(data['execution_id'])} ｜ 深度：{_esc(data['depth'])}</div>

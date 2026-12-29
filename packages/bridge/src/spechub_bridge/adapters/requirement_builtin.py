@@ -21,6 +21,7 @@ from spechub_bridge.adapters.doc_extractor import (
     extract_xlsx_to_markdown,
     maybe_extract_sidecar_markdown,
 )
+from spechub_bridge.config import config_file_path, default_spechub_home
 from spechub_bridge.local_store import BridgeError
 
 # Process-level runtime token cache for Zentao (Enhancement #6)
@@ -65,6 +66,15 @@ class FileRequirementAdapter(RequirementSourceAdapter):
         if not source_ref:
             raise BridgeError("INVALID_ARGUMENTS", "file 需求源必须在 source_ref 中传入本地文档路径。")
         src = Path(source_ref).expanduser().resolve()
+        # Reject before making a workspace copy or extracting any text.
+        homes = (default_spechub_home(), Path.home() / ".spechub")
+        protected = [config_file_path(), *(home / "config.json" for home in homes)]
+        if (any(src == path.resolve() or (path.is_file() and src.exists() and src.samefile(path))
+                for path in protected)
+                or any(src.is_relative_to((home / "backups").resolve()) or
+                       (src.parent == home.resolve() and src.name.startswith("config.json."))
+                       for home in homes)):
+            raise BridgeError("PROTECTED_SOURCE", "SpecHub 个人配置和备份不能作为需求文档导入。")
         if not src.exists() or not src.is_file():
             raise BridgeError("FILE_NOT_FOUND", f"未找到本地需求文档: {src}")
 

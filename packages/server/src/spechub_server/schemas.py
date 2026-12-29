@@ -114,7 +114,37 @@ class TrackTestActionReq(StrictModel):
     request_id: str | None = None
 
 
+class SkillReference(StrictModel):
+    native: str = Field(min_length=1, max_length=160)
+    indexed: bool
+    required: bool
+
+
+class RuleManifest(StrictModel):
+    content_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    profiles: dict[str, str]
+    skills: dict[str, SkillReference]
+
+
+class RuleSelection(StrictModel):
+    content_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    rules_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    rule_codes: list[str]
+    code_tree_sha: dict[str, dict[str, str]]
+
+
+class SpecialistContract(StrictModel):
+    version: Literal[1]
+    methods: bool
+    rules: bool
+    preflight: bool
+    knowledge: bool
+    environment: str = Field(default="", max_length=64, pattern=r"^[a-zA-Z0-9_.-]*$")
+    manifest: RuleManifest | None = None
+
+
 class DispatchReq(StrictModel):
+    specialist: SpecialistContract | None = None
     role: str
     expected_version: int
     engine: str
@@ -128,8 +158,10 @@ class VerifyTokenReq(StrictModel):
 
 
 class SpecAckReq(StrictModel):
+    selection: RuleSelection | None = None
     spec_bundle_id: str | None = None
     rule_codes: list[str] = Field(default_factory=list)
+    test_evidence: dict[str, Any] | None = None
 
 
 class RecordRunReq(StrictModel):
@@ -140,7 +172,12 @@ class RecordRunReq(StrictModel):
     engine_session_id: str | None = None
     result_json: dict[str, Any] = Field(default_factory=dict)
     changed_files: list[str] | None = None
+    file_index: dict[str, str | None] = Field(default_factory=dict)
+    evidence_probes: dict[str, dict[str, Any]] = Field(default_factory=dict)
     test_analysis_signals: dict[str, Any] | None = None
+    stack_default_policy: str | None = None
+    current_rules_sha256: str | None = None
+    rules_check_status: str | None = None
     model_name: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
@@ -171,6 +208,8 @@ class GateRequestReq(StrictModel):
     summary: str
     payload: dict[str, Any] = Field(default_factory=dict)
     payload_sha256: str
+    current_rules_sha256: str | None = None
+    rules_check_status: str | None = None
 
 
 class GateConfirmReq(StrictModel):

@@ -1,4 +1,4 @@
-"""Authoritative 14-table SQLAlchemy 2.0 ORM schema (Organizations, RBAC Roles, Users, Sessions + Core SDD Tables).
+"""Authoritative SQLAlchemy 2.0 ORM schema (Organizations, RBAC Roles, Users, Sessions + Core SDD Tables).
 
 Security invariant: business source code and raw git diffs are NEVER stored here.
 """
@@ -437,3 +437,33 @@ class TestAnalysisPolicy(Base):
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_by: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("users.id"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class QualityReport(Base):
+    """One immutable evidence snapshot per code gate. Decisions are written only in gate transaction."""
+    __tablename__ = "quality_reports"
+    __table_args__ = (Index("idx_quality_track_created", "track_id", "created_at"),)
+    gate_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("gates.id"), primary_key=True)
+    track_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("tracks.id"), nullable=False)
+    baseline: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    decisions: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ProjectCapability(Base):
+    """Human-confirmed context, never a lint exemption."""
+    __tablename__ = "project_capabilities"
+    __table_args__ = (Index("idx_capability_project_scope", "project_id", "scope"),)
+    id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("projects.id"))
+    scope: Mapped[str] = mapped_column(String(20), nullable=False)
+    repo: Mapped[str] = mapped_column(String(256), nullable=False)
+    gate_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("gates.id"), nullable=False)
+    issue_id: Mapped[str] = mapped_column(String(24), nullable=False)
+    evidence: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    approved_by: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("users.id"), nullable=False)
+    revoked_by: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("users.id"))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

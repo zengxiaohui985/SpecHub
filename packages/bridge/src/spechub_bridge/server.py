@@ -7,7 +7,10 @@ import json
 import logging
 import os
 import posixpath
+import sqlite3
+import tempfile
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -49,8 +52,15 @@ from spechub_bridge.adapters.base import (
     UsageCollectorAdapter,
     load_external_plugin_dirs,
 )
+from spechub_bridge import specialists
 from spechub_bridge.compliance_engine import PackManager, enforce_spec_admission_gate
 from spechub_bridge.config import LocalBridgeConfig, config_file_path, load_local_config
+from spechub_bridge.quality import check_evidence, delta_index
+from spechub_bridge.handoff import in_workspace, materialize, receipt, write_json
+from spechub_bridge.responses import Level, project
+from spechub_content.receipts import ReceiptError, parse_receipt
+from spechub_bridge.executors.code_search_exec import retest_focus, snapshot_view
+from spechub_bridge.executors.repo_discovery import project_origins, request_indexes
 from spechub_bridge.executors.git_exec import (
     build_review_snapshot,
     commit_and_push_repos,
@@ -62,6 +72,8 @@ from spechub_bridge.executors.knowledge_exec import read_knowledge_file
 from spechub_bridge.executors.review_report_exec import render_review_html_report
 from spechub_bridge.executors.test_report_exec import (
     classify_snapshot_risk_signals,
+    collect_snapshot_local_texts,
+    normalize_plan,
     render_test_analysis_report,
     save_test_plan,
 )
@@ -74,6 +86,7 @@ from spechub_bridge.opencode_wake import (
     resolve_opencode_session_detailed,
 )
 from spechub_bridge.remote_client import ServerApiClient
+from spechub_bridge.repo_locks import reconcile, track_operation, watch_locks
 
 # 25 Tools x 7 Roles Whitelist Matrix (docs/15 Section 1.3 + docs/optimization/27)
 WORKER_TOOL_ROLES: dict[str, set[str]] = {
@@ -89,6 +102,7 @@ WORKER_TOOL_ROLES: dict[str, set[str]] = {
     "review_report_render": {"code-review"},
     "test_plan_save": {"test-analysis"},
     "test_report_render": {"test-analysis"},
+    "test_finalize": {"test-analysis"},
     "api_list": {"design", "development", "code-review", "test-analysis", "delivery"},
     "api_get": {"design", "development", "code-review", "test-analysis", "delivery"},
     "api_diff": {"design", "delivery"},
@@ -100,16 +114,19 @@ class SpecHubBridgeRuntime:
     """Core runtime backing all 23 MCP tools (directly testable in Python as well as over stdio JSON-RPC)."""
 
     def __init__(self, cfg: LocalBridgeConfig | None = None) -> None:
+        self._receipt_guard = specialists.RetryGuard()
         self._foreground_v1 = os.getenv("SPECHUB_CLIENT") == "opencode1"
         self._cfg_from_disk = cfg is None
         self._cfg_mtime: float = self._read_cfg_mtime() if self._cfg_from_disk else 0.0
         self.cfg = cfg or load_local_config()
         self.store = LocalBridgeStore(self.cfg.local_db_path)
         self.api = ServerApiClient(self.cfg, self.store)
-        self.pack_mgr = PackManager(self.cfg.pack_paths)
+        self.pack_mgr = PackManager(self.cfg.pack_paths, self.cfg.role_skills_override)
         self.wake_watcher = GateWakeWatcher(self.store, self.api)
-        self._audit_ctx: dict[str, str | None] = {}
+        # The receipt watcher and a worker may be using the same runtime concurrently.
+        self._audit_ctx: ContextVar[dict[str, str | None]] = ContextVar("audit_ctx", default={})
         self._orch_sessions: dict[str, str] = {}
+        self._gate_tracks: dict[str, str] = {}  # Older servers omit track_id in gate_wait.
         # Scan user global & project external adapter directories (`~/.spechub/adapters/*.py`)
         load_external_plugin_dirs([self.cfg.home_dir / "adapters", Path.cwd() / ".spechub" / "adapters"])
 
@@ -129,10 +146,15 @@ class SpecHubBridgeRuntime:
         if cur_mtime != self._cfg_mtime:
             self.cfg = load_local_config()
             self.api.cfg = self.cfg
-            self.pack_mgr = PackManager(self.cfg.pack_paths)
+            self.pack_mgr = PackManager(self.cfg.pack_paths, self.cfg.role_skills_override)
             self._cfg_mtime = cur_mtime
 
     # ---------- Gateway Auth & Audit Wrapper ----------
+
+    def _track_info(self, track_id: str, **kwargs) -> dict[str, Any]:
+        data = self.api.request("GET", f"/api/v1/tracks/{track_id}", **kwargs)
+        project_origins.set(data.pop("_repo_origins", None))
+        return data
 
     def _verify_worker_token(self, run_token: str, tool_name: str) -> dict[str, Any]:
         tok = (run_token or "").strip()
@@ -142,11 +164,12 @@ class SpecHubBridgeRuntime:
                 f"工具 {tool_name} 属于子角色执行工具，必须显式传入派发时获得的 run_token (rt_xxx)。",
             )
         ctx = self.api.request("POST", "/api/v1/runs/verify-token", json_body={"run_token": tok})
-        self._audit_ctx = {
+        project_origins.set(ctx.pop("_repo_origins", None))
+        self._audit_ctx.set({
             "role": ctx.get("role") or "orchestrator",
             "track_id": ctx.get("track_id"),
             "run_id": ctx.get("run_id"),
-        }
+        })
         allowed_roles = WORKER_TOOL_ROLES.get(tool_name, set())
         if ctx["role"] not in allowed_roles:
             raise BridgeError(
@@ -162,13 +185,117 @@ class SpecHubBridgeRuntime:
                 f"主控工具 {tool_name} 仅允许总指挥 (orchestrator) 在主会话调用，严禁子角色持 run_token 越权调用！",
             )
 
-    def _ack_spec_on_server(self, run_id: str, bundle_id: str, rule_codes: list[str]) -> None:
+    def _ack_spec_on_server(
+        self,
+        run_id: str,
+        bundle_id: str,
+        rule_codes: list[str],
+        *,
+        test_evidence: dict[str, Any] | None = None,
+        selection: dict[str, Any] | None = None,
+    ) -> None:
+        body: dict[str, Any] = {"spec_bundle_id": bundle_id, "rule_codes": rule_codes}
+        if selection is not None:
+            body["selection"] = selection
+        if test_evidence is not None:
+            body["test_evidence"] = test_evidence
         self.api.request(
             "POST",
             f"/api/v1/runs/{run_id}/spec-ack",
-            json_body={"spec_bundle_id": bundle_id, "rule_codes": rule_codes},
+            json_body=body,
             is_write=True,
         )
+
+    @staticmethod
+    def _canonical_sha256(obj: Any) -> str:
+        raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _compute_live_test_rules(
+        self,
+        *,
+        stack_profile: str,
+        role: str,
+        change_repos: list[str],
+        manager: PackManager | None = None,
+        snap: dict[str, Any] | None = None,
+        extra_files: list[str] | None = None,
+        extra_tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Re-evaluate current pack rules against live snapshot + untracked text bodies (Findings A & C)."""
+        merged_tags = list(dict.fromkeys(str(t) for t in (extra_tags or []) if t))
+        unreadable: list[str] = []
+        eff_snap = snap
+        if eff_snap is None and change_repos and self.cfg.code_roots:
+            eff_snap = build_review_snapshot(
+                repos=change_repos,
+                code_roots=self.cfg.code_roots,
+                extra_noise=self.cfg.extra_noise_patterns,
+                include_untracked_texts=True,
+            )
+        if isinstance(eff_snap, dict):
+            _, unreadable = collect_snapshot_local_texts(eff_snap)
+            sig = classify_snapshot_risk_signals(eff_snap)
+            for t in sig.get("risk_tags") or []:
+                if t not in merged_tags:
+                    merged_tags.append(t)
+
+        manager = manager or self.pack_mgr
+        prof = manager.load_profile(stack_profile)
+        pack_missing = not bool(prof)
+        rules = manager.select_snapshot(stack_profile, role, eff_snap, extra_files, extra_tags)
+        codes = [r["rule_code"] for r in rules]
+        rules_sha = self._canonical_sha256(rules)
+        return {
+            "rules": rules,
+            "rule_codes": codes,
+            "rules_sha256": rules_sha,
+            "pack_missing": pack_missing,
+            "unreadable_files": unreadable,
+            "merged_tags": merged_tags,
+            "snap": eff_snap,
+        }
+
+    def _probe_current_rules_for_track(
+        self,
+        *,
+        story_key: str,
+        track_key: str,
+        stack_profile: str,
+        change_repos: list[str],
+        execution_id: str | None = None,
+    ) -> tuple[str | None, str]:
+        """Compute live `rules_sha256` for Gate #3 / task_record drift detection without ever faking verification."""
+        if not self.cfg.pack_paths:
+            return None, "unknown"
+        extra_files: list[str] = []
+        extra_tags: list[str] = []
+        bound_projects = False
+        if execution_id:
+            try:
+                ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), story_key, track_key)
+                rl_p = ws_dir / "tracks" / track_key / "03-test" / execution_id / ".rules-lock.json"
+                if rl_p.is_file():
+                    rl = json.loads(rl_p.read_text(encoding="utf-8"))
+                    extra_files = list(rl.get("extra_files") or [])
+                    extra_tags = list(rl.get("extra_tags") or [])
+                    bound_projects = bool(rl.get("bound_projects"))
+            except Exception:  # noqa: BLE001
+                pass
+        if change_repos and not self.cfg.code_roots:
+            return None, "unknown"
+        try:
+            live = self._compute_live_test_rules(
+                manager=self.pack_mgr.bind(change_repos, self.cfg.code_roots) if bound_projects else self.pack_mgr,
+                stack_profile=stack_profile,
+                role="test-analysis",
+                change_repos=change_repos,
+                extra_files=extra_files,
+                extra_tags=extra_tags,
+            )
+            return live["rules_sha256"], "verified"
+        except Exception:  # noqa: BLE001
+            return None, "unknown"
 
     def _execute_audited(
         self,
@@ -177,7 +304,9 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         start = time.monotonic()
         self._maybe_reload_config()
-        self._audit_ctx = {"role": "orchestrator", "track_id": None, "run_id": None}
+        audit_token = self._audit_ctx.set({})
+        origins_token = project_origins.set(None)
+        indexes_token = request_indexes.set({})
         try:
             role, track_id, run_id, data = fn()
             dur = int((time.monotonic() - start) * 1000)
@@ -195,10 +324,10 @@ class SpecHubBridgeRuntime:
             dur = int((time.monotonic() - start) * 1000)
             st = "forbidden" if exc.code == "ROLE_FORBIDDEN" else "error"
             self.api.record_audit_best_effort(
-                track_id=self._audit_ctx.get("track_id"),
-                run_id=self._audit_ctx.get("run_id"),
+                track_id=self._audit_ctx.get().get("track_id"),
+                run_id=self._audit_ctx.get().get("run_id"),
                 tool_name=tool_name,
-                role=self._audit_ctx.get("role") or "orchestrator",
+                role=self._audit_ctx.get().get("role") or "orchestrator",
                 status=st,
                 error_code=exc.code,
                 duration_ms=dur,
@@ -208,10 +337,10 @@ class SpecHubBridgeRuntime:
         except Exception as exc:  # noqa: BLE001
             dur = int((time.monotonic() - start) * 1000)
             self.api.record_audit_best_effort(
-                track_id=self._audit_ctx.get("track_id"),
-                run_id=self._audit_ctx.get("run_id"),
+                track_id=self._audit_ctx.get().get("track_id"),
+                run_id=self._audit_ctx.get().get("run_id"),
                 tool_name=tool_name,
-                role=self._audit_ctx.get("role") or "orchestrator",
+                role=self._audit_ctx.get().get("role") or "orchestrator",
                 status="error",
                 error_code="INTERNAL_BRIDGE_ERROR",
                 duration_ms=dur,
@@ -225,7 +354,9 @@ class SpecHubBridgeRuntime:
                 "retryable": False,
             }
         finally:
-            self._audit_ctx = {}
+            request_indexes.reset(indexes_token)
+            project_origins.reset(origins_token)
+            self._audit_ctx.reset(audit_token)
 
     # ==================== DOMAIN A: TASK & STATE MACHINE (5) ====================
 
@@ -241,6 +372,8 @@ class SpecHubBridgeRuntime:
         figma_url: str | None = None,
         track_key: str | None = None,
         stack_profile: str | None = None,
+        test_analysis_policy: str | None = None,
+        test_analysis_reason: str | None = None,
         run_token: str | None = None,
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
@@ -260,6 +393,8 @@ class SpecHubBridgeRuntime:
                     "track_key": track_key,
                     "stack_profile": stack_profile,
                     "workspace_hint": str(ws_root),
+                    "test_analysis_policy": test_analysis_policy,
+                    "test_analysis_reason": test_analysis_reason,
                 },
                 is_write=True,
             )
@@ -281,6 +416,7 @@ class SpecHubBridgeRuntime:
         story_key: str | None = None,
         run_token: str | None = None,
         sync_artifacts: bool = False,
+        brief: bool = False,
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             role = "orchestrator"
@@ -293,21 +429,40 @@ class SpecHubBridgeRuntime:
                 t_id = ctx["track_id"]
 
             if t_id:
-                data = self.api.request("GET", f"/api/v1/tracks/{t_id}")
+                data = self._track_info(t_id)
                 ws_dir = self.store.get_workspace_dir(
                     Path(self.cfg.workspace_root),
                     data["story"]["story_key"],
                     data["track"]["track_key"],
                 )
                 data["workspace_dir"] = str(ws_dir)
+                if brief or run_token:
+                    for key in ("last_completed_run", "latest_run"):
+                        if isinstance(data.get(key), dict):
+                            data[key].pop("output_json", None)
                 # Zero-loss receipt check for OC2 async subagent recovery!
                 active = data.get("active_run")
                 if active:
+                    materialize(active, ws_dir, self.cfg.code_roots, self.cfg.extra_noise_patterns, self.cfg.knowledge_root)
+                    if run_token and role in ("code-review", "test-analysis"):
+                        data.pop("test_analysis", None)
+                        data.pop("last_completed_run", None)
+                        data.pop("latest_run", None)
+                        data.pop("latest_gate", None)
                     receipt_file = ws_dir / "tracks" / data["track"]["track_key"] / ".receipts" / f"{active['execution_id']}.json"
-                    data["active_run"]["local_receipt_ready"] = receipt_file.is_file()
+                    active["local_receipt_ready"] = False
                     if receipt_file.is_file():
-                        data["active_run"]["local_receipt_path"] = str(receipt_file)
-                if sync_artifacts:
+                        try:
+                            parsed = receipt(ws_dir, data["track"]["track_key"], active, active["run_id"],
+                                             active["execution_id"], track_id=t_id)
+                        except BridgeError as exc:
+                            active["local_receipt_error"] = exc.code
+                        else:
+                            active.update(local_receipt_ready=True, local_receipt_path=str(receipt_file),
+                                          local_receipt_outcome=parsed["outcome"])
+                if self._foreground_v1 and data.get("pending_gate") and not run_token:
+                    self._gate_tracks[t_id] = data["pending_gate"]["gate_id"]
+                if sync_artifacts and role not in ("code-review", "test-analysis"):
                     data["synced_files"] = self._sync_artifacts_to_disk(data["story"]["story_id"], t_id, ws_dir)
                 return role, t_id, r_id, data
 
@@ -392,17 +547,34 @@ class SpecHubBridgeRuntime:
             orch_sid, orch_title = self._check_and_bind_orchestrator_session(
                 track_id, orchestrator_session_id, enforce_agent=True
             )
-            inspected = self.api.request("GET", f"/api/v1/tracks/{track_id}")
+            inspected = self._track_info(track_id)
             tr = inspected["track"]
             st = inspected["story"]
             stack_prof = tr["stack_profile"]
-            prof_cfg = self.pack_mgr.load_profile(stack_prof)
+            manager, contract = specialists.prepare(self.cfg, self.pack_mgr, tr, role)
+            prof_cfg = manager.load_profile(stack_prof)
+            baseline = (manager.select_rules_for_context(stack_profile=stack_prof, role=role)
+                        if contract and contract["rules"] else [])
             req_packs = ((prof_cfg.get("roles") or {}).get(role) or {}).get("required") or []
             bundle_id = f"bundle_{stack_prof}_{role}_" + hashlib.sha256(",".join(req_packs).encode()).hexdigest()[:8]
 
+            # A successful POST consumes the track version. Prove that the worker
+            # can write its receipt before asking the server to create a Run.
+            try:
+                ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), st["story_key"], tr["track_key"])
+                receipts = ws_dir / "tracks" / tr["track_key"] / ".receipts"
+                with tempfile.NamedTemporaryFile(dir=receipts, prefix=".dispatch-") as check:
+                    check.write(b"ok")
+                    check.flush()
+            except (OSError, sqlite3.Error) as exc:
+                raise BridgeError(
+                    "WORKSPACE_NOT_READY",
+                    f"未派发任务，工作区或回执目录不可写（{type(exc).__name__}）。请检查目录、权限及磁盘空间。",
+                    retryable=True,
+                ) from exc
+
             dispatch_scope = dict(scope or {})
-            if "_lint_required" not in dispatch_scope:
-                dispatch_scope["_lint_required"] = bool(prof_cfg.get("linter"))
+            dispatch_scope["_lint_required"] = bool(prof_cfg.get("linter") or dispatch_scope.get("_lint_required"))
             data = self.api.request(
                 "POST",
                 f"/api/v1/tracks/{track_id}/dispatch",
@@ -413,10 +585,10 @@ class SpecHubBridgeRuntime:
                     "engine_session_id": engine_session_id,
                     "spec_bundle_id": bundle_id,
                     "scope": dispatch_scope,
+                    **({"specialist": contract} if contract else {}),
                 },
                 is_write=True,
             )
-            ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), st["story_key"], tr["track_key"])
             receipt_rel = f"tracks/{tr['track_key']}/.receipts/{data['execution_id']}.json"
             data["required_packs"] = req_packs
             data["workspace_dir"] = str(ws_dir)
@@ -426,38 +598,38 @@ class SpecHubBridgeRuntime:
             data["req_status"] = st.get("req_status") or "draft"
             data["target_branch"] = tr.get("target_branch") or ""
             data["bridge_code_version"] = BRIDGE_CODE_VERSION
-            # Provide prior run summary so cross-parent-session cold restarts don't re-read everything from scratch
-            last_done = inspected.get("last_completed_run") or inspected.get("latest_run")
-            if isinstance(last_done, dict) and last_done.get("execution_id") != data["execution_id"]:
-                data["previous_run_summary"] = {
-                    "role": last_done.get("role"),
-                    "status": last_done.get("status"),
-                    "summary": str(((last_done.get("output_json") or {}) if isinstance(last_done.get("output_json"), dict) else {}).get("summary") or "")[:300],
-                }
+            if contract and (data.get("handoff") or {}).get("specialist"):
+                data["work_brief"] = specialists.brief(data["handoff"], baseline)
+            materialize(data, ws_dir, self.cfg.code_roots, self.cfg.extra_noise_patterns, self.cfg.knowledge_root)
 
-            # Start O3 receipt auto-backfill daemon in real disk mode (recovers from orchestrator crashes!)
+            # The Run is committed. An optional backfill watcher must never hide
+            # its execution identity or turn a successful dispatch into a retry.
             if self._cfg_from_disk and engine != "opencode1" and not self._foreground_v1:
-                oc_url = discover_opencode_url(self.cfg.opencode_server_url) or ""
-                if not orch_sid and oc_url:
-                    resolved = resolve_opencode_session_detailed(
-                        oc_url,
+                try:
+                    oc_url = discover_opencode_url(self.cfg.opencode_server_url) or ""
+                    if not orch_sid and oc_url:
+                        resolved = resolve_opencode_session_detailed(
+                            oc_url,
+                            story_key=st["story_key"],
+                            exclude_session_ids=self.store.list_bound_session_ids(exclude_track_id=track_id),
+                        )
+                        if resolved:
+                            orch_sid = resolved[0]
+                    self.wake_watcher.start_receipt_backfill(
+                        track_id=track_id,
+                        run_id=data["run_id"],
+                        execution_id=data["execution_id"],
                         story_key=st["story_key"],
-                        exclude_session_ids=self.store.list_bound_session_ids(exclude_track_id=track_id),
+                        role=role,
+                        receipt_path=ws_dir / receipt_rel,
+                        receipt_rel_path=receipt_rel,
+                        session_id=orch_sid or "",
+                        opencode_url=oc_url,
+                        record_callback=self.task_record,
                     )
-                    if resolved:
-                        orch_sid = resolved[0]
-                self.wake_watcher.start_receipt_backfill(
-                    track_id=track_id,
-                    run_id=data["run_id"],
-                    execution_id=data["execution_id"],
-                    story_key=st["story_key"],
-                    role=role,
-                    receipt_path=ws_dir / receipt_rel,
-                    receipt_rel_path=receipt_rel,
-                    session_id=orch_sid or "",
-                    opencode_url=oc_url,
-                    record_callback=self.task_record,
-                )
+                except Exception as exc:
+                    logger.warning("Receipt watcher unavailable for %s (%s)", data["execution_id"], type(exc).__name__)
+                    data["receipt_watch_warning"] = "自动补记不可用。请按本次执行标识正常记账，不要重复派发。"
             return "orchestrator", track_id, data["run_id"], data
 
         return self._execute_audited("task_dispatch", _run)
@@ -515,7 +687,7 @@ class SpecHubBridgeRuntime:
         execution_id: str,
         expected_version: int,
         outcome: str,
-        result_json: dict[str, Any],
+        result_json: dict[str, Any] | None = None,
         engine: str = "opencode2",
         engine_session_id: str | None = None,
         duration_ms: int | None = None,
@@ -524,7 +696,7 @@ class SpecHubBridgeRuntime:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             self._forbid_worker_token_on_master(run_token, "task_record")
 
-            inspected = self.api.request("GET", f"/api/v1/tracks/{track_id}")
+            inspected = self._track_info(track_id)
             active_role = (inspected.get("active_run") or {}).get("role")
 
             # Auto-collect host model & token usage via UsageCollector SPI
@@ -553,36 +725,117 @@ class SpecHubBridgeRuntime:
 
             # Gather actual changed files & local risk signals when recording development / code-review / test-analysis
             payload_json = dict(result_json or {})
+            file_index = {}
             changed_files: list[str] | None = None
             test_signals: dict[str, Any] | None = None
-            change_repos = inspected["track"].get("change_repos") or []
+            tr_info = inspected.get("track") or {}
+            st_info = inspected.get("story") or {}
+            active = inspected.get("active_run") or {}
+            frozen_contract = (active.get("handoff") or {}).get("specialist") or {}
+            protected = (frozen_contract.get("preflight") and outcome == "succeeded"
+                         and active_role in ("development", "design", "code-review"))
+            if protected and result_json is not None:
+                raise BridgeError("RECEIPT_REQUIRED", "请省略 result_json，按原角色回执记账。")
+            if result_json is None:
+                ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), st_info["story_key"], tr_info["track_key"])
+                payload_json = receipt(ws_dir, tr_info["track_key"], inspected.get("active_run") or {},
+                                       run_id, execution_id, outcome, track_id=track_id)
+            manager = self.pack_mgr
+            if frozen_contract.get("rules") and outcome == "succeeded":
+                manager = specialists.bound(self.cfg, manager, dict(tr_info, role=active_role, specialist=frozen_contract))
+            prof_cfg = manager.load_profile(str(tr_info.get("stack_profile") or ""))
+            stack_default_policy = prof_cfg.get("test_analysis_default_policy")
+            change_repos = tr_info.get("change_repos") or []
+            current_rules_sha: str | None = None
+            rules_check_status: str | None = None
             if outcome == "succeeded" and change_repos and self.cfg.code_roots:
                 try:
                     snap = build_review_snapshot(
                         repos=change_repos,
                         code_roots=self.cfg.code_roots,
                         extra_noise=self.cfg.extra_noise_patterns,
+                        include_untracked_texts=(active_role in ("code-review", "development", "test-analysis")),
                     )
                     flat_files: list[str] = []
                     for rs in snap["snapshots"]:
                         flat_files.extend(rs["changed_files"])
                         flat_files.extend(f"{rs['repo']}/{cf}" for cf in rs["changed_files"])
                     changed_files = flat_files
+                    if protected and active_role == "development" and (
+                            payload_json.get("code_tree_sha") != snap["code_tree_sha"] or
+                            (tr_info.get("target_branch") and any(r["branch"] != tr_info["target_branch"] for r in snap["snapshots"]))):
+                        raise BridgeError("DEVELOPMENT_SNAPSHOT_STALE", "回执后分支或代码已变化，请由开发重新核验。")
+                    if active_role == "development":
+                        file_index = delta_index(snap)
+                    if (active_role in ("code-review", "test-analysis") and tr_info.get("target_branch")
+                            and any(r["branch"] != tr_info["target_branch"] for r in snap["snapshots"])):
+                        raise BridgeError("BRANCH_MISMATCH", "本轮取证后仓库分支已变化。")
+                    if active_role == "code-review":
+                        frozen = (inspected.get("active_run") or {}).get("handoff") or {}
+                        start = (frozen.get("workspace") or {}).get("start_snapshot")
+                        supplied = payload_json.get("code_tree_sha")
+                        if any(value and value != snap["code_tree_sha"] for value in (start, supplied)):
+                            raise BridgeError("REVIEW_SNAPSHOT_STALE", "评审期间代码指纹已变化，请重新评审。")
                     if active_role == "test-analysis":
+                        ws_dir = self.store.get_workspace_dir(
+                            Path(self.cfg.workspace_root), str(st_info.get("story_key") or ""), str(tr_info.get("track_key") or "")
+                        )
+                        ta_dir = ws_dir / "tracks" / str(tr_info.get("track_key") or "") / "03-test" / execution_id
+                        lock_p = ta_dir / ".snapshot-lock.json"
+                        if lock_p.is_file():
+                            lock_data = json.loads(lock_p.read_text(encoding="utf-8"))
+                            if lock_data.get("code_tree_sha") and lock_data["code_tree_sha"] != snap["code_tree_sha"]:
+                                raise BridgeError(
+                                    "TEST_SNAPSHOT_STALE",
+                                    "测试分析期间本地代码指纹（含 base_commit 与 diff_sha256）较第一步取证时已发生变化，拒绝登记旧证据。",
+                                )
                         rec_sha = payload_json.get("code_tree_sha")
                         if isinstance(rec_sha, dict) and rec_sha and rec_sha != snap["code_tree_sha"]:
                             raise BridgeError(
                                 "TEST_SNAPSHOT_STALE",
                                 "测试分析期间本地代码指纹发生变化，拒绝将旧证据登记为当前结果，请重新执行测试分析。",
                             )
+                        rl_p = ta_dir / ".rules-lock.json"
+                        if rl_p.is_file():
+                            rl = json.loads(rl_p.read_text(encoding="utf-8"))
+                            live_rules = self._compute_live_test_rules(
+                                manager=manager,
+                                stack_profile=str(tr_info.get("stack_profile") or ""),
+                                role="test-analysis",
+                                change_repos=change_repos,
+                                snap=snap,
+                                extra_files=list(rl.get("extra_files") or []),
+                                extra_tags=list(rl.get("extra_tags") or []),
+                            )
+                            current_rules_sha = live_rules["rules_sha256"]
+                            rules_check_status = "verified"
+                            if rl.get("rules_sha256") and current_rules_sha != rl.get("rules_sha256"):
+                                raise BridgeError(
+                                    "TEST_RULES_STALE",
+                                    "规范规则自第二步选规后已发生变化（新增/修改/移除），拒绝登记过期测试分析结果。",
+                                )
                     if active_role in ("code-review", "development"):
                         test_signals = classify_snapshot_risk_signals(snap)
-                    if "code_tree_sha" not in payload_json:
+                        current_rules_sha, rules_check_status = self._probe_current_rules_for_track(
+                            story_key=str(st_info.get("story_key") or ""),
+                            track_key=str(tr_info.get("track_key") or ""),
+                            stack_profile=str(tr_info.get("stack_profile") or ""),
+                            change_repos=change_repos,
+                        )
+                    if active_role == "development" or (not protected and "code_tree_sha" not in payload_json):
                         payload_json = {**payload_json, "code_tree_sha": snap["code_tree_sha"]}
                 except BridgeError as exc:
-                    if exc.code == "TEST_SNAPSHOT_STALE":
+                    if protected or active_role in ("test-analysis", "code-review") or exc.code in ("TEST_SNAPSHOT_STALE", "TEST_RULES_STALE"):
                         raise
                     pass
+            elif outcome == "succeeded" and active_role == "test-analysis" and not change_repos:
+                current_rules_sha, rules_check_status = self._probe_current_rules_for_track(
+                    story_key=str(st_info.get("story_key") or ""),
+                    track_key=str(tr_info.get("track_key") or ""),
+                    stack_profile=str(tr_info.get("stack_profile") or ""),
+                    change_repos=[],
+                    execution_id=execution_id,
+                )
 
             data = self.api.request(
                 "POST",
@@ -595,7 +848,15 @@ class SpecHubBridgeRuntime:
                     "engine_session_id": resolved_session_id,
                     "result_json": payload_json,
                     "changed_files": changed_files,
+                    "file_index": file_index,
+                    "evidence_probes": check_evidence(payload_json, self.cfg.code_roots, change_repos)
+                        if outcome == "succeeded" and (active_role in ("development", "code-review")
+                            or (active_role == "design" and frozen_contract.get("knowledge")))
+                        and self.cfg.code_roots else {},
                     "test_analysis_signals": test_signals,
+                    "stack_default_policy": stack_default_policy,
+                    "current_rules_sha256": current_rules_sha,
+                    "rules_check_status": rules_check_status,
                     "duration_ms": resolved_duration_ms,
                     **usage,
                 },
@@ -624,8 +885,18 @@ class SpecHubBridgeRuntime:
                 json_body={"expected_version": expected_version, "action": action, "payload": payload},
                 is_write=True,
             )
-            if action in ("cancel_story", "cancel_track"):
-                self.store.release_track_locks(track_id)
+            if action in ("cancel_story", "cancel_track", "complete_delivery"):
+                # Older servers omit cancelled_track_ids. Independently check each local owner.
+                ids = data.get("cancelled_track_ids") if action == "cancel_story" else [track_id]
+                try:
+                    checked = reconcile(self.store, self.api, track_ids=set(ids) if ids else None)
+                    data["local_locks_released"] = sum(row["released"] for row in checked)
+                    data["locks_retained"] = [dict(track_id=r["track_id"], reason=r["state"])
+                                              for r in checked if not r["released"]]
+                except Exception:
+                    # The remote user decision has committed. Never encourage a blind replay.
+                    data["lock_warning"] = "服务端已处理，请用 spechub locks 核实本机锁。"
+
             return "orchestrator", track_id, None, data
 
         return self._execute_audited("task_user_event", _run)
@@ -656,7 +927,7 @@ class SpecHubBridgeRuntime:
             injected_sha = False
             if gate_type in ("confirm_code", "git_authorize") and self.cfg.code_roots:
                 try:
-                    tr_info_prefetched = self.api.request("GET", f"/api/v1/tracks/{track_id}", timeout=4.0)
+                    tr_info_prefetched = self._track_info(track_id, timeout=4.0)
                     ch_repos = (tr_info_prefetched.get("track") or {}).get("change_repos") or []
                     if ch_repos:
                         live_snap = build_review_snapshot(
@@ -699,6 +970,21 @@ class SpecHubBridgeRuntime:
                 canonical = json.dumps(effective_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+            cur_rules_sha_gate: str | None = None
+            rules_status_gate: str | None = None
+            if gate_type == "confirm_code":
+                tr_meta = tr_info_prefetched or self._track_info(track_id, timeout=4.0)
+                st_meta = tr_meta.get("story") or {}
+                tk_meta = tr_meta.get("track") or {}
+                ta_meta = tr_meta.get("test_analysis") or {}
+                cur_rules_sha_gate, rules_status_gate = self._probe_current_rules_for_track(
+                    story_key=str(st_meta.get("story_key") or ""),
+                    track_key=str(tk_meta.get("track_key") or ""),
+                    stack_profile=str(tk_meta.get("stack_profile") or ""),
+                    change_repos=list(tk_meta.get("change_repos") or []),
+                    execution_id=ta_meta.get("execution_id"),
+                )
+
             data = self.api.request(
                 "POST",
                 "/api/v1/gates",
@@ -709,15 +995,18 @@ class SpecHubBridgeRuntime:
                     "summary": summary,
                     "payload": effective_payload,
                     "payload_sha256": sha,
+                    "current_rules_sha256": cur_rules_sha_gate,
+                    "rules_check_status": rules_status_gate,
                 },
                 is_write=True,
             )
             data["payload_sha256"] = sha
-            data["web_gate_url"] = f"{self.cfg.server_url.rstrip('/')}/board"
+            data["web_gate_url"] = f"{self.cfg.server_url.rstrip('/')}/board#/detail/{track_id}?tab=confirm"
             data["bridge_code_version"] = BRIDGE_CODE_VERSION
             resolved_sess_id: str | None = (orchestrator_session_id or bound_orch_sid or "").strip() or None
             if self._foreground_v1:
-                data["auto_wake"] = {"enabled": False, "reason": "OpenCode 1.x 使用前台 task 和 gate_wait"}
+                self._gate_tracks[track_id] = data["gate_id"]
+                data["auto_wake"] = {"enabled": False, "reason": "先调用一次 gate_wait，超时后由 1.x 本地插件继续监听"}
             elif self._cfg_from_disk:
                 auto_wake_info: dict[str, Any] = {"enabled": False, "reason": "未检测到本地 OpenCode 后台服务"}
                 oc_url = discover_opencode_url(self.cfg.opencode_server_url)
@@ -725,15 +1014,16 @@ class SpecHubBridgeRuntime:
                     story_key = ""
                     expected_dirs: list[str] = []
                     try:
-                        tr_info = tr_info_prefetched or self.api.request("GET", f"/api/v1/tracks/{track_id}", timeout=3.0)
+                        tr_info = tr_info_prefetched or self._track_info(track_id, timeout=3.0)
                         story_key = str((tr_info.get("story") or {}).get("story_key") or "")
                         ch_repos = (tr_info.get("track") or {}).get("change_repos") or []
                         for cr in self.cfg.code_roots or []:
                             expected_dirs.append(str(Path(cr).expanduser().resolve()))
-                            for rn in ch_repos:
-                                p_repo = (Path(cr).expanduser() / str(rn)).resolve()
-                                if p_repo.is_dir():
-                                    expected_dirs.append(str(p_repo))
+                        for rn in ch_repos:
+                            try:
+                                expected_dirs.append(str(resolve_repo_path(rn, self.cfg.code_roots)[0]))
+                            except BridgeError:
+                                continue
                     except Exception:  # noqa: BLE001
                         story_key = ""
                     if story_key:
@@ -828,7 +1118,19 @@ class SpecHubBridgeRuntime:
                 params={"wait": bounded},
                 timeout=float(bounded) + 10.0,
             )
-            return "orchestrator", None, None, data
+            if self._foreground_v1:
+                from spechub_bridge.gate_follow import current_gate
+                track = data.get("track_id") or next(
+                    (tid for tid, gid in self._gate_tracks.copy().items() if gid == gate_id), None
+                )
+                data = current_gate(data)
+                if track:
+                    data["track_id"] = track
+                    if data.get("status") == "pending":
+                        self._gate_tracks[track] = data["gate_id"]
+                    elif self._gate_tracks.get(track) == gate_id:
+                        self._gate_tracks.pop(track, None)
+            return "orchestrator", data.get("track_id"), None, data
 
         return self._execute_audited("gate_wait", _run)
 
@@ -843,56 +1145,202 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "spec_get_rules")
+            manager = specialists.bound(self.cfg, self.pack_mgr, ctx)
             merged_files = list(changed_files or [])
-            merged_tags = list(extra_tags or [])
-            diff_text = ""
+            merged_tags = list(extra_tags or []) + list((ctx.get("work") or {}).get("risk_tags", []))
 
             # Enrich rule selection with local diff content & risk tags so diff-regex rules
             # (e.g. file handling / third-party calls in Service-only edits) are never missed.
-            change_repos = ctx.get("change_repos") or []
-            if change_repos and self.cfg.code_roots and ctx["role"] in ("test-analysis", "code-review", "development"):
-                # For test-analysis, only inspect local diff after Step-1 baseline is saved
-                allow_snap = True
-                if ctx["role"] == "test-analysis":
-                    ws_dir = self.store.get_workspace_dir(
-                        Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"]
+            change_repos = list(ctx.get("change_repos") or [])
+            if ctx["role"] == "test-analysis":
+                ws_dir = self.store.ensure_workspace_dir(
+                    Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"]
+                )
+                ta_dir = ws_dir / "tracks" / ctx["track_key"] / "03-test" / ctx["execution_id"]
+                plan_p = ta_dir / "test-plan.json"
+                if plan_p.is_file():
+                    self._verify_plan_lock(ctx, plan_p)
+                if not plan_p.is_file():
+                    # Step 1: read-only requirement baseline rules (NEVER marks Step-2 complete!)
+                    live = self._compute_live_test_rules(
+                        manager=manager,
+                        stack_profile=ctx["stack_profile"],
+                        role="test-analysis",
+                        change_repos=[],
+                        extra_files=merged_files,
+                        extra_tags=merged_tags,
                     )
-                    plan_p = ws_dir / "tracks" / ctx["track_key"] / "03-test" / ctx["execution_id"] / "test-plan.json"
-                    allow_snap = plan_p.is_file()
-                if allow_snap:
+                    ta_dir.mkdir(parents=True, exist_ok=True)
+                    (ta_dir / ".rules-step1.json").write_text(
+                        json.dumps(
+                            {
+                                "phase": "step1",
+                                "rules_sha256": live["rules_sha256"],
+                                "rule_codes": live["rule_codes"],
+                                "pack_missing": live["pack_missing"],
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    self._ack_spec_on_server(
+                        ctx["run_id"],
+                        ctx["spec_bundle_id"] or "",
+                        live["rule_codes"],
+                        test_evidence={
+                            "phase": "step1",
+                            "rules_sha256": live["rules_sha256"],
+                            "rule_codes": live["rule_codes"],
+                            "pack_missing": live["pack_missing"],
+                        },
+                    )
+                    return (
+                        ctx["role"],
+                        ctx["track_id"],
+                        ctx["run_id"],
+                        {
+                            "spec_bundle_id": ctx["spec_bundle_id"],
+                            "phase": "step1",
+                            "acknowledged": True,
+                            "pack_missing": live["pack_missing"],
+                            "rules_sha256": live["rules_sha256"],
+                            "rule_count": len(live["rules"]),
+                            "rules": live["rules"],
+                        },
+                    )
+
+                # Step 2: test-plan.json exists -> MUST bind to verified full-repo snapshot (fail closed!)
+                plan_obj = json.loads(plan_p.read_text(encoding="utf-8"))
+                plan_sha = self._canonical_sha256(plan_obj)
+                snap: dict[str, Any] | None = None
+                snapshot_ok = False
+                snap_code_tree: dict[str, Any] = {}
+                if change_repos:
+                    if not self.cfg.code_roots:
+                        raise BridgeError(
+                            "TEST_SNAPSHOT_FAILED",
+                            "当前 Track 存在变更仓库但未配置 code_roots，无法完成第二步代码取证与规则装配。",
+                        )
                     try:
                         snap = build_review_snapshot(
                             repos=change_repos,
                             code_roots=self.cfg.code_roots,
                             extra_noise=self.cfg.extra_noise_patterns,
+                            include_untracked_texts=True,
                         )
-                        diff_chunks: list[str] = []
-                        for rs in snap.get("snapshots") or []:
-                            for cf in rs.get("changed_files") or []:
-                                if cf not in merged_files:
-                                    merged_files.append(cf)
-                            d_txt = rs.get("diff_text") or rs.get("diff")
-                            if d_txt:
-                                diff_chunks.append(str(d_txt))
-                        diff_text = "\n".join(diff_chunks)
-                        sig = classify_snapshot_risk_signals(snap)
-                        for t in sig.get("risk_tags") or []:
-                            if t not in merged_tags:
-                                merged_tags.append(t)
-                    except BridgeError:
-                        pass
+                    except BridgeError as exc:
+                        raise BridgeError(
+                            "TEST_SNAPSHOT_FAILED",
+                            f"第二步取证快照失败，拒绝退回首轮规则：{exc.message}",
+                            details={"inner_code": exc.code},
+                        ) from exc
+                    lock_p = ta_dir / ".snapshot-lock.json"
+                    if lock_p.is_file():
+                        lock_data = json.loads(lock_p.read_text(encoding="utf-8"))
+                        if lock_data.get("plan_sha256") and lock_data["plan_sha256"] != plan_sha:
+                            raise BridgeError("TEST_BASELINE_MISMATCH", "快照锁定的 plan_sha256 与当前 test-plan.json 不一致。")
+                        if lock_data.get("code_tree_sha") and lock_data["code_tree_sha"] != snap["code_tree_sha"]:
+                            raise BridgeError("TEST_SNAPSHOT_STALE", "本地代码自首次快照取证后已发生变化，请重新执行测试分析。")
+                    else:
+                        ta_dir.mkdir(parents=True, exist_ok=True)
+                        lock_p.write_text(
+                            json.dumps(
+                                {
+                                    "plan_sha256": plan_sha,
+                                    "code_tree_sha": snap["code_tree_sha"],
+                                    "unreadable_files": [
+                                        f"{rs.get('repo') or ''}/{uf}".lstrip("/")
+                                        for rs in snap.get("snapshots") or []
+                                        for uf in (rs.get("unreadable_untracked_files") or [])
+                                    ],
+                                },
+                                ensure_ascii=False,
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
+                    snap_code_tree = snap["code_tree_sha"]
+                    snapshot_ok = True
 
-            prof = self.pack_mgr.load_profile(ctx["stack_profile"])
+                live = self._compute_live_test_rules(
+                    manager=manager,
+                    stack_profile=ctx["stack_profile"],
+                    role="test-analysis",
+                    change_repos=change_repos,
+                    snap=snap,
+                    extra_files=merged_files,
+                    extra_tags=merged_tags,
+                )
+                step2_lock = {
+                    "bound_projects": bool(manager.projects),
+                    "phase": "step2",
+                    "plan_sha256": plan_sha,
+                    "snapshot_ok": snapshot_ok,
+                    "code_tree_sha": snap_code_tree,
+                    "rules_sha256": live["rules_sha256"],
+                    "rule_codes": live["rule_codes"],
+                    "pack_missing": live["pack_missing"],
+                    "unreadable_files": live["unreadable_files"],
+                    "extra_files": list(merged_files),
+                    "extra_tags": list(merged_tags),
+                }
+                ta_dir.mkdir(parents=True, exist_ok=True)
+                (ta_dir / ".rules-lock.json").write_text(
+                    json.dumps(step2_lock, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                self._ack_spec_on_server(
+                    ctx["run_id"],
+                    ctx["spec_bundle_id"] or "",
+                    live["rule_codes"],
+                    test_evidence=step2_lock,
+                )
+                return (
+                    ctx["role"],
+                    ctx["track_id"],
+                    ctx["run_id"],
+                    {
+                        "spec_bundle_id": ctx["spec_bundle_id"],
+                        "phase": "step2",
+                        "acknowledged": True,
+                        "snapshot_ok": snapshot_ok,
+                        "pack_missing": live["pack_missing"],
+                        "unreadable_files": live["unreadable_files"],
+                        "rules_sha256": live["rules_sha256"],
+                        "rule_count": len(live["rules"]),
+                        "rules": live["rules"],
+                    },
+                )
+
+            snap = None
+            if change_repos and self.cfg.code_roots and ctx["role"] in ("code-review", "development"):
+                try:
+                    snap = build_review_snapshot(
+                        repos=change_repos,
+                        code_roots=self.cfg.code_roots,
+                        extra_noise=self.cfg.extra_noise_patterns,
+                        include_untracked_texts=True,
+                    )
+                except BridgeError:
+                    if (ctx.get("specialist") or {}).get("rules"):
+                        raise
+
+            if manager.projects and ctx["role"] in ("design", "development", "code-review"):
+                root = self.store.get_workspace_dir(Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"])
+                sql_dir = root / "tracks" / ctx["track_key"] / "02-design"
+                merged_files.extend("02-design/" + f.name for f in sorted(sql_dir.glob("*.sql")))
+            prof = manager.load_profile(ctx["stack_profile"])
             pack_missing = not bool(prof)
-            rules = self.pack_mgr.select_rules_for_context(
-                stack_profile=ctx["stack_profile"],
-                role=ctx["role"],
-                changed_files=merged_files or None,
-                diff_text=diff_text,
-                extra_tags=merged_tags or None,
-            )
+            rules = manager.select_snapshot(ctx["stack_profile"], ctx["role"], snap, merged_files, merged_tags)
             codes = [r["rule_code"] for r in rules]
-            self._ack_spec_on_server(ctx["run_id"], ctx["spec_bundle_id"] or "", codes)
+            rules_sha = self._canonical_sha256(rules)
+            contract = ctx.get("specialist") or {}
+            selection = None
+            if contract.get("rules") and ctx["role"] == "development":
+                selection = dict(content_sha256=contract["manifest"]["content_sha256"],
+                                 rules_sha256=rules_sha, rule_codes=codes, code_tree_sha=(snap or {}).get("code_tree_sha", {}))
+            self._ack_spec_on_server(ctx["run_id"], ctx["spec_bundle_id"] or "", codes, selection=selection)
             return (
                 ctx["role"],
                 ctx["track_id"],
@@ -900,7 +1348,10 @@ class SpecHubBridgeRuntime:
                 {
                     "spec_bundle_id": ctx["spec_bundle_id"],
                     "acknowledged": True,
+                    **({"incremental": True, "loaded_rule_codes": sorted(set(ctx.get("loaded_rule_codes") or []) | set(codes)),
+                        "content_sha256": selection["content_sha256"]} if selection else {}),
                     "pack_missing": pack_missing,
+                    "rules_sha256": rules_sha,
                     "rule_count": len(rules),
                     "rules": rules,
                 },
@@ -917,17 +1368,18 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "spec_lint_files")
+            manager = specialists.bound(self.cfg, self.pack_mgr, ctx)
             enforce_spec_admission_gate(
                 run_ctx=ctx,
                 ack_spec_bundle_id=ack_spec_bundle_id,
-                pack_mgr=self.pack_mgr,
+                pack_mgr=manager,
                 ack_callback=self._ack_spec_on_server,
             )
             ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"])
             design_dir = ws_dir / "tracks" / ctx["track_key"] / "02-design"
             target_repos = repos if repos is not None else (ctx["change_repos"] if ctx["role"] != "design" else [])
 
-            adapter_name, findings, triggered_codes, scan_meta = self.pack_mgr.run_diff_scoped_linters(
+            adapter_name, findings, triggered_codes, scan_meta = manager.run_diff_scoped_linters(
                 stack_profile=ctx["stack_profile"],
                 repos=target_repos,
                 code_roots=self.cfg.code_roots,
@@ -953,6 +1405,11 @@ class SpecHubBridgeRuntime:
                 },
                 is_write=True,
             )
+            if (ctx.get("specialist") or {}).get("rules") and ctx["role"] == "development":
+                synced["loaded_rule_codes"] = sorted(set(ctx.get("loaded_rule_codes") or []) | set(triggered_codes))
+                selection = ctx.get("rule_selection") or {}
+                synced["reselect_required"] = (selection.get("code_tree_sha") != scan_meta.get("code_tree_sha")
+                                               or not set(triggered_codes) <= set(selection.get("rule_codes", [])))
             return ctx["role"], ctx["track_id"], ctx["run_id"], {"linter_adapter": adapter_name, **scan_meta, **synced}
 
         return self._execute_audited("spec_lint_files", _run)
@@ -983,6 +1440,8 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             self._forbid_worker_token_on_master(run_token, "repo_root")
+            if track_id:
+                self._track_info(track_id)
             res = inspect_repos_root(
                 code_roots=self.cfg.code_roots,
                 workspace_root=self.cfg.workspace_root,
@@ -1005,30 +1464,44 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "git_prepare_branch")
+            manager = specialists.bound(self.cfg, self.pack_mgr, ctx)
             enforce_spec_admission_gate(
                 run_ctx=ctx,
                 ack_spec_bundle_id=ack_spec_bundle_id,
-                pack_mgr=self.pack_mgr,
+                pack_mgr=manager,
                 ack_callback=self._ack_spec_on_server,
             )
-            res = prepare_clean_branches(
-                change_repos=ctx["change_repos"],
-                code_roots=self.cfg.code_roots,
-                branch_name=branch_name,
-                base_ref=base_ref,
-                story_key=ctx["story_key"],
-                track_id=ctx["track_id"],
-                existing_target_branch=ctx.get("target_branch"),
-                store=self.store,
-                extra_noise=self.cfg.extra_noise_patterns,
-                allow_rename=allow_rename,
-            )
-            self.api.request(
-                "PATCH",
-                f"/api/v1/tracks/{ctx['track_id']}/git-meta",
-                json_body={"target_branch": branch_name},
-                is_write=True,
-            )
+            paths = {str(resolve_repo_path(name, self.cfg.code_roots)[0].resolve()) for name in ctx["change_repos"]}
+            checked = reconcile(self.store, self.api, paths=paths)
+            for owner in checked:
+                if owner["track_id"] != ctx["track_id"] and not owner["released"]:
+                    raise BridgeError(
+                        "LOCAL_REPO_LOCKED",
+                        f"仓库仍由 {owner['story_key']} 占用 ({owner['state']})。请由开发者运行 spechub locks 核实，禁止改库。",
+                        details={"locked_by_story": owner["story_key"], "locked_by_track": owner["track_id"],
+                                 "lock_state": owner["state"], "error": owner.get("error")},
+                    )
+            with track_operation(self.store, ctx["track_id"]):
+                # An intervening web cancellation invalidates the original token.
+                self._verify_worker_token(run_token, "git_prepare_branch")
+                res = prepare_clean_branches(
+                    change_repos=ctx["change_repos"],
+                    code_roots=self.cfg.code_roots,
+                    branch_name=branch_name,
+                    base_ref=base_ref,
+                    story_key=ctx["story_key"],
+                    track_id=ctx["track_id"],
+                    existing_target_branch=ctx.get("target_branch"),
+                    store=self.store,
+                    extra_noise=self.cfg.extra_noise_patterns,
+                    allow_rename=allow_rename,
+                )
+                self.api.request(
+                    "PATCH",
+                    f"/api/v1/tracks/{ctx['track_id']}/git-meta",
+                    json_body={"target_branch": branch_name},
+                    is_write=True,
+                )
             return ctx["role"], ctx["track_id"], ctx["run_id"], res
 
         return self._execute_audited("git_prepare_branch", _run)
@@ -1038,6 +1511,9 @@ class SpecHubBridgeRuntime:
         *,
         run_token: str,
         repos: list[str] | None = None,
+        view: Literal["full", "summary", "files", "diff"] = "full",
+        suffix: str = "", path: str = "", repo: str = "",
+        offset: int = 0, limit: int | None = None, expected_sha: str = "",
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "git_review_snapshot")
@@ -1053,19 +1529,80 @@ class SpecHubBridgeRuntime:
                         "测试分析必须先完成第一步（根据需求基线调用 test_plan_save 保存 test-plan.json），"
                         "之后才开放 git_review_snapshot 读取代码实现！",
                     )
-                if repos:
-                    unauthorized = [r for r in repos if allowed_repos and r not in allowed_repos]
-                    if unauthorized:
-                        raise BridgeError(
-                            "REPO_FORBIDDEN",
-                            f"测试分析无权访问未授权仓库: {unauthorized}（本 Track 授权仓库: {allowed_repos}）。",
-                        )
+                self._verify_plan_lock(ctx, plan_p)
+            if repos and not set(repos).issubset(allowed_repos):
+                raise BridgeError("REPO_FORBIDDEN", "只能读取本轨道的授权变更仓库。")
             targets = repos or allowed_repos
             res = build_review_snapshot(
                 repos=targets,
                 code_roots=self.cfg.code_roots,
                 extra_noise=self.cfg.extra_noise_patterns,
             )
+            if ctx["role"] in ("code-review", "test-analysis") and ctx.get("target_branch"):
+                if any(r["branch"] != ctx["target_branch"] for r in res["snapshots"]):
+                    raise BridgeError("BRANCH_MISMATCH", "当前仓库分支与本轮授权分支不一致。")
+            if ctx["role"] == "test-analysis":
+                ws_dir = self.store.get_workspace_dir(
+                    Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"]
+                )
+                ta_dir = ws_dir / "tracks" / ctx["track_key"] / "03-test" / ctx["execution_id"]
+                lock_p = ta_dir / ".snapshot-lock.json"
+                if lock_p.is_file():
+                    lock_data = json.loads(lock_p.read_text(encoding="utf-8"))
+                    locked_sha = lock_data.get("code_tree_sha") or {}
+                    for r_name, r_info in res["code_tree_sha"].items():
+                        if r_name in locked_sha and locked_sha[r_name] != r_info:
+                            raise BridgeError(
+                                "TEST_SNAPSHOT_STALE",
+                                f"仓库 {r_name} 在本轮测试分析取证后发生了变更，请重新执行测试分析。",
+                            )
+                else:
+                    # Capture authoritative full-repo snapshot lock on first Step-2 read
+                    plan_sha = self._canonical_sha256(json.loads(plan_p.read_text(encoding="utf-8")))
+                    full_repos = allowed_repos or targets
+                    full_snap = (
+                        res
+                        if set(full_repos) == set(targets)
+                        else build_review_snapshot(
+                            repos=full_repos,
+                            code_roots=self.cfg.code_roots,
+                            extra_noise=self.cfg.extra_noise_patterns,
+                            include_untracked_texts=True,
+                        )
+                    )
+                    if full_snap is res:
+                        meta_snap = build_review_snapshot(
+                            repos=full_repos,
+                            code_roots=self.cfg.code_roots,
+                            extra_noise=self.cfg.extra_noise_patterns,
+                            include_untracked_texts=True,
+                        )
+                    else:
+                        meta_snap = full_snap
+                    lock_p.write_text(
+                        json.dumps(
+                            {
+                                "plan_sha256": plan_sha,
+                                "code_tree_sha": meta_snap["code_tree_sha"],
+                                "unreadable_files": [
+                                    f"{rs.get('repo') or ''}/{uf}".lstrip("/")
+                                    for rs in meta_snap.get("snapshots") or []
+                                    for uf in (rs.get("unreadable_untracked_files") or [])
+                                ],
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+            focus = None
+            if (ctx["role"] == "test-analysis" and view == "files" and not offset
+                    and ctx.get("retest_locations") and set(targets) == set(allowed_repos)):
+                focus = retest_focus(res, ctx["retest_locations"])
+            res = snapshot_view(res, view, suffix=suffix, path=path, repo=repo,
+                                offset=offset, limit=limit, expected_sha=expected_sha)
+            if focus:
+                res["retest_focus"] = focus
             return ctx["role"], ctx["track_id"], ctx["run_id"], res
 
         return self._execute_audited("git_review_snapshot", _run)
@@ -1088,12 +1625,12 @@ class SpecHubBridgeRuntime:
             )
         if run_token and run_token.strip():
             ctx = self._verify_worker_token(run_token, tool_name)
-            inspected = self.api.request("GET", f"/api/v1/tracks/{ctx['track_id']}")
+            inspected = self._track_info(ctx['track_id'])
             return ctx["role"], ctx["track_id"], ctx["run_id"], gate_data, inspected
 
         if not track_id:
             raise BridgeError("INVALID_ARGUMENTS", f"总指挥直接触发 {tool_name} 时必须传入 track_id。")
-        inspected = self.api.request("GET", f"/api/v1/tracks/{track_id}")
+        inspected = self._track_info(track_id)
         return "orchestrator", track_id, None, gate_data, inspected
 
     def git_commit_push(
@@ -1106,27 +1643,36 @@ class SpecHubBridgeRuntime:
         push_remote: bool = True,
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
-            role, t_id, r_id, gate_data, inspected = self._resolve_gate_authorized_context(
+            role, t_id, r_id, gate_data, _ = self._resolve_gate_authorized_context(
                 tool_name="git_commit_push",
                 gate_id=gate_id,
                 expected_gate_types={"git_authorize"},
                 run_token=run_token,
                 track_id=track_id,
             )
-            tr = inspected["track"]
-            gate_sha = ((gate_data.get("payload") or {}).get("code_tree_sha")) if isinstance(gate_data.get("payload"), dict) else None
-            approved_sha = gate_sha if isinstance(gate_sha, dict) and gate_sha else (tr["code_tree_sha"] or {})
-            res = commit_and_push_repos(
-                change_repos=tr["change_repos"],
-                code_roots=self.cfg.code_roots,
-                expected_branch=tr["target_branch"] or "",
-                approved_code_tree_sha=approved_sha,
-                commit_message=commit_message,
-                track_id=t_id,
-                store=self.store,
-                push_remote=push_remote,
-                extra_noise=self.cfg.extra_noise_patterns,
-            )
+            with track_operation(self.store, t_id):
+                # Recheck under the same guard used by the lock reaper. A historical
+                # approval cannot authorize writes to a now cancelled/reassigned Track.
+                current = self._track_info(t_id)
+                tr = current["track"]
+                latest = current.get("latest_gate") or {}
+                if (tr["status"] != "active" or tr["current_stage"] != "COMMIT_CONFIRMING"
+                        or current["story"]["status"] == "cancelled"
+                        or latest.get("gate_id") != gate_id or latest.get("status") != "approved"):
+                    raise BridgeError("GATE_NOT_APPROVED", "原任务已失效或当前授权已变化，禁止提交。")
+                gate_sha = (gate_data.get("payload") or {}).get("code_tree_sha")
+                approved_sha = gate_sha if isinstance(gate_sha, dict) and gate_sha else (tr["code_tree_sha"] or {})
+                res = commit_and_push_repos(
+                    change_repos=tr["change_repos"],
+                    code_roots=self.cfg.code_roots,
+                    expected_branch=tr["target_branch"] or "",
+                    approved_code_tree_sha=approved_sha,
+                    commit_message=commit_message,
+                    track_id=t_id,
+                    store=self.store,
+                    push_remote=push_remote,
+                    extra_noise=self.cfg.extra_noise_patterns,
+                )
             self.api.request(
                 "POST",
                 f"/api/v1/gates/{gate_id}/delivery-receipt",
@@ -1212,6 +1758,7 @@ class SpecHubBridgeRuntime:
         *,
         run_token: str,
         files: list[dict[str, Any]],
+        finalize_shas: dict[str, str] | None = None,
         story_title: str | None = None,
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
@@ -1227,7 +1774,7 @@ class SpecHubBridgeRuntime:
             )
             if ws_dir.name.startswith(".pending-") and not effective_title:
                 try:
-                    tr_info = self.api.request("GET", f"/api/v1/tracks/{ctx['track_id']}", timeout=3.0)
+                    tr_info = self._track_info(ctx['track_id'], timeout=3.0)
                     srv_title = str((tr_info.get("story") or {}).get("title") or "").strip()
                     if srv_title and not srv_title.startswith("需求-"):
                         ws_dir = self.store.ensure_workspace_dir(
@@ -1242,6 +1789,8 @@ class SpecHubBridgeRuntime:
             shared_uploads: list[dict[str, Any]] = []
             track_uploads: list[dict[str, Any]] = []
             manifest_entries: list[str] = []
+            writes = {}
+            receipt_dest = None
 
             for raw_item in files:
                 f_item = raw_item.model_dump() if isinstance(raw_item, BaseModel) else dict(raw_item)
@@ -1285,6 +1834,11 @@ class SpecHubBridgeRuntime:
                     if not rel.startswith(expected_prefix):
                         rel = f"{expected_prefix}{rel}"
                     rel_after_track = rel[len(expected_prefix) :]
+                    if rel_after_track.lower().startswith("context/"):
+                        raise BridgeError("ROLE_FORBIDDEN", "交接文件由系统生成，禁止通过产物接口改写。")
+                    if (rel_after_track.lower().startswith(".receipts/")
+                            and rel_after_track != f".receipts/{ctx['execution_id']}.json"):
+                        raise BridgeError("ROLE_FORBIDDEN", "只能写入本轮执行的回执。")
                     if role == "test-analysis":
                         exec_id = ctx["execution_id"]
                         allowed_test_files = {
@@ -1311,21 +1865,61 @@ class SpecHubBridgeRuntime:
                 dest = (ws_dir / rel).resolve()
                 if not dest.is_relative_to(ws_dir):
                     raise BridgeError("INVALID_ARTIFACT_PATH", "产物路径越界。")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-
-                if "content" in f_item and f_item["content"] is not None:
-                    dest.write_text(str(f_item["content"]), encoding="utf-8")
-                elif not dest.is_file():
+                if f_item.get("content") is not None:
+                    text_body = str(f_item["content"])
+                    writes[dest] = text_body
+                elif dest.is_file():
+                    text_body = dest.read_text(encoding="utf-8")
+                else:
                     raise BridgeError("ARTIFACT_NOT_FOUND", f"本地工作区未找到待提交文件: {dest}，也可直接在 content 字段传入正文。")
 
-                text_body = dest.read_text(encoding="utf-8")
+                if not is_shared_req and rel_after_track.startswith(".receipts/"):
+                    if receipt_dest is not None:
+                        raise BridgeError("RECEIPT_DUPLICATE", "每批仅能提交一份本轮回执。")
+                    if dest != ws_dir / rel:
+                        raise BridgeError("INVALID_ARTIFACT_PATH", "回执路径不可重定向。")
+                    receipt_dest = dest
+                    kind = "handoff_json"
+                    try:
+                        obj = parse_receipt(text_body, **ctx)
+                    except ReceiptError as exc:
+                        raise BridgeError(exc.code, f"{exc} 请修正本轮回执后重新调用 artifact_commit。") from exc
+                    if run_token in text_body:
+                        raise BridgeError("RECEIPT_SECRET", "请移除回执中的执行凭证并重新提交。")
+                    specialists.preflight(self.cfg, self.pack_mgr, ctx, obj, self._receipt_guard, self.store)
+                    if (ctx.get("specialist") or {}).get("preflight") and role == "development" and obj["outcome"] == "succeeded":
+                        text_body = json.dumps(obj, ensure_ascii=False, sort_keys=True)
+                        writes[dest] = text_body
                 sha = hashlib.sha256(text_body.encode("utf-8")).hexdigest()
+                if finalize_shas is not None and dest != receipt_dest and finalize_shas.get(rel) != sha:
+                    raise BridgeError("TEST_ARTIFACT_CHANGED", "已生成的测试文件发生变化，请重新核验。")
                 manifest_entries.append(f"{rel}:{sha}")
                 entry = {"rel_path": rel, "kind": kind, "sha256": sha, "content_text": text_body}
                 if is_shared_req:
                     shared_uploads.append(entry)
                 else:
                     track_uploads.append(entry)
+
+            # Validate the entire batch first. Publish the receipt last and atomically.
+            for dest, content in writes.items():
+                if dest != receipt_dest:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(content, encoding="utf-8")
+            def publish_receipt():
+                if receipt_dest not in writes:
+                    return
+                receipt_dest.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=receipt_dest.parent, delete=False) as fp:
+                    tmp = Path(fp.name)
+                try:
+                    tmp.write_text(writes[receipt_dest], encoding="utf-8")
+                    os.replace(tmp, receipt_dest)
+                finally:
+                    tmp.unlink(missing_ok=True)
+
+            strict_receipt = receipt_dest is not None and (ctx.get("specialist") or {}).get("preflight")
+            if finalize_shas is None and not strict_receipt:
+                publish_receipt()
 
             manifest_sha = hashlib.sha256("\n".join(sorted(manifest_entries)).encode("utf-8")).hexdigest()
             committed_list: list[dict[str, Any]] = []
@@ -1342,15 +1936,29 @@ class SpecHubBridgeRuntime:
                         json_body=payload,
                         is_write=True,
                     )
+                    if (finalize_shas is not None or strict_receipt) and (
+                        {a["rel_path"]: a["sha256"] for a in up_res["committed"]}
+                        != {a["rel_path"]: a["sha256"] for a in batch}
+                    ):
+                        if finalize_shas is None:
+                            raise BridgeError("RECEIPT_SYNC_UNKNOWN", "回执或产物未获完整确认，请核实服务端状态。")
+                        raise BridgeError("TEST_SYNC_INCOMPLETE", "服务端未确认全部产物，请重试 test_finalize。", retryable=True)
                     committed_list.extend(up_res["committed"])
                 except BridgeError as exc:
                     if exc.code == "OFFLINE_OR_TIMEOUT":
+                        if strict_receipt and finalize_shas is None:
+                            raise BridgeError("RECEIPT_SYNC_UNKNOWN", "同步状态未知，请核对本轮服务端回执，禁止重复派发。") from exc
+                        if finalize_shas is not None:
+                            # Only the checkpoint may retry. A stale outbox must never overwrite a newer report.
+                            raise BridgeError(exc.code, "测试报告已落盘，请仅用 run_token 重试 test_finalize。", retryable=True) from exc
                         self.store.enqueue_outbox(ctx["story_id"], payload)
                         sync_status = "queued_outbox"
                         committed_list.extend({"rel_path": b["rel_path"], "sha256": b["sha256"], "version": 0} for b in batch)
                     else:
                         raise
 
+            if finalize_shas is not None or strict_receipt:
+                publish_receipt()
             return (
                 role,
                 ctx["track_id"],
@@ -1413,11 +2021,17 @@ class SpecHubBridgeRuntime:
 
         return self._execute_audited("review_report_render", _run)
 
+    def _verify_plan_lock(self, ctx, path):
+        if ctx.get("test_scope_locked"):
+            sha = self._canonical_sha256(json.loads(path.read_text(encoding="utf-8")))
+            if ctx.get("test_plan_sha") != sha:
+                raise BridgeError("TEST_BASELINE_MISMATCH", "本地计划未锁定或与服务端基线不一致。")
+
     def test_plan_save(
         self,
         *,
         run_token: str,
-        plan: dict[str, Any],
+        plan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "test_plan_save")
@@ -1425,14 +2039,34 @@ class SpecHubBridgeRuntime:
                 Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"]
             )
             out_dir = ws_dir / "tracks" / ctx["track_key"] / "03-test" / ctx["execution_id"]
-            res = save_test_plan(plan, out_dir)
+            selected = plan
+            scope = {}
+            if ctx.get("test_scope_locked"):
+                body = {"run_token": run_token}
+                if plan is not None:
+                    body["plan"] = normalize_plan(plan)
+                scope = self.api.request("POST", "/api/v1/runs/test-plan", json_body=body, is_write=True)
+                selected = scope.get("plan")
+            if not selected:
+                raise BridgeError("TEST_PLAN_REQUIRED", "首轮尚无已保存计划，请传入 plan。")
+            res = save_test_plan(selected, out_dir)
+            if scope:
+                res.update(mode=scope["mode"], suite_version=scope["suite_version"])
+                if plan is None:
+                    res.update(plan=selected, locations=scope.get("locations", {}))
+                    if scope["mode"] == "retest":
+                        res["previous_rule_codes"] = scope.get("rule_refs", {})
             res["rel_path"] = f"tracks/{ctx['track_key']}/03-test/{ctx['execution_id']}/test-plan.json"
             return ctx["role"], ctx["track_id"], ctx["run_id"], res
 
         return self._execute_audited("test_plan_save", _run)
 
-    def test_report_render(
+    def test_report_render(self, *, run_token: str, result: dict[str, Any]) -> dict[str, Any]:
+        return self._prepare_test_report(run_token=run_token, result=result)
+
+    def _prepare_test_report(
         self,
+        resume: dict[str, Any] | None = None,
         *,
         run_token: str,
         result: dict[str, Any],
@@ -1445,29 +2079,117 @@ class SpecHubBridgeRuntime:
             exec_id = ctx["execution_id"]
             out_dir = ws_dir / "tracks" / ctx["track_key"] / "03-test" / exec_id
 
-            # Inspect authoritative Track scope & current local code_tree_sha before rendering
-            inspected = self.api.request("GET", f"/api/v1/tracks/{ctx['track_id']}")
+            # Inspect authoritative Track scope, MANDATORY Step-2 snapshot & rule locks, and LIVE rule re-selection!
+            inspected = self._track_info(ctx['track_id'])
             active_run = inspected.get("active_run") or {}
             loaded_codes = list(active_run.get("loaded_rule_codes") or [])
             change_repos = list(ctx.get("change_repos") or [])
 
+            plan_p = out_dir / "test-plan.json"
+            if not plan_p.is_file():
+                raise BridgeError("TEST_PLAN_REQUIRED", "尚未保存首轮业务预期基线 (test-plan.json)，请先调用 test_plan_save 后再生成测试报告。")
+            plan_sha_cur = self._canonical_sha256(json.loads(plan_p.read_text(encoding="utf-8")))
+
+            lock_p = out_dir / ".snapshot-lock.json"
+            locked_sha: dict[str, Any] | None = None
+            unreadable_files: list[str] = []
+            if lock_p.is_file():
+                lock_data = json.loads(lock_p.read_text(encoding="utf-8"))
+                locked_sha = lock_data.get("code_tree_sha")
+                unreadable_files = list(lock_data.get("unreadable_files") or [])
+                if lock_data.get("plan_sha256") and lock_data["plan_sha256"] != plan_sha_cur:
+                    raise BridgeError("TEST_BASELINE_MISMATCH", "快照锁定的 plan_sha256 与当前 test-plan.json 不一致。")
+            elif change_repos:
+                raise BridgeError(
+                    "TEST_SNAPSHOT_REQUIRED",
+                    "尚未调用 git_review_snapshot 或第二步 spec_get_rules 完成代码快照取证，禁止直接生成报告！",
+                )
+
+            rules_lock_p = out_dir / ".rules-lock.json"
+            if not rules_lock_p.is_file():
+                raise BridgeError(
+                    "TEST_STEP2_RULES_REQUIRED",
+                    "尚未在保存 test-plan.json 后完成第二步 spec_get_rules（基于真实代码与未跟踪文件正文装配规范），"
+                    "首轮规则或零规则不能替代第二步！",
+                )
+            rl = json.loads(rules_lock_p.read_text(encoding="utf-8"))
+            if rl.get("phase") != "step2":
+                raise BridgeError("TEST_STEP2_RULES_REQUIRED", "规则锁非第二步有效记录，请重新执行第二步 spec_get_rules。")
+            if rl.get("plan_sha256") != plan_sha_cur:
+                raise BridgeError("TEST_BASELINE_MISMATCH", "第二步规则锁定的 plan_sha256 与当前 test-plan.json 不一致。")
+
+            tr_obj = inspected.get("track") or {}
+            st_obj = inspected.get("story") or {}
+
+            live_snap: dict[str, Any] | None = None
             code_tree_sha: dict[str, Any] = {}
             if change_repos and self.cfg.code_roots:
-                snap = build_review_snapshot(
+                live_snap = build_review_snapshot(
                     repos=change_repos,
                     code_roots=self.cfg.code_roots,
                     extra_noise=self.cfg.extra_noise_patterns,
+                    include_untracked_texts=True,
                 )
-                code_tree_sha = snap["code_tree_sha"]
-            elif isinstance(inspected.get("track", {}).get("code_tree_sha"), dict):
-                code_tree_sha = dict(inspected["track"]["code_tree_sha"])
+                code_tree_sha = live_snap["code_tree_sha"]
+                if locked_sha and code_tree_sha != locked_sha:
+                    raise BridgeError("TEST_SNAPSHOT_STALE", "读取代码后本地快照发生变更，当前结果无法绑定到新代码版本，请重新执行测试分析。")
+                if rl.get("code_tree_sha") and rl["code_tree_sha"] != code_tree_sha:
+                    raise BridgeError("TEST_SNAPSHOT_STALE", "第二步选规快照与当前代码指纹不一致，请重新执行测试分析。")
+            elif change_repos:
+                raise BridgeError("TEST_SNAPSHOT_REQUIRED", "未配置 code_roots，无法校验本地代码快照。")
+            elif isinstance(tr_obj.get("code_tree_sha"), dict):
+                code_tree_sha = dict(tr_obj["code_tree_sha"])
+
+            # Problem C: Re-select rules from LIVE Pack right now and verify zero drift since Step-2!
+            live_rules = self._compute_live_test_rules(
+                manager=specialists.bound(self.cfg, self.pack_mgr, ctx),
+                stack_profile=ctx["stack_profile"],
+                role="test-analysis",
+                change_repos=change_repos,
+                snap=live_snap,
+                extra_files=list(rl.get("extra_files") or []),
+                extra_tags=list(rl.get("extra_tags") or []),
+            )
+            if rl.get("rules_sha256") and live_rules["rules_sha256"] != rl.get("rules_sha256"):
+                raise BridgeError(
+                    "TEST_RULES_STALE",
+                    "规范规则自第二步选规后已发生变化（新增/修改/移除），请重新调用第二步 spec_get_rules 并更新测试报告！",
+                    details={"locked_rules_sha256": rl.get("rules_sha256"), "live_rules_sha256": live_rules["rules_sha256"]},
+                )
+            rules_sha256 = live_rules["rules_sha256"]
+            pack_missing = bool(live_rules["pack_missing"])
+            merged_unreadable = sorted(set(unreadable_files) | set(live_rules["unreadable_files"]))
+            all_required_codes = list(dict.fromkeys([*loaded_codes, *live_rules["rule_codes"]]))
+
+            req_snap_sha = st_obj.get("req_snapshot_sha")
+            design_snap_sha = tr_obj.get("design_snapshot_sha")
+            contract_ver = int(st_obj.get("api_contract_version") or 0)
+            input_sha256 = self._canonical_sha256(
+                {
+                    "req_snapshot_sha": req_snap_sha,
+                    "design_snapshot_sha": design_snap_sha,
+                    "contract_version": contract_ver,
+                    "rules_sha256": rules_sha256,
+                }
+            )
 
             dec_depth = str(((inspected.get("test_analysis") or {}).get("depth")) or "full")
             if dec_depth not in ("full", "light"):
                 dec_depth = "full"
 
+            scope = None
+            if ctx.get("test_scope_locked"):
+                scope = self.api.request("POST", "/api/v1/runs/test-plan", json_body={"run_token": run_token})
+            if resume is not None:
+                baseline = resume["baseline"]
+                if (baseline.get("plan_sha256") != plan_sha_cur or baseline.get("input_sha256") != input_sha256
+                        or resume["code_tree_sha"] != code_tree_sha or resume["depth"] != dec_depth
+                        or resume["pack_missing"] != pack_missing
+                        or (scope and (resume.get("progress") or {}).get("suite_version") != scope.get("suite_version"))):
+                    raise BridgeError("TEST_BASELINE_MISMATCH", "续传时基线已变化，请重新核验。")
+                return ctx["role"], ctx["track_id"], ctx["run_id"], resume
             rendered = render_test_analysis_report(
-                result=result,
+                result=result, test_scope=scope,
                 output_dir=out_dir,
                 story_key=ctx["story_key"],
                 track_key=ctx["track_key"],
@@ -1476,7 +2198,17 @@ class SpecHubBridgeRuntime:
                 code_tree_sha=code_tree_sha,
                 code_roots=self.cfg.code_roots,
                 allowed_repos=change_repos,
-                required_rule_codes=loaded_codes,
+                required_rule_codes=all_required_codes,
+                locked_code_tree_sha=locked_sha,
+                rules_sha256=rules_sha256,
+                input_sha256=input_sha256,
+                req_snapshot_sha=req_snap_sha,
+                design_snapshot_sha=design_snap_sha,
+                contract_version=contract_ver,
+                pack_missing=pack_missing,
+                require_step2_lock=True,
+                step2_meta=rl,
+                unreadable_files=merged_unreadable,
             )
             # Attach canonical rel_paths for artifact_commit
             prefix = f"tracks/{ctx['track_key']}/03-test/{exec_id}"
@@ -1487,6 +2219,51 @@ class SpecHubBridgeRuntime:
             return ctx["role"], ctx["track_id"], ctx["run_id"], rendered
 
         return self._execute_audited("test_report_render", _run)
+
+    def test_finalize(self, *, run_token: str, result: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Keep validation and publication together. Only the orchestrator can record the outcome."""
+        def checked(response):
+            if not response["ok"]:
+                raise BridgeError(response["code"], response["message"], details=response.get("details"),
+                                  retryable=response.get("retryable", False), attached_rules=response.get("attached_rules"))
+            return response["data"]
+
+        def _run():
+            ctx = self._verify_worker_token(run_token, "test_finalize")
+            eid = ctx["execution_id"]
+            ws = self.store.ensure_workspace_dir(Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"])
+            prefix = f"tracks/{ctx['track_key']}/03-test/{eid}"
+            checkpoint = in_workspace(ws, f"{prefix}/.finalize.json")
+            receipt_keys = ("counts", "test_conclusion", "baseline", "depth", "artifact_shas", "code_tree_sha")
+            summary_keys = ("test_conclusion", "counts", "progress", "method", "executed_count",
+                            "has_rule_gap", "has_evidence_gap", "pack_missing", "depth")
+            if checkpoint.exists():
+                saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+                if saved["execution_id"] != eid or (
+                    result is not None and saved["result_digest"] != self._canonical_sha256(result)
+                ):
+                    raise BridgeError("TEST_FINALIZE_CONFLICT", "本轮已有报告，请省略 result 续传原报告。")
+                report = checked(self._prepare_test_report(run_token=run_token, result={}, resume=saved["report"]))
+            else:
+                if result is None:
+                    raise BridgeError("TEST_RESULT_REQUIRED", "本轮暂无可续传报告，请传入 result。")
+                rendered = checked(self.test_report_render(run_token=run_token, result=result))
+                report = {k: rendered[k] for k in (*receipt_keys, *summary_keys)}
+                write_json(checkpoint, dict(execution_id=eid, result_digest=self._canonical_sha256(result), report=report))
+
+            names = ("test-plan.json", "test-result.json", "test-cases.html", "test-report.html")
+            expected = {f"{prefix}/{name}": report["artifact_shas"][name] for name in names}
+            handoff = {k: report[k] for k in receipt_keys}
+            handoff.update(outcome="succeeded", execution_id=eid)
+            files = [dict(rel_path=f"{prefix}/{name}", kind=name.replace("-", "_").replace(".", "_")) for name in names]
+            files.append(dict(rel_path=f".receipts/{eid}.json", kind="handoff_json",
+                              content=json.dumps(handoff, ensure_ascii=False, sort_keys=True)))
+            synced = checked(self.artifact_commit(run_token=run_token, files=files, finalize_shas=expected))
+            summary = {k: report[k] for k in summary_keys}
+            summary.update(execution_id=eid, receipt_ready=True, sync_status=synced["sync_status"])
+            return ctx["role"], ctx["track_id"], ctx["run_id"], summary
+
+        return self._execute_audited("test_finalize", _run)
 
     # ==================== DOMAIN F: API CONTRACT PLATFORM (4) ====================
 
@@ -1580,6 +2357,8 @@ class SpecHubBridgeRuntime:
 def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     """Register all 23 tools onto an official MCPServer instance."""
     rt = runtime or SpecHubBridgeRuntime()
+    if rt._cfg_from_disk:
+        watch_locks(rt.store, rt.api)
     if rt._cfg_from_disk and not rt._foreground_v1:
         rt.wake_watcher.resume_persisted_watches()
         rt.wake_watcher.resume_persisted_receipt_watches(rt.task_record)
@@ -1587,7 +2366,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     default_engine = "opencode1" if rt._foreground_v1 else "opencode2"
 
     def _wrap(res: dict[str, Any]) -> str:
-        return json.dumps(res, ensure_ascii=False, indent=2)
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 
     # A. Task & State Machine (5)
     @mcp.tool()
@@ -1601,6 +2380,8 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         figma_url: str | None = None,
         track_key: str | None = None,
         stack_profile: str | None = None,
+        test_analysis_policy: Literal["inherit", "full", "light", "skip"] | None = None,
+        test_analysis_reason: str | None = None,
     ) -> str:
         """Create a new Story + initial Track, or join an existing Story with a new Track (e.g. backend / frontend)."""
         return _wrap(
@@ -1614,8 +2395,15 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
                 figma_url=figma_url,
                 track_key=track_key,
                 stack_profile=stack_profile,
+                test_analysis_policy=test_analysis_policy,
+                test_analysis_reason=test_analysis_reason,
             )
         )
+
+    @mcp.tool()
+    def workflow_next(track_id: str) -> str:
+        """总指挥恢复时查本轮状态与下一步。返回建议，不代替人工确认或授权。"""
+        return _wrap(project(rt.task_inspect(track_id=track_id, brief=True), "task_inspect", "summary"))
 
     @mcp.tool()
     def task_inspect(
@@ -1623,16 +2411,16 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         story_key: str | None = None,
         run_token: str | None = None,
         sync_artifacts: bool = False,
+        brief: bool = False,
+        level: Level = "summary",
     ) -> str:
         """Inspect authoritative Story/Track state, active run, local receipt status, and pending confirmation gates."""
-        return _wrap(
-            rt.task_inspect(
+        return _wrap(project(rt.task_inspect(
                 track_id=track_id,
                 story_key=story_key,
                 run_token=run_token,
-                sync_artifacts=sync_artifacts,
-            )
-        )
+                sync_artifacts=sync_artifacts, brief=brief or level != "full",
+            ), "task_inspect", level))
 
     @mcp.tool()
     def task_dispatch(
@@ -1643,10 +2431,10 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         engine_session_id: str | None = None,
         orchestrator_session_id: str | None = None,
         scope: dict[str, Any] | None = None,
+        level: Level = "summary",
     ) -> str:
         """Dispatch a sub-agent role with CAS version check and receive `execution_id`, `run_token`, `workspace_dir`, and `receipt_rel_path`."""
-        return _wrap(
-            rt.task_dispatch(
+        return _wrap(project(rt.task_dispatch(
                 track_id=track_id,
                 role=role,
                 expected_version=expected_version,
@@ -1654,8 +2442,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
                 engine_session_id=engine_session_id,
                 orchestrator_session_id=orchestrator_session_id,
                 scope=scope,
-            )
-        )
+            ), "task_dispatch", level))
 
     @mcp.tool()
     def task_record(
@@ -1664,14 +2451,14 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         execution_id: str,
         expected_version: int,
         outcome: Literal["succeeded", "failed", "need_human"],
-        result_json: dict[str, Any],
+        result_json: dict[str, Any] | None = None,
         engine: Literal["opencode1", "opencode2", "codex"] = default_engine,
         engine_session_id: str | None = None,
         duration_ms: int | None = None,
+        level: Level = "summary",
     ) -> str:
-        """Record sub-agent structured result (`succeeded` | `failed` | `need_human`), verify compliance & collect token usage."""
-        return _wrap(
-            rt.task_record(
+        """省略 result_json 直接读取当前在途执行的本地回执，校验后记账。"""
+        return _wrap(project(rt.task_record(
                 track_id=track_id,
                 run_id=run_id,
                 execution_id=execution_id,
@@ -1681,8 +2468,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
                 engine=engine,
                 engine_session_id=engine_session_id,
                 duration_ms=duration_ms,
-            )
-        )
+            ), "task_record", level))
 
     @mcp.tool()
     def task_user_event(
@@ -1714,6 +2500,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     ) -> str:
         """Freeze current artifact/code snapshot SHA256 and open one of the 4 human confirmation gates.
 
+        Render returned choices in index order, including disabled_reason. Do not invent extra actions.
         `payload_sha256` is optional: pass `directory_manifest_sha256` / `aggregate_code_sha256` if already available,
         or omit it and Bridge will compute the canonical SHA256 automatically (NEVER compute SHA256 manually in JS!).
         """
@@ -1736,23 +2523,23 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         payload_sha256: str,
         comment: str | None = None,
         options: dict[str, Any] | None = None,
+        level: Level = "summary",
     ) -> str:
         """Submit human confirmation decision (`approve` | `reject` | `tweak` | `defer`) with SHA256 snapshot verification.
 
+        For a numbered selection include the matching one-based `options.choice_index` from this gate.
         For `confirm_design_scope` (Gate 1):
         - When original requirement facts are accurate and user adds Track scope tailoring / clarifications (e.g. "don't change X, only do Y"),
           MUST use `decision="approve"` with `options={"scope_notes": "...", "change_repos": [...]}` — NEVER `reject` to rewrite shared `req.md`!
         - Only use `decision="reject"` when extraction missed attachments/comments or misread the source requirement.
         """
-        return _wrap(
-            rt.gate_confirm(
+        return _wrap(project(rt.gate_confirm(
                 gate_id=gate_id,
                 decision=decision,
                 payload_sha256=payload_sha256,
                 comment=comment,
                 options=options,
-            )
-        )
+            ), "gate_confirm", level))
 
     @mcp.tool()
     def gate_wait(gate_id: str, timeout_s: int = 90) -> str:
@@ -1760,14 +2547,25 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         return _wrap(rt.gate_wait(gate_id=gate_id, timeout_s=timeout_s))
 
     # C. Spec Compliance & Knowledge (3)
+    seen_rules: dict[bytes, tuple] = {}
+
     @mcp.tool()
     def spec_get_rules(
         run_token: str,
         changed_files: list[str] | None = None,
         extra_tags: list[str] | None = None,
+        known_rules_sha256: str = "",
     ) -> str:
-        """Fetch active scenario spec rules for this run and acknowledge spec admission gate."""
-        return _wrap(rt.spec_get_rules(run_token=run_token, changed_files=changed_files, extra_tags=extra_tags))
+        """每次重新选规并核验。仅在本轮已读全文时传 known_rules_sha256，未变只返回编号。"""
+        res = rt.spec_get_rules(run_token=run_token, changed_files=changed_files, extra_tags=extra_tags)
+        data = res.get("data") or {}
+        key = hashlib.sha256(run_token.encode()).digest()
+        latest = specialists.compact_rules(data, seen_rules.get(key), known_rules_sha256)
+        if latest:
+            if len(seen_rules) >= 128:
+                seen_rules.pop(next(iter(seen_rules)), None)
+            seen_rules[key] = latest
+        return _wrap(res)
 
     @mcp.tool()
     def spec_lint_files(
@@ -1786,7 +2584,9 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     # D. Local Repo, Git & MR/PR (5)
     @mcp.tool()
     def repo_root(track_id: str | None = None, repo_names: list[str] | None = None) -> str:
-        """Resolve local workspace root and trusted IDEA repository paths with git remote verification."""
+        """Find Git repositories recursively under configured roots. Pass directory names only, never paths.
+
+        For REPO_AMBIGUOUS ask which local checkout to select. Do not alter change_repos."""
         return _wrap(rt.repo_root(track_id=track_id, repo_names=repo_names))
 
     @mcp.tool()
@@ -1809,9 +2609,16 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         )
 
     @mcp.tool()
-    def git_review_snapshot(run_token: str, repos: list[str] | None = None) -> str:
-        """Read-only git diff snapshot and cryptographic `code_tree_sha` fingerprint (diff never uploaded to server)."""
-        return _wrap(rt.git_review_snapshot(run_token=run_token, repos=repos))
+    def git_review_snapshot(
+        run_token: str, repos: list[str] | None = None,
+        view: Literal["full", "summary", "files", "diff"] = "files",
+        suffix: str = "", path: str = "", repo: str = "",
+        offset: int = 0, limit: int | None = None, expected_sha: str = "",
+    ) -> str:
+        """summary 统计，files 按 suffix 筛选，diff 按 repo/path 取正文，full 完整快照。
+        offset/limit 按文件条数或差异字符数分页，续页传 expected_sha=aggregate_code_sha256。"""
+        return _wrap(rt.git_review_snapshot(run_token=run_token, repos=repos, view=view, suffix=suffix,
+                                            path=path, repo=repo, offset=offset, limit=limit, expected_sha=expected_sha))
 
     @mcp.tool()
     def git_commit_push(
@@ -1876,36 +2683,38 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         run_token: str,
         files: list[ArtifactFileInput],
         story_title: str | None = None,
+        level: Level = "summary",
     ) -> str:
         """Write workspace artifacts (and `tracks/<track_key>/.receipts/<execution_id>.json`), compute manifest SHA256, and sync replica.
 
+        Receipts require outcome (succeeded, failed, need_human). Never include run_token. Fix rejected receipts before returning.
         Each item in `files` MUST have `rel_path`, `kind` (e.g. 'requirement_doc' / 'handoff_json'), and `content` (UTF-8 text).
         Returns `written_paths` with canonical `tracks/<track_key>/` prefixes.
         """
-        return _wrap(
-            rt.artifact_commit(
+        return _wrap(project(rt.artifact_commit(
                 run_token=run_token,
                 files=[f.model_dump() if isinstance(f, BaseModel) else f for f in files],
                 story_title=story_title,
-            )
-        )
+            ), "artifact_commit", level))
 
     @mcp.tool()
     def review_report_render(
         run_token: str,
         report_type: Literal["code", "sql"],
         report: dict[str, Any],
+        level: Level = "summary",
     ) -> str:
         """Validate conclusion priority rules and render HTML code/SQL review report (`code-review` role exclusive)."""
-        return _wrap(rt.review_report_render(run_token=run_token, report_type=report_type, report=report))
+        return _wrap(project(rt.review_report_render(run_token=run_token, report_type=report_type, report=report), "review_report_render", level))
 
     @mcp.tool()
     def test_plan_save(
         run_token: str,
-        plan: dict[str, Any],
+        plan: dict[str, Any] | None = None,
+        level: Level = "summary",
     ) -> str:
-        """Step-1 of `test-analysis`: validate and persist requirement-first test baseline (`test-plan.json`) before reading code."""
-        return _wrap(rt.test_plan_save(run_token=run_token, plan=plan))
+        """首轮传 plan 锁定预期，复测或中断恢复省略 plan，自动装载已锁定范围。"""
+        return _wrap(project(rt.test_plan_save(run_token=run_token, plan=plan), "test_plan_save", level))
 
     @mcp.tool()
     def test_report_render(
@@ -1914,6 +2723,11 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     ) -> str:
         """Step-2 of `test-analysis`: strictly verify evidence/baseline/rules and render `test-result.json`, `test-cases.html`, `test-report.html`."""
         return _wrap(rt.test_report_render(run_token=run_token, result=result))
+
+    @mcp.tool()
+    def test_finalize(run_token: str, result: dict[str, Any] | None = None) -> str:
+        """提交测试分析结果，校验并生成四份产物，同步成功后发布回执。上传中断省略 result 续传。"""
+        return _wrap(rt.test_finalize(run_token=run_token, result=result))
 
     # F. API Contract Platform (4)
     @mcp.tool()

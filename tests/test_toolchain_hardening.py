@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import getpass
 import hashlib
 import json
 import subprocess
@@ -15,8 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
-import uvicorn
-from sqlalchemy.ext.asyncio import create_async_engine
+from pg_isolation import isolated_pg_server
 
 from spechub_bridge.config import LocalBridgeConfig
 from spechub_bridge.diff_filter import parse_unified_diff_hunks
@@ -38,10 +36,6 @@ from spechub_bridge.opencode_wake import (
 )
 from spechub_bridge.remote_client import ServerApiClient
 from spechub_bridge.server import WORKER_TOOL_ROLES, SpecHubBridgeRuntime, create_mcp_server
-from spechub_server.config import settings
-from spechub_server.models import Base
-
-PG_TEST_URL = f"postgresql+asyncpg://{getpass.getuser()}@127.0.0.1:5432/spechub_test"
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -206,256 +200,229 @@ def test_location_directory_matching_in_session_resolver() -> None:
         srv.shutdown()
 
 
-def test_server_o4_o5_o6_o8_o9_o10_and_receipt_backfill(tmp_path: Path) -> None:
-    settings.database_url = PG_TEST_URL
-    settings.auth_mode = "off"
+def test_server_o4_o5_o6_o8_o9_o10_and_receipt_backfill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with isolated_pg_server("hc_o4", port=18767, test_analysis_default_policy="off", auth_mode="off", log_level="warning") as (base, _db_url):
 
-    async def _reset_pg() -> None:
-        eng = create_async_engine(PG_TEST_URL)
-        async with eng.begin() as conn:
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
-        await eng.dispose()
+        prompts: list[tuple[str, dict[str, Any]]] = []
 
-    asyncio.run(_reset_pg())
+        class OCHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
 
-    from spechub_server.main import create_app
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                prompts.append((self.path, json.loads(self.rfile.read(ln).decode())))
+                raw = b'{"data":{"id":"ok"}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
 
-    app = create_app()
-    cfg = uvicorn.Config(app, host="127.0.0.1", port=18767, log_level="warning")
-    api_srv = uvicorn.Server(cfg)
-    th = threading.Thread(target=api_srv.run, daemon=True)
-    th.start()
-    base = "http://127.0.0.1:18767"
-    for _ in range(40):
+        oc_srv = ThreadingHTTPServer(("127.0.0.1", 0), OCHandler)
+        threading.Thread(target=oc_srv.serve_forever, daemon=True).start()
+        oc_url = f"http://127.0.0.1:{oc_srv.server_address[1]}"
+
+        def _sha(obj: dict[str, Any]) -> str:
+            return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
         try:
-            if httpx.get(f"{base}/api/v1/health", timeout=1.0).status_code == 200:
-                break
-        except Exception:
-            time.sleep(0.1)
+            store = LocalBridgeStore(tmp_path / "b.db")
+            client = ServerApiClient(LocalBridgeConfig(server_url=base, opencode_server_url=oc_url), store)
+            watcher = GateWakeWatcher(store, client)
 
-    prompts: list[tuple[str, dict[str, Any]]] = []
+            init = client.request("POST", "/api/v1/tasks/init", json_body={"title": "加固测试", "track_type": "backend"}, is_write=True)
+            tid = init["track_id"]
+            skey = init["story_key"]
+            ver = init["version"]
 
-    class OCHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
+            # O4: PATCH /git-meta must reject direct `code_tree_sha` modification
+            with pytest.raises(BridgeError) as ei:
+                client.request(
+                    "PATCH",
+                    f"/api/v1/tracks/{tid}/git-meta",
+                    json_body={"code_tree_sha": {"repo": {"diff_sha256": "deadbeef"}}},
+                    is_write=True,
+                )
+            assert ei.value.code == "FIELD_READONLY"
 
-        def do_POST(self) -> None:  # noqa: N802
-            ln = int(self.headers.get("Content-Length", "0"))
-            prompts.append((self.path, json.loads(self.rfile.read(ln).decode())))
-            raw = b'{"data":{"id":"ok"}}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            # Requirement -> Scope confirm
+            d1 = client.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "requirement", "expected_version": ver, "engine": "opencode2"}, is_write=True)
+            # O9: non-canonical result_json.outcome == "success" must be rejected!
+            with pytest.raises(BridgeError) as ei_out:
+                client.request(
+                    "POST",
+                    f"/api/v1/tracks/{tid}/record",
+                    json_body={"run_id": d1["run_id"], "execution_id": d1["execution_id"], "expected_version": d1["track_version"], "outcome": "succeeded", "result_json": {"outcome": "success"}},
+                    is_write=True,
+                )
+            assert ei_out.value.code == "INVALID_OUTCOME"
 
-    oc_srv = ThreadingHTTPServer(("127.0.0.1", 0), OCHandler)
-    threading.Thread(target=oc_srv.serve_forever, daemon=True).start()
-    oc_url = f"http://127.0.0.1:{oc_srv.server_address[1]}"
-
-    def _sha(obj: dict[str, Any]) -> str:
-        return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-    try:
-        store = LocalBridgeStore(tmp_path / "b.db")
-        client = ServerApiClient(LocalBridgeConfig(server_url=base, opencode_server_url=oc_url), store)
-        watcher = GateWakeWatcher(store, client)
-
-        init = client.request("POST", "/api/v1/tasks/init", json_body={"title": "加固测试", "track_type": "backend"}, is_write=True)
-        tid = init["track_id"]
-        skey = init["story_key"]
-        ver = init["version"]
-
-        # O4: PATCH /git-meta must reject direct `code_tree_sha` modification
-        with pytest.raises(BridgeError) as ei:
-            client.request(
-                "PATCH",
-                f"/api/v1/tracks/{tid}/git-meta",
-                json_body={"code_tree_sha": {"repo": {"diff_sha256": "deadbeef"}}},
-                is_write=True,
-            )
-        assert ei.value.code == "FIELD_READONLY"
-
-        # Requirement -> Scope confirm
-        d1 = client.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "requirement", "expected_version": ver, "engine": "opencode2"}, is_write=True)
-        # O9: non-canonical result_json.outcome == "success" must be rejected!
-        with pytest.raises(BridgeError) as ei_out:
-            client.request(
+            r1 = client.request(
                 "POST",
                 f"/api/v1/tracks/{tid}/record",
-                json_body={"run_id": d1["run_id"], "execution_id": d1["execution_id"], "expected_version": d1["track_version"], "outcome": "succeeded", "result_json": {"outcome": "success"}},
+                json_body={"run_id": d1["run_id"], "execution_id": d1["execution_id"], "expected_version": d1["track_version"], "outcome": "succeeded", "result_json": {"outcome": "succeeded"}},
                 is_write=True,
             )
-        assert ei_out.value.code == "INVALID_OUTCOME"
+            p1 = {"change_repos": ["repo-a"]}
+            g1 = client.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "confirm_design_scope", "expected_version": r1["version"], "summary": "scope", "payload": p1, "payload_sha256": _sha(p1)}, is_write=True)
+            c1 = client.request("POST", f"/api/v1/gates/{g1['gate_id']}/confirm", json_body={"decision": "approve", "payload_sha256": _sha(p1), "channel": "web"}, is_write=True)
 
-        r1 = client.request(
-            "POST",
-            f"/api/v1/tracks/{tid}/record",
-            json_body={"run_id": d1["run_id"], "execution_id": d1["execution_id"], "expected_version": d1["track_version"], "outcome": "succeeded", "result_json": {"outcome": "succeeded"}},
-            is_write=True,
-        )
-        p1 = {"change_repos": ["repo-a"]}
-        g1 = client.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "confirm_design_scope", "expected_version": r1["version"], "summary": "scope", "payload": p1, "payload_sha256": _sha(p1)}, is_write=True)
-        c1 = client.request("POST", f"/api/v1/gates/{g1['gate_id']}/confirm", json_body={"decision": "approve", "payload_sha256": _sha(p1), "channel": "web"}, is_write=True)
-
-        # Design records planned_files=['App.java', 'Missing.java']; Gate② saves reference_repos
-        d2 = client.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "design", "expected_version": c1["track_version"], "engine": "opencode2"}, is_write=True)
-        r2 = client.request(
-            "POST",
-            f"/api/v1/tracks/{tid}/record",
-            json_body={"run_id": d2["run_id"], "execution_id": d2["execution_id"], "expected_version": d2["track_version"], "outcome": "succeeded", "result_json": {"planned_files": ["App.java", "Missing.java"]}},
-            is_write=True,
-        )
-        p2 = {"reference_repos": ["repo-ref"]}
-        g2 = client.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "confirm_design", "expected_version": r2["version"], "summary": "design", "payload": p2, "payload_sha256": _sha(p2)}, is_write=True)
-        c2 = client.request("POST", f"/api/v1/gates/{g2['gate_id']}/confirm", json_body={"decision": "approve", "payload_sha256": _sha(p2), "channel": "web"}, is_write=True)
-        tr_after_g2 = client.request("GET", f"/api/v1/tracks/{tid}")
-        assert tr_after_g2["track"]["reference_repos"] == ["repo-ref"]
-
-        # Dev run: test O3 receipt auto-backfill watcher!
-        d3 = client.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "development", "expected_version": c2["track_version"], "engine": "opencode2"}, is_write=True)
-        # Ack spec + sync full lint first so server allows development record
-        client.request("POST", f"/api/v1/runs/{d3['run_id']}/spec-ack", json_body={"spec_bundle_id": "b1", "rule_codes": []}, is_write=True)
-        client.request(
-            "POST",
-            f"/api/v1/tracks/{tid}/lint-sync",
-            json_body={"run_id": d3["run_id"], "findings": [], "scanned_repos": ["repo-a"], "scan_status": "ok", "is_full_scan": True},
-            is_write=True,
-        )
-        rcpt_file = tmp_path / f"{d3['execution_id']}.json"
-        rcpt_file.write_text(json.dumps({"outcome": "succeeded", "summary": "auto backfilled"}), encoding="utf-8")
-
-        def _rec_cb(**kwargs: Any) -> dict[str, Any]:
-            data = client.request(
+            # Design records planned_files=['App.java', 'Missing.java']; Gate② saves reference_repos
+            d2 = client.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "design", "expected_version": c1["track_version"], "engine": "opencode2"}, is_write=True)
+            r2 = client.request(
                 "POST",
-                f"/api/v1/tracks/{kwargs['track_id']}/record",
+                f"/api/v1/tracks/{tid}/record",
+                json_body={"run_id": d2["run_id"], "execution_id": d2["execution_id"], "expected_version": d2["track_version"], "outcome": "succeeded", "result_json": {"planned_files": ["App.java", "Missing.java"]}},
+                is_write=True,
+            )
+            p2 = {"reference_repos": ["repo-ref"]}
+            g2 = client.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "confirm_design", "expected_version": r2["version"], "summary": "design", "payload": p2, "payload_sha256": _sha(p2)}, is_write=True)
+            c2 = client.request("POST", f"/api/v1/gates/{g2['gate_id']}/confirm", json_body={"decision": "approve", "payload_sha256": _sha(p2), "channel": "web"}, is_write=True)
+            tr_after_g2 = client.request("GET", f"/api/v1/tracks/{tid}")
+            assert tr_after_g2["track"]["reference_repos"] == ["repo-ref"]
+
+            # Dev run: test O3 receipt auto-backfill watcher!
+            d3 = client.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "development", "expected_version": c2["track_version"], "engine": "opencode2"}, is_write=True)
+            # Ack spec + sync full lint first so server allows development record
+            client.request("POST", f"/api/v1/runs/{d3['run_id']}/spec-ack", json_body={"spec_bundle_id": "b1", "rule_codes": []}, is_write=True)
+            client.request(
+                "POST",
+                f"/api/v1/tracks/{tid}/lint-sync",
+                json_body={"run_id": d3["run_id"], "findings": [], "scanned_repos": ["repo-a"], "scan_status": "ok", "is_full_scan": True},
+                is_write=True,
+            )
+            rcpt_file = tmp_path / f"{d3['execution_id']}.json"
+            rcpt_file.write_text(json.dumps({"outcome": "succeeded", "summary": "auto backfilled"}), encoding="utf-8")
+
+            def _rec_cb(**kwargs: Any) -> dict[str, Any]:
+                data = client.request(
+                    "POST",
+                    f"/api/v1/tracks/{kwargs['track_id']}/record",
+                    json_body={
+                        "run_id": kwargs["run_id"],
+                        "execution_id": kwargs["execution_id"],
+                        "expected_version": kwargs["expected_version"],
+                        "outcome": kwargs["outcome"],
+                        "result_json": kwargs["result_json"],
+                    },
+                    is_write=True,
+                )
+                return {"ok": True, "data": data}
+
+            watcher.start_receipt_backfill(
+                track_id=tid,
+                run_id=d3["run_id"],
+                execution_id=d3["execution_id"],
+                story_key=skey,
+                role="development",
+                receipt_path=rcpt_file,
+                session_id="ses_orch_recover",
+                opencode_url=oc_url,
+                record_callback=_rec_cb,
+                grace_s=0.0,
+                poll_interval_s=0.1,
+            )
+            backfilled = False
+            for _ in range(40):
+                tr_now = client.request("GET", f"/api/v1/tracks/{tid}")
+                if tr_now["track"]["current_stage"] == "REVIEW_RUNNING" and prompts:
+                    backfilled = True
+                    break
+                time.sleep(0.1)
+            assert backfilled is True
+            assert prompts[0][0] == "/api/session/ses_orch_recover/prompt"
+            assert "自动补记回执" in prompts[0][1]["text"]
+
+            # Code review rejects (`评审不通过`) with diff hash = 'oldsha'
+            tr_rev = client.request("GET", f"/api/v1/tracks/{tid}")
+            d4 = client.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "code-review", "expected_version": tr_rev["track"]["version"], "engine": "opencode2"}, is_write=True)
+            r4 = client.request(
+                "POST",
+                f"/api/v1/tracks/{tid}/record",
                 json_body={
-                    "run_id": kwargs["run_id"],
-                    "execution_id": kwargs["execution_id"],
-                    "expected_version": kwargs["expected_version"],
-                    "outcome": kwargs["outcome"],
-                    "result_json": kwargs["result_json"],
+                    "run_id": d4["run_id"],
+                    "execution_id": d4["execution_id"],
+                    "expected_version": d4["track_version"],
+                    "outcome": "succeeded",
+                    "result_json": {
+                        "review_conclusion": "评审不通过",
+                        "code_tree_sha": {"repo-a": {"diff_sha256": "oldsha"}},
+                    },
                 },
                 is_write=True,
             )
-            return {"ok": True, "data": data}
 
-        watcher.start_receipt_backfill(
-            track_id=tid,
-            run_id=d3["run_id"],
-            execution_id=d3["execution_id"],
-            story_key=skey,
-            role="development",
-            receipt_path=rcpt_file,
-            session_id="ses_orch_recover",
-            opencode_url=oc_url,
-            record_callback=_rec_cb,
-            grace_s=0.0,
-            poll_interval_s=0.1,
-        )
-        backfilled = False
-        for _ in range(40):
-            tr_now = client.request("GET", f"/api/v1/tracks/{tid}")
-            if tr_now["track"]["current_stage"] == "REVIEW_RUNNING" and prompts:
-                backfilled = True
-                break
-            time.sleep(0.1)
-        assert backfilled is True
-        assert prompts[0][0] == "/api/session/ses_orch_recover/prompt"
-        assert "自动补记回执" in prompts[0][1]["text"]
+            # Gate③ lies saying `review_verdict='approved'` with newer diff hash 'newsha' & missing 'Missing.java':
+            # Server MUST inject `is_review_stale=True`, `scope_gaps=['Missing.java']`, AND reject `tweak`!
+            p3 = {
+                "review_verdict": "approved",
+                "code_tree_sha": {"repo-a": {"diff_sha256": "newsha"}},
+                "changed_files": ["repo-a/App.java"],
+            }
+            g3 = client.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "confirm_code", "expected_version": r4["version"], "summary": "code", "payload": p3, "payload_sha256": _sha(p3)}, is_write=True)
+            g3_info = client.request("GET", f"/api/v1/gates/{g3['gate_id']}")
+            assert g3_info["payload"]["is_review_stale"] is True
+            assert g3_info["payload"]["scope_gaps"] == ["Missing.java"]
+            with pytest.raises(BridgeError) as ei_tw:
+                client.request(
+                    "POST",
+                    f"/api/v1/gates/{g3['gate_id']}/confirm",
+                    json_body={"decision": "tweak", "payload_sha256": _sha(p3), "comment": "try tweak", "channel": "web"},
+                    is_write=True,
+                )
+            assert ei_tw.value.code == "TWEAK_NOT_ALLOWED"
 
-        # Code review rejects (`评审不通过`) with diff hash = 'oldsha'
-        tr_rev = client.request("GET", f"/api/v1/tracks/{tid}")
-        d4 = client.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "code-review", "expected_version": tr_rev["track"]["version"], "engine": "opencode2"}, is_write=True)
-        r4 = client.request(
-            "POST",
-            f"/api/v1/tracks/{tid}/record",
-            json_body={
-                "run_id": d4["run_id"],
-                "execution_id": d4["execution_id"],
-                "expected_version": d4["track_version"],
-                "outcome": "succeeded",
-                "result_json": {
-                    "review_conclusion": "评审不通过",
-                    "code_tree_sha": {"repo-a": {"diff_sha256": "oldsha"}},
-                },
-            },
-            is_write=True,
-        )
+            # Approve Gate③ -> delivery -> Gate④ `defer` stays in COMMIT_CONFIRMING!
+            c3 = client.request("POST", f"/api/v1/gates/{g3['gate_id']}/confirm", json_body={"decision": "approve", "payload_sha256": _sha(p3), "channel": "web"}, is_write=True)
+            d5 = client.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "delivery", "expected_version": c3["track_version"], "engine": "opencode2"}, is_write=True)
+            r5 = client.request("POST", f"/api/v1/tracks/{tid}/record", json_body={"run_id": d5["run_id"], "execution_id": d5["execution_id"], "expected_version": d5["track_version"], "outcome": "succeeded", "result_json": {"outcome": "succeeded"}}, is_write=True)
+            p4 = {"code_tree_sha": {"repo-a": {"diff_sha256": "newsha"}}}
+            g4 = client.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "git_authorize", "expected_version": r5["version"], "summary": "commit", "payload": p4, "payload_sha256": _sha(p4)}, is_write=True)
+            c4 = client.request("POST", f"/api/v1/gates/{g4['gate_id']}/confirm", json_body={"decision": "defer", "payload_sha256": _sha(p4), "comment": "晚点提交", "channel": "web"}, is_write=True)
+            assert c4["status"] == "deferred"
+            assert c4["next_stage"] == "COMMIT_CONFIRMING"
+            assert c4["auto_wake_active"] is False
 
-        # Gate③ lies saying `review_verdict='approved'` with newer diff hash 'newsha' & missing 'Missing.java':
-        # Server MUST inject `is_review_stale=True`, `scope_gaps=['Missing.java']`, AND reject `tweak`!
-        p3 = {
-            "review_verdict": "approved",
-            "code_tree_sha": {"repo-a": {"diff_sha256": "newsha"}},
-            "changed_files": ["repo-a/App.java"],
-        }
-        g3 = client.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "confirm_code", "expected_version": r4["version"], "summary": "code", "payload": p3, "payload_sha256": _sha(p3)}, is_write=True)
-        g3_info = client.request("GET", f"/api/v1/gates/{g3['gate_id']}")
-        assert g3_info["payload"]["is_review_stale"] is True
-        assert g3_info["payload"]["scope_gaps"] == ["Missing.java"]
-        with pytest.raises(BridgeError) as ei_tw:
-            client.request(
-                "POST",
-                f"/api/v1/gates/{g3['gate_id']}/confirm",
-                json_body={"decision": "tweak", "payload_sha256": _sha(p3), "comment": "try tweak", "channel": "web"},
-                is_write=True,
-            )
-        assert ei_tw.value.code == "TWEAK_NOT_ALLOWED"
-
-        # Approve Gate③ -> delivery -> Gate④ `defer` stays in COMMIT_CONFIRMING!
-        c3 = client.request("POST", f"/api/v1/gates/{g3['gate_id']}/confirm", json_body={"decision": "approve", "payload_sha256": _sha(p3), "channel": "web"}, is_write=True)
-        d5 = client.request("POST", f"/api/v1/tracks/{tid}/dispatch", json_body={"role": "delivery", "expected_version": c3["track_version"], "engine": "opencode2"}, is_write=True)
-        r5 = client.request("POST", f"/api/v1/tracks/{tid}/record", json_body={"run_id": d5["run_id"], "execution_id": d5["execution_id"], "expected_version": d5["track_version"], "outcome": "succeeded", "result_json": {"outcome": "succeeded"}}, is_write=True)
-        p4 = {"code_tree_sha": {"repo-a": {"diff_sha256": "newsha"}}}
-        g4 = client.request("POST", "/api/v1/gates", json_body={"track_id": tid, "gate_type": "git_authorize", "expected_version": r5["version"], "summary": "commit", "payload": p4, "payload_sha256": _sha(p4)}, is_write=True)
-        c4 = client.request("POST", f"/api/v1/gates/{g4['gate_id']}/confirm", json_body={"decision": "defer", "payload_sha256": _sha(p4), "comment": "晚点提交", "channel": "web"}, is_write=True)
-        assert c4["status"] == "deferred"
-        assert c4["next_stage"] == "COMMIT_CONFIRMING"
-        assert c4["auto_wake_active"] is False
-
-        # P0-2: Repeat `defer` is idempotent (version unchanged, auto_wake_active=False)
-        c4_again = client.request(
-            "POST",
-            f"/api/v1/gates/{g4['gate_id']}/confirm",
-            json_body={"decision": "defer", "payload_sha256": _sha(p4), "comment": "晚点提交", "channel": "web"},
-            is_write=True,
-        )
-        assert c4_again["status"] == "deferred"
-        assert c4_again["track_version"] == c4["track_version"]
-        assert c4_again["auto_wake_active"] is False
-
-        # P0-2: Overwriting a deferred gate with `approve` MUST return 409 GATE_ALREADY_DECIDED!
-        with pytest.raises(BridgeError) as ei_def:
-            client.request(
+            # P0-2: Repeat `defer` is idempotent (version unchanged, auto_wake_active=False)
+            c4_again = client.request(
                 "POST",
                 f"/api/v1/gates/{g4['gate_id']}/confirm",
-                json_body={"decision": "approve", "payload_sha256": _sha(p4), "channel": "web"},
+                json_body={"decision": "defer", "payload_sha256": _sha(p4), "comment": "晚点提交", "channel": "web"},
                 is_write=True,
             )
-        assert ei_def.value.code == "GATE_ALREADY_DECIDED"
+            assert c4_again["status"] == "deferred"
+            assert c4_again["track_version"] == c4["track_version"]
+            assert c4_again["auto_wake_active"] is False
 
-        # P1-3: Board exposes `last_deferred_gate` and `reopen-commit-gate` restores a pending Gate④
-        board = client.request("GET", "/api/v1/board/stories")
-        tr_card = next(tr for st in board for tr in st["tracks"] if tr["track_id"] == tid)
-        assert tr_card["pending_gate"] is None
-        assert tr_card["last_deferred_gate"]["gate_id"] == g4["gate_id"]
-        assert tr_card["last_deferred_gate"]["comment"] == "晚点提交"
+            # P0-2: Overwriting a deferred gate with `approve` MUST return 409 GATE_ALREADY_DECIDED!
+            with pytest.raises(BridgeError) as ei_def:
+                client.request(
+                    "POST",
+                    f"/api/v1/gates/{g4['gate_id']}/confirm",
+                    json_body={"decision": "approve", "payload_sha256": _sha(p4), "channel": "web"},
+                    is_write=True,
+                )
+            assert ei_def.value.code == "GATE_ALREADY_DECIDED"
 
-        reopened = client.request("POST", f"/api/v1/tracks/{tid}/reopen-commit-gate", is_write=True)
-        assert reopened["gate_type"] == "git_authorize"
-        assert reopened["status"] == "pending"
-        assert reopened["gate_id"] != g4["gate_id"]
+            # P1-3: Board exposes `last_deferred_gate` and `reopen-commit-gate` restores a pending Gate④
+            board = client.request("GET", "/api/v1/board/stories")
+            tr_card = next(tr for st in board for tr in st["tracks"] if tr["track_id"] == tid)
+            assert tr_card["pending_gate"] is None
+            assert tr_card["last_deferred_gate"]["gate_id"] == g4["gate_id"]
+            assert tr_card["last_deferred_gate"]["comment"] == "晚点提交"
 
-        # P2-4: `GET /tracks/{tid}` now populates `last_completed_run`
-        insp_now = client.request("GET", f"/api/v1/tracks/{tid}")
-        assert insp_now["last_completed_run"] is not None
-        assert insp_now["last_completed_run"]["role"] == "delivery"
-    finally:
-        oc_srv.shutdown()
-        api_srv.should_exit = True
-        th.join(timeout=3.0)
+            reopened = client.request("POST", f"/api/v1/tracks/{tid}/reopen-commit-gate", is_write=True)
+            assert reopened["gate_type"] == "git_authorize"
+            assert reopened["status"] == "pending"
+            assert reopened["gate_id"] != g4["gate_id"]
+
+            # P2-4: `GET /tracks/{tid}` now populates `last_completed_run`
+            insp_now = client.request("GET", f"/api/v1/tracks/{tid}")
+            assert insp_now["last_completed_run"] is not None
+            assert insp_now["last_completed_run"]["role"] == "delivery"
+        finally:
+            oc_srv.shutdown()
 
 
 def test_review_21_p0_p1_p2_hardening_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -658,36 +625,11 @@ def test_review_21_p0_p1_p2_hardening_regressions(tmp_path: Path, monkeypatch: p
         oc_srv.shutdown()
 
     # --- Server-side P1-2 (CODE_TREE_MISSING), P2-2 (scope_gaps path + need_human), P2-3 (OUTCOME_MISMATCH), P2-5 (tweak fail-closed) ---
-    settings.database_url = PG_TEST_URL
-    settings.auth_mode = "off"
+    with isolated_pg_server("hc_r21", port=18768, test_analysis_default_policy="off", auth_mode="off", log_level="warning") as (base, _db_url):
 
-    async def _reset_pg2() -> None:
-        eng = create_async_engine(PG_TEST_URL)
-        async with eng.begin() as conn:
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
-        await eng.dispose()
+        def _sha2(obj: dict[str, Any]) -> str:
+            return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    asyncio.run(_reset_pg2())
-    from spechub_server.main import create_app
-
-    app = create_app()
-    cfg = uvicorn.Config(app, host="127.0.0.1", port=18768, log_level="warning")
-    api_srv = uvicorn.Server(cfg)
-    th = threading.Thread(target=api_srv.run, daemon=True)
-    th.start()
-    base = "http://127.0.0.1:18768"
-    for _ in range(40):
-        try:
-            if httpx.get(f"{base}/api/v1/health", timeout=1.0).status_code == 200:
-                break
-        except Exception:
-            time.sleep(0.1)
-
-    def _sha2(obj: dict[str, Any]) -> str:
-        return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-    try:
         cli = ServerApiClient(LocalBridgeConfig(server_url=base), LocalBridgeStore(tmp_path / "srv2.db"))
         init = cli.request("POST", "/api/v1/tasks/init", json_body={"title": "P2回归", "track_type": "backend"}, is_write=True)
         tid, ver = init["track_id"], init["version"]
@@ -751,12 +693,10 @@ def test_review_21_p0_p1_p2_hardening_regressions(tmp_path: Path, monkeypatch: p
         with pytest.raises(BridgeError) as ei_fc:
             cli.request("POST", f"/api/v1/gates/{g3['gate_id']}/confirm", json_body={"decision": "tweak", "payload_sha256": _sha2(p3_ok), "comment": "try fail-closed", "channel": "web"}, is_write=True)
         assert ei_fc.value.code == "TWEAK_NOT_ALLOWED"
-    finally:
-        api_srv.should_exit = True
-        th.join(timeout=3.0)
 
 
-def test_codex_review_batch1_p0_and_p1_fixes(tmp_path: Path) -> None:
+
+def test_codex_review_batch1_p0_and_p1_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Covers Batch 1 from 6f97bec review: P0-1..P0-5 + 6 high-frequency P1 fixes."""
     # 1. DiffScope MUST exclude untouched unified-3 context lines & pure deletions
     ctx_diff = (
@@ -898,36 +838,11 @@ def test_codex_review_batch1_p0_and_p1_fixes(tmp_path: Path) -> None:
     assert api_hot.base_url == "http://127.0.0.1:9002"
 
     # 5. Server-side P0-1, P0-2, P0-4, defer-after-approve, cancel+reset_breaker, HTTP outcome enum, O3 dynamic path & strict receipt
-    settings.database_url = PG_TEST_URL
-    settings.auth_mode = "off"
+    with isolated_pg_server("hc_cb1", port=18769, test_analysis_default_policy="off", auth_mode="off", log_level="warning") as (base, _db_url):
 
-    async def _reset_pg3() -> None:
-        eng = create_async_engine(PG_TEST_URL)
-        async with eng.begin() as conn:
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
-        await eng.dispose()
+        def _sha3(obj: dict[str, Any]) -> str:
+            return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    asyncio.run(_reset_pg3())
-    from spechub_server.main import create_app
-
-    app = create_app()
-    u_cfg = uvicorn.Config(app, host="127.0.0.1", port=18769, log_level="warning")
-    api_srv = uvicorn.Server(u_cfg)
-    th = threading.Thread(target=api_srv.run, daemon=True)
-    th.start()
-    base = "http://127.0.0.1:18769"
-    for _ in range(40):
-        try:
-            if httpx.get(f"{base}/api/v1/health", timeout=1.0).status_code == 200:
-                break
-        except Exception:
-            time.sleep(0.1)
-
-    def _sha3(obj: dict[str, Any]) -> str:
-        return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-    try:
         bstore = LocalBridgeStore(tmp_path / "srv3.db")
         cli = ServerApiClient(LocalBridgeConfig(server_url=base), bstore)
         init = cli.request("POST", "/api/v1/tasks/init", json_body={"title": "第一批回归", "track_type": "backend"}, is_write=True)
@@ -1151,7 +1066,15 @@ def test_codex_review_batch1_p0_and_p1_fixes(tmp_path: Path) -> None:
             grace_s=0.0,
             poll_interval_s=0.05,
         )
-        time.sleep(0.25)
+        def watch_state():
+            active = cli.request("GET", f"/api/v1/tracks/{tid3}")["active_run"]
+            return (active.get("receipt_status") or {}).get("state")
+
+        for _ in range(40):
+            if watch_state() == "invalid":
+                break
+            time.sleep(0.05)
+        assert watch_state() == "invalid"
         assert cb_calls == []  # Empty `{}` was ignored!
         # Now write valid outcome -> callback returns ok=False 3 times -> status becomes `failed`, NEVER `backfilled`!
         rcpt_new.write_text(json.dumps({"outcome": "succeeded", "summary": "real"}), encoding="utf-8")
@@ -1159,11 +1082,12 @@ def test_codex_review_batch1_p0_and_p1_fixes(tmp_path: Path) -> None:
             if len(cb_calls) >= 3:
                 break
             time.sleep(0.05)
-        assert len(cb_calls) >= 1
-        time.sleep(0.15)
+        assert len(cb_calls) == 3
+        for _ in range(40):
+            if watch_state() == "record_failed":
+                break
+            time.sleep(0.05)
+        assert watch_state() == "record_failed"
         with bstore._connect() as conn:
             rw = conn.execute("SELECT status FROM receipt_watches WHERE execution_id = ?", (d_o3["execution_id"],)).fetchone()
             assert rw is not None and rw["status"] == "failed"
-    finally:
-        api_srv.should_exit = True
-        th.join(timeout=3.0)

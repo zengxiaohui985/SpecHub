@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from spechub_bridge.local_store import BridgeError
+from spechub_content.receipts import expected_review_conclusion
 
 _ASSETS_DIR = Path(__file__).parent / "assets"
 
@@ -29,19 +30,6 @@ _ISSUE_REQUIRED_FIELDS = (
     "impact",
     "suggestion",
 )
-
-
-def expected_review_conclusion(severity_counts: dict[str, int]) -> str:
-    """Deterministic conclusion priority machine gate:
-    - Any Blocker or Major > 0 -> MUST be '评审不通过'
-    - Else any Needs manual confirmation > 0 -> MUST be '需人工确认'
-    - Else -> MUST be '评审通过'
-    """
-    if severity_counts.get("Blocker", 0) > 0 or severity_counts.get("Major", 0) > 0:
-        return "评审不通过"
-    if severity_counts.get("Needs manual confirmation", 0) > 0:
-        return "需人工确认"
-    return "评审通过"
 
 
 def _esc(val: Any) -> str:
@@ -62,8 +50,8 @@ def render_review_html_report(report_type: str, report: dict[str, Any], output_d
     rev_time = str(report.get("review_time") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")).strip()
     actual_conclusion = str(report.get("review_conclusion") or "").strip()
 
-    if not req_id or not repo_name or not actual_conclusion:
-        raise BridgeError("INVALID_REPORT_SCHEMA", "评审报告缺少必填头字段 (requirement_id / repository_name / review_conclusion)。")
+    if not req_id or not repo_name:
+        raise BridgeError("INVALID_REPORT_SCHEMA", "评审报告缺少必填头字段 (requirement_id / repository_name)。")
 
     counts = {k: 0 for k in _CODE_SEVERITIES}
     issues = report.get("issues") or []
@@ -82,6 +70,7 @@ def render_review_html_report(report_type: str, report: dict[str, Any], output_d
         counts[sev] += 1
 
     expected = expected_review_conclusion(counts)
+    actual_conclusion = actual_conclusion or expected
     if actual_conclusion != expected:
         raise BridgeError(
             "CONCLUSION_MISMATCH",

@@ -1,0 +1,147 @@
+"""Real Bridge/HTTP/PG and disposable Git only. No model or existing task."""
+import json
+import socket
+import subprocess
+
+import pytest
+from pathlib import Path
+
+from pg_isolation import isolated_pg_server
+from spechub_bridge.config import LocalBridgeConfig
+from spechub_bridge.server import SpecHubBridgeRuntime
+from test_test_analysis import _init_git_repo, TONGBAN_PACK_DIR
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_specialist_round(tmp_path, monkeypatch, nested):
+    monkeypatch.setenv("SPECHUB_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SPECHUB_CLIENT", "opencode1")
+    repo = (tmp_path / "shanghai" if nested else tmp_path) / "sample"
+    _init_git_repo(repo)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with isolated_pg_server("specialist", port=port) as (url, _):
+        cfg = LocalBridgeConfig(server_url=url, code_roots=[str(tmp_path)], pack_paths=[str(TONGBAN_PACK_DIR)],
+            specialist_pilots=[dict(stack_profile="java-backend", roles=["design", "development", "code-review", "delivery"],
+                                    environment="test", repos=["sample"])])
+        rt = SpecHubBridgeRuntime(cfg)
+
+        def ok(r):
+            assert r["ok"], (r.get("code"), r.get("message"), r.get("details"))
+            return r["data"]
+
+        project = None
+        if nested:
+            project = "nested-project"
+            _init_git_repo(tmp_path / "other" / "sample")
+            # A local filesystem origin keeps this test isolated from remote Git servers.
+            remote = (tmp_path / "upstream.git").resolve()
+            subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+            subprocess.run(["git", "remote", "add", "origin", remote.as_uri()], cwd=repo, check=True)
+            rt.api.request("POST", "/api/v1/projects", json_body={
+                "project_key": project, "name": "nested", "repos_registry": [
+                    dict(name="sample", git_url=remote.as_uri())]}, is_write=True)
+        track = ok(rt.task_init(project_key=project, title="隔离示例", track_type="backend", stack_profile="java-backend"))
+        tid = track["track_id"]
+        if nested:
+            scoped = ok(rt.repo_root(track_id=tid, repo_names=["sample"]))
+            assert scoped["resolved_repos"]["sample"]["path"] == str(repo.resolve())
+            unscoped = ok(rt.repo_root(repo_names=["sample"]))
+            assert unscoped["resolved_repos"]["sample"]["error"] == "REPO_AMBIGUOUS"
+
+        def dispatch(role, ver):
+            return ok(rt.task_dispatch(track_id=tid, role=role, expected_version=ver, engine="opencode1"))
+
+        def args(d):
+            return dict(track_id=tid, run_id=d["run_id"], execution_id=d["execution_id"],
+                        expected_version=d["track_version"], outcome="succeeded", engine="opencode1")
+
+        def submit(d, **fields):
+            body = dict(execution_id=d["execution_id"], outcome="succeeded", **fields)
+            return rt.artifact_commit(run_token=d["run_token"], files=[dict(
+                rel_path=d["receipt_rel_path"], kind="handoff_json", content=json.dumps(body))])
+
+        def approve(result, gate_type):
+            gate = ok(rt.gate_request(track_id=tid, gate_type=gate_type, expected_version=result["version"],
+                summary="fixture", payload=dict(change_repos=["sample"])))
+            return ok(rt.gate_confirm(gate_id=gate["gate_id"], decision="approve",
+                payload_sha256=gate["payload_sha256"]))["track_version"]
+
+        req = dispatch("requirement", track["version"])
+        ok(rt.artifact_commit(run_token=req["run_token"], files=[dict(
+            rel_path="01-requirement/req.md", kind="requirement_doc", content="独立审核")]))
+        rec = ok(rt.task_record(**args(req), result_json=dict(change_repos=["sample"])))
+        des = dispatch("design", approve(rec, "confirm_design_scope"))
+        assert submit(des, quality_checks=[])["code"] == "RECEIPT_INCOMPLETE"
+        ok(submit(des, capability_evidence=[dict(repo="sample", file="src/BornService.java", line=1,
+                  symbol="BornService", capability="file_io", environment="test")], change_kind="new", must_preserve=["原流程不变"], quality_checks=[
+            dict(check_id="repeat", repo="sample", subject="申请", scenario="重复审核", expected="拒绝")]))
+        dev = dispatch("development", approve(ok(rt.task_record(**args(des))), "confirm_design"))
+        assert dev["work_brief"]["method"] == "development.new"
+        handoff = json.loads(Path(dev["workspace_dir"], dev["handoff_rel_path"]).read_text())
+        assert handoff["work"]["must_preserve"] == ["原流程不变"] and not handoff["work"]["quality_gap"]
+        assert handoff["capability_candidates"][0]["local"] == "candidate"
+        assert not handoff["capabilities"]
+        token = dev["run_token"]
+        branch = dict(run_token=token, branch_name="story_pilot")
+        assert rt.git_prepare_branch(**branch, ack_spec_bundle_id=dev["spec_bundle_id"])["code"] == "SPEC_NOT_LOADED"
+        first = ok(rt.spec_get_rules(run_token=token))
+        ok(rt.git_prepare_branch(**branch))
+        java = repo / "src/BornService.java"
+        java.write_text(java.read_text().replace("// old", "// updated"))
+        dest = Path(dev["workspace_dir"], dev["receipt_rel_path"])
+        bad = submit(dev)
+        assert bad["code"] == "RECEIPT_INCOMPLETE" and not dest.exists()
+        fields = {e["field"] for e in bad["details"]["errors"]}
+        assert {"spec_get_rules", "spec_lint_files", "spec_compliance", "implementation"} <= fields
+        assert submit(dev)["code"] == "RECEIPT_STALLED"
+        second = ok(rt.spec_get_rules(run_token=token))
+        assert second["rule_count"] > first["rule_count"]
+        scan = ok(rt.spec_lint_files(run_token=token))
+        assert not scan["reselect_required"]
+        ref = dict(repo="sample", file="src/BornService.java", line=3)
+        completed = dict(implementation=[dict(ref, expected="拒绝", observed="仅脚本样本", verification="unverified")],
+            spec_compliance=[dict(rule_code=code, status="compliant", evidence=[ref]) for code in scan["loaded_rule_codes"]])
+        pilot = cfg.specialist_pilots.pop()  # Does not relax the existing Run.
+        ok(submit(dev, **completed))
+        assert dest.exists()
+        assert rt.task_record(**args(dev), result_json=completed)["code"] == "RECEIPT_REQUIRED"
+        original = dest.read_text()
+        dest.write_text(json.dumps(dict(json.loads(original), summary="rewrite")))
+        assert rt.task_record(**args(dev))["code"] == "RECEIPT_MISMATCH"
+        dest.write_text(original)
+        before = java.read_text()
+        java.write_text(before + "// drift\n")
+        assert rt.task_record(**args(dev))["code"] == "DEVELOPMENT_SNAPSHOT_STALE"
+        java.write_text(before)
+        final = ok(rt.task_record(**args(dev)))
+        assert final["next_stage"] == "REVIEW_RUNNING"
+        cfg.specialist_pilots.append(pilot)
+        review = dispatch("code-review", final["version"])
+        review_ctx = json.loads(Path(review["workspace_dir"], review["handoff_rel_path"]).read_text())
+        assert "capability_candidates" not in review_ctx and not review_ctx["sources"]
+        ok(rt.spec_get_rules(run_token=review["run_token"]))
+        report = ok(rt.review_report_render(run_token=review["run_token"], report_type="code", report=dict(
+            requirement_id="fixture", repository_name="sample", issues=[])))
+        assert report["review_conclusion"] == "评审通过"
+        result = dict(open_findings=[], code_tree_sha=json.loads(original)["code_tree_sha"],
+                      report_paths=[report["report_rel_path"]])
+        assert submit(review, **result, review_conclusion="评审不通过")["code"] == "RECEIPT_INCOMPLETE"
+        ok(submit(review, **result, review_conclusion=report["review_conclusion"]))
+        confirmed = ok(rt.task_record(**args(review)))
+        assert confirmed["next_stage"] == "CODE_CONFIRMING"
+        gate = ok(rt.gate_request(track_id=tid, gate_type="confirm_code", expected_version=confirmed["version"],
+            summary="fixture", payload=dict(review_conclusion="评审通过", code_tree_sha=result["code_tree_sha"])))
+        version = ok(rt.gate_confirm(gate_id=gate["gate_id"], decision="approve",
+                                    payload_sha256=gate["payload_sha256"]))["track_version"]
+        delivery = dispatch("delivery", version)
+        assert delivery["work_brief"]["method"] == "delivery.initial"
+        handoff = json.loads(Path(delivery["workspace_dir"], delivery["handoff_rel_path"]).read_text())
+        assert handoff["delivery_context"]["matches_approval"]
+        ok(submit(delivery, summary="仅供隔离验收"))
+        version = ok(rt.task_record(**args(delivery)))["version"]
+        auth = ok(rt.gate_request(track_id=tid, gate_type="git_authorize", expected_version=version, summary="test",
+                                payload=dict(repos=["sample"], target_branch="story_pilot")))
+        ok(rt.gate_confirm(gate_id=auth["gate_id"], decision="defer", payload_sha256=auth["payload_sha256"]))
+        assert ok(rt.task_inspect(track_id=tid))["next_action"]["type"] == "deferred"

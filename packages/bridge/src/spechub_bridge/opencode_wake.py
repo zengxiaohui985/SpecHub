@@ -29,6 +29,7 @@ import httpx
 
 from spechub_bridge.local_store import BridgeError, LocalBridgeStore
 from spechub_bridge.remote_client import ServerApiClient
+from spechub_content.receipts import ReceiptError, parse_receipt
 
 logger = logging.getLogger(__name__)
 
@@ -322,6 +323,8 @@ def format_web_gate_wake_message(story_key: str, track_id: str, gate_data: dict[
         f"- 意见：{comment}",
     ]
     if isinstance(confirmed_opts, dict) and confirmed_opts:
+        if confirmed_opts.get("choice_index") and confirmed_opts.get("choice_label"):
+            lines.append(f"- 选项 {confirmed_opts['choice_index']} · {confirmed_opts['choice_label']}")
         if confirmed_opts.get("scope_notes"):
             lines.append(f"- 范围补充口径：{confirmed_opts['scope_notes']}")
         if confirmed_opts.get("unlock_shared_req"):
@@ -459,65 +462,61 @@ class GateWakeWatcher:
             stop_ev = threading.Event()
             self._receipt_stops[execution_id] = stop_ev
 
+        def alert(code: str) -> None:
+            # Report only identifiers and a bounded error code. Never log a receipt.
+            logger.warning("Receipt watch %s: %s", execution_id, code)
+            self.api.record_audit_best_effort(
+                track_id=track_id, run_id=run_id, role=role, tool_name="receipt_watch",
+                status="error", error_code=code, duration_ms=0,
+            )
+
         def _loop() -> None:
             deadline = time.monotonic() + max_wait_s
             consecutive_failures = 0
+            last_stamp = None
+            rejected_stamp = None
             try:
                 while not stop_ev.is_set() and time.monotonic() < deadline:
                     if stop_ev.wait(poll_interval_s):
                         return
                     cur_path = _resolve_receipt_path()
-                    if not cur_path.is_file():
-                        continue
                     try:
-                        age_s = time.time() - cur_path.stat().st_mtime
+                        stat = cur_path.stat()
                     except OSError:
                         continue
-                    if age_s < grace_s:
+                    stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                    if time.time() - stat.st_mtime < grace_s or stamp == rejected_stamp:
                         continue
-
-                    # Avoid racing with a still-running orchestrator session before backfilling
-                    if session_id and opencode_url:
-                        sess_info = get_opencode_session_info(opencode_url, session_id)
-                        if _is_opencode_session_busy(sess_info, grace_s=grace_s):
-                            continue
+                    if stamp != last_stamp:
+                        last_stamp = stamp
+                        consecutive_failures = 0
 
                     try:
                         tr_info = self.api.request("GET", f"/api/v1/tracks/{track_id}", timeout=5.0)
                     except Exception:  # noqa: BLE001
                         continue
                     active = tr_info.get("active_run")
-                    if not active or str(active.get("execution_id") or "") != execution_id:
-                        try:
-                            self.store.update_receipt_watch_status(execution_id, "done")
-                        except Exception:  # noqa: BLE001
-                            pass
-                        return  # Already recorded or superseded!
-
+                    if (not active or active.get("execution_id") != execution_id
+                            or active.get("run_id") != run_id or active.get("role") != role):
+                        self.stop_receipt_watch(execution_id)
+                        return
                     try:
-                        parsed = json.loads(cur_path.read_text(encoding="utf-8"))
-                        if not isinstance(parsed, dict) or not parsed:
+                        parsed = parse_receipt(cur_path.read_text(encoding="utf-8"), execution_id=execution_id,
+                                               run_id=run_id, role=role, track_id=track_id)
+                    except (ReceiptError, UnicodeError) as exc:
+                        alert(exc.code if isinstance(exc, ReceiptError) else "RECEIPT_INVALID")
+                        rejected_stamp = stamp
+                        continue
+                    except OSError:
+                        continue
+                    # Let the orchestrator finish first, even if a worker already wrote its file.
+                    if session_id and opencode_url:
+                        sess_info = get_opencode_session_info(opencode_url, session_id)
+                        if _is_opencode_session_busy(sess_info, grace_s=grace_s):
                             continue
-                    except (OSError, ValueError):
-                        continue
-
-                    raw_out = str(parsed.get("outcome") or "").strip().lower()
-                    if raw_out in ("succeeded", "success"):
-                        outcome = "succeeded"
-                        parsed["outcome"] = "succeeded"
-                    elif raw_out == "need_human":
-                        outcome = "need_human"
-                    elif raw_out == "failed":
-                        outcome = "failed"
-                    else:
-                        # NEVER guess `succeeded` on empty/incomplete receipt JSON!
-                        logger.warning(
-                            "Receipt %s missing valid outcome (%r); skipping auto-backfill.",
-                            cur_path,
-                            parsed.get("outcome"),
-                        )
-                        continue
-
+                    if stop_ev.is_set():
+                        return
+                    outcome = parsed["outcome"]
                     expected_ver = int((tr_info.get("track") or {}).get("version") or 0)
                     try:
                         res = record_callback(
@@ -528,35 +527,24 @@ class GateWakeWatcher:
                             outcome=outcome,
                             result_json=parsed,
                         )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("Receipt auto-backfill failed for %s: %s", execution_id, exc)
-                        consecutive_failures += 1
-                        if consecutive_failures >= 3:
-                            try:
-                                self.store.update_receipt_watch_status(execution_id, "failed")
-                            except Exception:  # noqa: BLE001
-                                pass
-                            return
-                        continue
-
+                    except Exception:  # noqa: BLE001
+                        res = None
                     if not (isinstance(res, dict) and res.get("ok")):
-                        err_code = str((res or {}).get("code") or "") if isinstance(res, dict) else ""
+                        err_code = str(res.get("code") or "") if isinstance(res, dict) else ""
                         if err_code == "EXECUTION_CONSUMED":
-                            try:
-                                self.store.update_receipt_watch_status(execution_id, "done")
-                            except Exception:  # noqa: BLE001
-                                pass
+                            self.stop_receipt_watch(execution_id)
                             return
-                        logger.warning("Receipt auto-backfill rejected for %s: %s", execution_id, res)
+                        # Generated test artifacts can arrive just after the receipt.
+                        max_fails = 12 if err_code == "TEST_ARTIFACTS_MISSING" else 3
                         consecutive_failures += 1
-                        if consecutive_failures >= 3:
-                            try:
-                                self.store.update_receipt_watch_status(execution_id, "failed")
-                            except Exception:  # noqa: BLE001
-                                pass
+                        if consecutive_failures >= max_fails:
+                            alert("RECEIPT_RECORD_FAILED")
+                            self.store.update_receipt_watch_status(execution_id, "failed")
                             return
                         continue
-
+                    if (res.get("data") or {}).get("idempotent_replay"):
+                        self.stop_receipt_watch(execution_id)
+                        return
                     try:
                         self.store.update_receipt_watch_status(execution_id, "backfilled")
                     except Exception:  # noqa: BLE001
@@ -798,6 +786,38 @@ class GateWakeWatcher:
                     return
 
                 if status == "expired":
+                    if data.get("expired_reason") == "manual_rerun" and data.get("next_stage") == "TEST_ANALYSIS_RUNNING":
+                        if not self.store.touch_gate_watch(cur_gate_id, self.instance_id):
+                            return
+                        rerun_dec = data.get("rerun_decision") or {}
+                        depth = str(rerun_dec.get("depth") or "full")
+                        reason = str(rerun_dec.get("reason") or "看板发起重跑测试分析")
+                        wake_text = (
+                            f"[SpecHub 看板已发起重跑测试分析] 需求={story_key} track_id={track_id}\n"
+                            f"原因：{reason}（深度：{depth}）。\n"
+                            "请立即：① 调用 `task_inspect(track_id=...)` 对齐最新 version；"
+                            "② 在 `TEST_ANALYSIS_RUNNING` 阶段调用 `task_dispatch(role=\"test-analysis\")` 派发全新独立上下文的 `spechub-test-analysis`；"
+                            "③ 完成后记账并重新发起确认点③（`confirm_code`）。"
+                        )
+                        last_err = ""
+                        for attempt in range(5):
+                            if stop_ev.is_set():
+                                return
+                            ok, detail = wake_opencode_session(opencode_url, session_id, f"rerun-{cur_gate_id}", wake_text)
+                            if ok:
+                                self.store.update_gate_watch_status(cur_gate_id, "woken")
+                                self._report_wake_receipt(cur_gate_id, delivered=True, session_title=session_title)
+                                logger.info("Auto-woke OpenCode session %s for test-analysis rerun on %s (%s)", session_id, track_id, detail)
+                                return
+                            last_err = detail
+                            refreshed = discover_opencode_url("", cache_ttl_s=0.0)
+                            if refreshed:
+                                opencode_url = refreshed
+                            if stop_ev.wait(min(2.0 * (attempt + 1), 10.0)):
+                                return
+                        self.store.update_gate_watch_status(cur_gate_id, "failed", last_error=last_err)
+                        self._report_wake_receipt(cur_gate_id, delivered=False, error=last_err, session_title=session_title)
+                        return
                     latest = data.get("latest_gate")
                     if isinstance(latest, dict):
                         new_gid = str(latest.get("gate_id") or "")
