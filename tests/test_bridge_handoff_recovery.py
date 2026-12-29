@@ -21,7 +21,7 @@ def test_committed_run_survives_local_failure(tmp_path, monkeypatch, fault):
     context = dict(track_key="backend", execution_id="e", role="development", artifacts=[],
                    workspace=dict(allowed_repos=["sample"], branch=None))
     active = dict(run_id="r", execution_id="e", engine="opencode1", role="development", handoff=context)
-    state = dict(story=dict(story_key="demo"), track=dict(track_key="backend", stack_profile="demo",
+    state = dict(story=dict(story_key="demo", title="handoff"), track=dict(track_key="backend", stack_profile="demo",
                  change_repos=["sample"], version=21), next_action=dict(type="wait_run"), active_run=active)
 
     def request(method, path, **kwargs):
@@ -47,7 +47,9 @@ def test_committed_run_survives_local_failure(tmp_path, monkeypatch, fault):
         assert index["workspace"]["branches"]["sample"] == dict(
             actual=None, matches=False, error="GIT_OUTPUT_MISSING")
     else:
-        assert data["handoff_status"] == "inline" and data["handoff"] == context
+        assert data["handoff_status"] == "inline"
+        assert data["handoff"]["workspace"].pop("planned_branch") == "story_demo_handoff"
+        assert data["handoff"] == context
     mcp = server.create_mcp_server(rt)
     for tool, options in [("task_inspect", {"level": level}) for level in ("summary", "detail", "full")] + [
         ("workflow_next", {})]:

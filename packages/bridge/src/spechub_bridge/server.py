@@ -65,6 +65,7 @@ from spechub_bridge.executors.repo_discovery import project_origins, request_ind
 from spechub_bridge.executors.git_exec import (
     build_review_snapshot,
     commit_and_push_repos,
+    development_branch,
     inspect_repos_root,
     prepare_clean_branches,
     resolve_repo_path,
@@ -579,6 +580,9 @@ class SpecHubBridgeRuntime:
             inspected = self._track_info(track_id)
             tr = inspected["track"]
             st = inspected["story"]
+            planned_branch = None
+            if role == "development":
+                planned_branch = tr.get("target_branch") or development_branch(st)
             stack_prof = tr["stack_profile"]
             manager, contract = specialists.prepare(self.cfg, self.pack_mgr, tr, role)
             prof_cfg = manager.load_profile(stack_prof)
@@ -626,6 +630,11 @@ class SpecHubBridgeRuntime:
             data["change_repos"] = tr.get("change_repos") or []
             data["req_status"] = st.get("req_status") or "draft"
             data["target_branch"] = tr.get("target_branch") or ""
+            if planned_branch:
+                data["planned_branch"] = planned_branch
+                workspace = (data.get("handoff") or {}).get("workspace")
+                if isinstance(workspace, dict):
+                    workspace["planned_branch"] = planned_branch
             data["bridge_code_version"] = BRIDGE_CODE_VERSION
             self._prepare_handoff(data, ws_dir, baseline if contract else None)
 
@@ -1484,7 +1493,7 @@ class SpecHubBridgeRuntime:
         self,
         *,
         run_token: str,
-        branch_name: str,
+        branch_name: str | None = None,
         base_ref: str | None = None,
         ack_spec_bundle_id: str | None = None,
         allow_rename: bool = False,
@@ -1510,23 +1519,28 @@ class SpecHubBridgeRuntime:
                     )
             with track_operation(self.store, ctx["track_id"]):
                 # An intervening web cancellation invalidates the original token.
-                self._verify_worker_token(run_token, "git_prepare_branch")
+                current = self._verify_worker_token(run_token, "git_prepare_branch")
+                if current["change_repos"] != ctx["change_repos"]:
+                    raise BridgeError("REPO_SCOPE_CHANGED", "可修改仓库已变更，请重新核对范围。")
+                # Legacy clients may still send a model-authored slug or allow_rename.
+                # Neither can override the authoritative story or an existing binding.
+                bound = current.get("target_branch")
+                target = bound or development_branch(self._track_info(ctx["track_id"])["story"])
                 res = prepare_clean_branches(
                     change_repos=ctx["change_repos"],
                     code_roots=self.cfg.code_roots,
-                    branch_name=branch_name,
+                    branch_name=target,
                     base_ref=base_ref,
                     story_key=ctx["story_key"],
                     track_id=ctx["track_id"],
-                    existing_target_branch=ctx.get("target_branch"),
+                    existing_target_branch=bound,
                     store=self.store,
                     extra_noise=self.cfg.extra_noise_patterns,
-                    allow_rename=allow_rename,
                 )
                 self.api.request(
                     "PATCH",
                     f"/api/v1/tracks/{ctx['track_id']}/git-meta",
-                    json_body={"target_branch": branch_name},
+                    json_body={"target_branch": res["target_branch"]},
                     is_write=True,
                 )
             return ctx["role"], ctx["track_id"], ctx["run_id"], res
@@ -2619,12 +2633,12 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     @mcp.tool()
     def git_prepare_branch(
         run_token: str,
-        branch_name: str,
+        branch_name: str | None = None,
         base_ref: str | None = None,
         ack_spec_bundle_id: str | None = None,
         allow_rename: bool = False,
     ) -> str:
-        """Create clean feature branches across `change_repos` and acquire single-machine local directory lock."""
+        """准备并锁定改动仓库。仅传已确认的 base_ref，自动按 story_编号_原始标题建分支或复用绑定。旧参数 branch_name、allow_rename 无效。"""
         return _wrap(
             rt.git_prepare_branch(
                 run_token=run_token,

@@ -8,6 +8,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import re
 import shlex
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,26 @@ _GENERATED_NOISE_PREFIXES = (
     ".workbuddy-ai/",
 )
 _GENERATED_NOISE_BASENAMES = (".flattened-pom.xml",)
+
+
+def development_branch(story: dict[str, Any]) -> str:
+    """Derive a portable branch from the registered story, never model text."""
+    key = str(story.get("story_key") or "").removeprefix("SH-")
+    ref = str(story.get("external_ref") or "").strip()
+    number = ref if story.get("external_source") == "zentao" and re.fullmatch(r"[0-9]+", ref) else key
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", number):
+        raise BridgeError("INVALID_STORY_KEY", "需求编号无效，无法生成开发分支。")
+    title = str(story.get("title") or "").strip()
+    title = re.sub(rf"^(?:SH-|story_|#)?{re.escape(number)}(?:[\s_：:-]+|$)", "", title, flags=re.I)
+    title = re.sub(r"[^\w.\-【】（）、，]+|\.{2,}", "-", title).strip("._-")
+    prefix = f"story_{number}_"
+    # Track.target_branch is 128 characters. Leave room for ref lock suffixes on disk.
+    title = title[:128 - len(prefix)].encode("utf-8")[:220 - len(prefix)].decode("utf-8", "ignore")
+    title = title.rstrip("._-")
+    if not title or title == f"需求-{number}":
+        raise BridgeError("STORY_TITLE_REQUIRED", "请补全需求标题后再建分支，禁止用临时简称代替。")
+    name = prefix + title
+    return name[:-5] + "-lock" if name.lower().endswith(".lock") else name
 
 
 def _strip_dot_slash(raw: str) -> str:

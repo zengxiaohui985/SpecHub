@@ -25,6 +25,7 @@ from spechub_bridge.config import (
     config_file_path,
     load_local_config,
     save_local_config,
+    set_development_auto,
 )
 from spechub_bridge.local_store import BridgeError, LocalBridgeStore
 from spechub_bridge.executors.git_exec import resolve_repo_path
@@ -65,6 +66,9 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_sync(args: argparse.Namespace) -> int:
     cfg = load_local_config()
+    auto = getattr(args, "development_auto", None)
+    if auto is not None and args.client == "codex":
+        raise SystemExit("开发命令预授权仅支持 OpenCode。")
     stack_prof = args.stack_profile or cfg.default_stack_profile
     proj_dir = Path(args.project_dir).expanduser().resolve() if args.project_dir else None
     results: list[dict[str, Any]] = []
@@ -98,6 +102,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             target_opencode_dir=oc_dir,
             config_path=config_file_path(),
             version=1 if v1 else 2,
+            development_auto=cfg.development_auto if auto is None else auto,
             stack_profile=stack_prof,
             pack_paths=cfg.pack_paths,
             project_dir=proj_dir,
@@ -105,6 +110,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
         )
         if v1:
             res_oc.update(registration, restart="请从相同环境新开 OpenCode 1.x 会话以加载配置")
+        if auto is not None and not args.opencode_dir:
+            set_development_auto(auto)
+        res_oc["development_auto"] = cfg.development_auto if auto is None else auto
         results.append(res_oc)
 
         if not v1 and not args.skip_mcp_register and shutil.which("opencode"):
@@ -319,6 +327,8 @@ def main() -> None:
     p_sync.add_argument("--opencode-dir")
     p_sync.add_argument("--codex-dir")
     p_sync.add_argument("--skip-mcp-register", action="store_true")
+    p_sync.add_argument("--development-auto", action=argparse.BooleanOptionalAction, default=None,
+                        help="预授权 OpenCode 开发角色的常规命令和本地构建。默认目录同步时记住设置。")
     p_sync.set_defaults(func=cmd_sync)
 
     pilot = sub.add_parser("pilot-preview", help="在临时目录核验新版角色，可只读比较已安装目录")

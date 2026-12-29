@@ -29,7 +29,8 @@ def preview(cfg: LocalBridgeConfig, *, version=1, stack=None, project=None, inst
     with tempfile.TemporaryDirectory(prefix="spechub-preview-") as tmp:
         target = Path(tmp)
         compile_opencode_target(target_opencode_dir=target, version=version, stack_profile=stack,
-            pack_paths=cfg.pack_paths, project_dir=project, personal_override=cfg.role_skills_override)
+            pack_paths=cfg.pack_paths, project_dir=project, personal_override=cfg.role_skills_override,
+            development_auto=cfg.development_auto)
         for role, meta in UNIVERSAL_ROLE_META.items():
             name = meta["agent_name"] + ".md"
             body = _body(target / "agents" / name)

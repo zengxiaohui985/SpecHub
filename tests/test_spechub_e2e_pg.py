@@ -367,6 +367,13 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     # Retry with `ack_spec_bundle_id` succeeds and acquires local directory lock
     br_ok = rt.git_prepare_branch(run_token=dev_token, branch_name="story_1042_refund", ack_spec_bundle_id=bundle_id)
     assert br_ok["ok"]
+    branch = "story_1042_订单部分退款拆分"
+    assert br_ok["data"]["target_branch"] == branch
+    assert rt.store.get_repo_lock(repo_dir)["branch_name"] == branch
+    assert rt.task_inspect(track_id=be_track_id)["data"]["track"]["target_branch"] == branch
+    reused = rt.git_prepare_branch(run_token=dev_token, branch_name="wrong", allow_rename=True,
+                                   ack_spec_bundle_id=bundle_id)
+    assert reused["data"]["target_branch"] == branch
 
     assert rt.store.get_repo_lock(repo_dir)["track_id"] == be_track_id
 
@@ -459,7 +466,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
         report={
             "requirement_id": "1042",
             "repository_name": "order-service",
-            "development_branch": "story_1042_refund",
+            "development_branch": "story_1042_订单部分退款拆分",
             "issues": [
                 {
                     "severity": "Major",
@@ -485,7 +492,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
         report={
             "requirement_id": "1042",
             "repository_name": "order-service",
-            "development_branch": "story_1042_refund",
+            "development_branch": "story_1042_订单部分退款拆分",
             "issues": [],
             "review_conclusion": "评审通过",
         },
@@ -643,8 +650,8 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
         track_id=be_track_id,
         gate_type="git_authorize",
         expected_version=ver,
-        summary="授权提交 story_1042_refund",
-        payload={"repos": ["order-service"], "target_branch": "story_1042_refund"},
+        summary="授权提交 story_1042_订单部分退款拆分",
+        payload={"repos": ["order-service"], "target_branch": "story_1042_订单部分退款拆分"},
         payload_sha256=agg_hex,
     )
     g4_id = g4["data"]["gate_id"]

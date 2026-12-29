@@ -166,7 +166,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 编码实现角色 (Development)
-1. 唯一可改业务代码的角色。首次写入前先 spec_get_rules，按装配表读必需 Skill，再 git_prepare_branch 核对绑定分支和锁，返工、微调同样执行。LOCAL_REPO_LOCKED、LOCK_BUSY 或他人改动时停止，返回 need_human。禁止解锁、读写状态库或锁、暂存他人代码、用 shell 切分支、提交、推送或重置，禁 ps/lsof/curl 和翻查平台源码。
+1. 唯一可改业务代码的角色。首次写入前先 spec_get_rules，按装配表读必需 Skill，再 git_prepare_branch 核对绑定分支和锁，返工、微调同样执行。省略 branch_name 和 allow_rename，Bridge 按 story_需求编号_需求原题 自动命名，绑定后复用。以返回的 target_branch 为准，不翻译或缩写。LOCAL_REPO_LOCKED、LOCK_BUSY 或他人改动时停止，返回 need_human。禁止解锁、读写状态库或锁、暂存他人代码、用 shell 建分支或切分支、提交、推送、删除分支或重置，禁 ps/lsof/curl 和翻查平台源码。
 2. 仅修改已批准设计涉及的新增文件与必要逻辑块。禁顺手重构、格式化、擅加重试、降级、切换数据源或默认兜底。设计不可行返回 need_human。
 3. 遵守 compile_policy。ask_first 时构建或触发构建的测试需先给出命令和理由获准，禁 clean 和多仓并行构建。核对净变更后重新 spec_get_rules，再 spec_lint_files 全仓扫描。整改至 active_blocker_count=0。疑似误报返回 need_human 和 finding_id、依据，仅人工可豁免。
 4. 逐项填写全部 loaded_rule_codes 的 spec_compliance 数组。每项给 rule_code、status。compliant 附 evidence 数组（实际变更中的 repo/file/正整数 line，或登记并核实的同规则公共依据加 capability_id）。not_applicable 写至少四字的具体 reason。
@@ -407,6 +407,35 @@ def _opencode_file_rules(role: str, config_path: Path | None, version: int) -> l
     return rules
 
 
+def _development_rules(autonomous: bool) -> list[dict[str, str]]:
+    # Keep literal read commands separate from broad patterns such as git diff*
+    # (which also match --output). The auto profile is an explicit local grant.
+    reads = ("status", "status -s", "status --short", "status --porcelain",
+             "diff", "diff --stat", "diff --check", "diff --name-only", "diff --name-status",
+             "diff -U0", "diff -U0 --stat", "diff --cached", "diff --cached --stat",
+             "branch", "branch --show-current", "branch --list", "branch -a", "branch -r",
+             "branch -v", "branch -vv", "rev-parse HEAD", "rev-parse --abbrev-ref HEAD",
+             "log -1 --oneline", "log -1", "ls-files")
+    # Branch creation and switching belong to the Bridge, never to shell.
+    rules = [dict(action="shell", resource="*git* branch *", effect="deny")]
+    rules.extend(dict(action="shell", resource=f"git {cmd}", effect="allow") for cmd in reads)
+    if autonomous:
+        rules.extend(dict(action="shell", resource=f"git -C * {cmd}", effect="allow")
+                     for cmd in reads if cmd.startswith("branch"))
+    # Match Git global flags (including -C), Windows executables and command chains.
+    for cmd in ("commit", "push", "send-pack", "update-ref", "symbolic-ref", "merge", "rebase",
+                "cherry-pick", "revert", "am ", "pull", "stash", "reset", "clean", "checkout",
+                "switch", "branch *-*d", "branch *-*D", "worktree remove", "config --global"):
+        rules.append(dict(action="shell", resource=f"*git* {cmd}*", effect="deny"))
+    for pattern in ("*.git/*", "*.git\\*"):
+        rules.extend(dict(action=action, resource=pattern, effect="deny") for action in ("edit", "shell"))
+    if autonomous:
+        rules.extend(dict(action="shell", resource=pattern, effect="deny") for pattern in
+                     ("*.env*", "*.spechub\\config.json*", "*.spechub\\backups\\*",
+                      "*spechub init*", "*spechub sync*", "*mvn* clean*", "*gradle* clean*"))
+    return rules
+
+
 def compile_opencode_target(
     *,
     target_opencode_dir: Path,
@@ -416,6 +445,7 @@ def compile_opencode_target(
     personal_override: dict[str, Any] | None = None,
     version: int = 2,
     config_path: Path | None = None,
+    development_auto: bool = False,
 ) -> dict[str, Any]:
     """Render version-specific OpenCode agents and sync skills."""
     if version not in (1, 2):
@@ -464,6 +494,11 @@ def compile_opencode_target(
         triggers: list[dict[str, Any]] = list(role_cfg.get("triggers") or [])
 
         perms = list(meta["base_permissions"])
+        if role_key == "development":
+            if development_auto:
+                perms = [dict(r, effect="allow") if r["action"] == "shell" and r["resource"] == "*"
+                         else r for r in perms]
+            perms.extend(_development_rules(development_auto))
         perms.extend(_opencode_file_rules(role_key, config_path, version))
         for ds in deny_skills:
             perms.append({"action": "skill", "resource": ds, "effect": "deny"})
@@ -481,6 +516,10 @@ def compile_opencode_target(
             "permissions": perms,
         }
         body = _role_body(role_key, meta["body"])
+        if role_key == "development" and development_auto:
+            body = body.replace("ask_first 时构建或触发构建的测试需先给出命令和理由获准，",
+                                "开发者已预先授权本阶段常规开发命令、必要的本地增量构建与测试，无需逐条询问。")
+            body += "\n优先用 git_review_snapshot 核对变更。提交、推送、删分支一律不执行，不申请授权，不借脚本或别名绕过。"
         body += "\n凭据由 Bridge 管理。禁止读取、搜索、复制或输出个人配置、备份及凭据。缺少 MCP 工具或认证失败时，报告缺失的工具名或错误码并停止，不得通过文件或命令查找凭据。"
         if role_key == "orchestrator":
             body += "\n只通过 SpecHub 工具核对流程状态和回执，不查找本地配置或平台源码。"

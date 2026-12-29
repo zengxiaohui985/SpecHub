@@ -33,7 +33,7 @@ from spechub_content.receipts import ReceiptError, parse_receipt
 
 logger = logging.getLogger(__name__)
 
-BRIDGE_CODE_VERSION = "2026-12-29.2"
+BRIDGE_CODE_VERSION = "2026-12-29.3"
 
 _GATE_LABELS: dict[str, str] = {
     "confirm_design_scope": "确认点① · 需求与范围确认",

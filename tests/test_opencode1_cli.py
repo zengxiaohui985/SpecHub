@@ -310,3 +310,64 @@ def test_opencode1_config_private_workspace_readable(tmp_path):
                 assert "PRIVATE_CANARY" not in str(rows)
         finally:
             server.shutdown()
+
+
+@pytest.mark.skipif(not os.getenv("SPECHUB_TEST_OPENCODE1"), reason="requires opt-in native OpenCode 1.x")
+def test_development_git_permissions(tmp_path):
+    binary = _executable(os.environ["SPECHUB_TEST_OPENCODE1"], tmp_path)
+    work = tmp_path / "project"
+    work.mkdir()
+    subprocess.run(["git", "init", "-q", str(work)], check=True)
+    (work / "probe.txt").write_text("fixture")
+    env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "USER", "LANG") if k in os.environ}
+    env.update(HOME=str(tmp_path), NO_PROXY="127.0.0.1", OPENCODE_DISABLE_MODELS_FETCH="true",
+               OPENCODE_DISABLE_AUTOUPDATE="true", OPENCODE_DISABLE_PROJECT_CONFIG="true")
+    for key in ("config", "data", "state", "cache"):
+        env[f"XDG_{key.upper()}_HOME"] = str(tmp_path / key)
+    cfg = tmp_path / "config/opencode"
+    compile_opencode_target(target_opencode_dir=cfg, version=1, stack_profile="demo", pack_paths=[],
+                            development_auto=True)
+    commands = ["git status -s; git diff -U0 --stat; git diff -U0", "git -C . branch --show-current",
+                "git commit --dry-run", "git -C . branch -D no-such-ref", "git push --dry-run"]
+
+    class Probe:
+        error = None
+        index = 0
+
+        def reply(self, message, tools):
+            if not tools:
+                return "sample"
+            if "task" in tools:
+                if message["role"] == "tool":
+                    return "done"
+                return "task", dict(description="Git permissions", subagent_type="spechub-development", prompt="CHECK")
+            if self.index == len(commands):
+                return "done"
+            cmd = commands[self.index]
+            self.index += 1
+            return "bash", dict(command=cmd, description="git probe")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ScriptedModel) as server:
+        probe = server.scenario = Probe()
+        provider = dict(npm="@ai-sdk/openai-compatible", name="probe",
+                        options=dict(baseURL=f"http://127.0.0.1:{server.server_port}/v1", apiKey="fixture"),
+                        models={"mock": dict(name="mock", limit=dict(context=100000, output=4000))})
+        (cfg / "opencode.json").write_text(json.dumps(dict(
+            model="probe/mock", small_model="probe/mock", enabled_providers=["probe"], provider={"probe": provider})))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            cli = subprocess.run([binary, "run", "--agent", "spechub", "--title", "probe", "PROBE"],
+                                 env=env, cwd=work, capture_output=True, timeout=45)
+            if probe.error:
+                raise probe.error
+            assert cli.returncode == 0 and probe.index == len(commands), cli.stderr[-800:]
+            with sqlite3.connect(tmp_path / "data/opencode/opencode.db") as db:
+                rows = db.execute("SELECT data FROM part WHERE json_extract(data,'$.tool')='bash'").fetchall()
+                states = [json.loads(r[0])["state"] for r in rows]
+                results = {s["input"]["command"]: s for s in states}
+                assert "probe.txt" in results[commands[0]].get("output", ""), states
+                assert all(results[c]["status"] == "completed" for c in commands[:2]), states
+                assert all(results[c]["status"] == "error" for c in commands[2:]), states
+                assert b"permission requested" not in cli.stderr.lower()
+        finally:
+            server.shutdown()

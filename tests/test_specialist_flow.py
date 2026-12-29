@@ -87,7 +87,9 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         branch = dict(run_token=token, branch_name="story_pilot")
         assert rt.git_prepare_branch(**branch, ack_spec_bundle_id=dev["spec_bundle_id"])["code"] == "SPEC_NOT_LOADED"
         first = ok(rt.spec_get_rules(run_token=token))
-        ok(rt.git_prepare_branch(**branch))
+        planned = handoff["workspace"]["planned_branch"]
+        assert planned.endswith("_隔离示例") and dev["planned_branch"] == planned
+        assert ok(rt.git_prepare_branch(run_token=token))["target_branch"] == planned
         java = repo / "src/BornService.java"
         java.write_text(java.read_text().replace("// old", "// updated"))
         dest = Path(dev["workspace_dir"], dev["receipt_rel_path"])
@@ -142,6 +144,6 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         ok(submit(delivery, summary="仅供隔离验收"))
         version = ok(rt.task_record(**args(delivery)))["version"]
         auth = ok(rt.gate_request(track_id=tid, gate_type="git_authorize", expected_version=version, summary="test",
-                                payload=dict(repos=["sample"], target_branch="story_pilot")))
+                                payload=dict(repos=["sample"], target_branch=planned)))
         ok(rt.gate_confirm(gate_id=auth["gate_id"], decision="defer", payload_sha256=auth["payload_sha256"]))
         assert ok(rt.task_inspect(track_id=tid))["next_action"]["type"] == "deferred"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 from pydantic import BaseModel, Field
@@ -43,6 +44,7 @@ class LocalBridgeConfig(BaseModel):
     pack_paths: list[str] = Field(default_factory=list)
     specialist_pilots: list[SpecialistPilot] = Field(default_factory=list)
     default_stack_profile: str = "java-backend"
+    development_auto: bool = False
 
     # Pluggable SPI adapter selections (credentials live safely in 0600 config, NOT global env!)
     opencode_server_url: str = ""
@@ -75,6 +77,22 @@ def load_local_config() -> LocalBridgeConfig:
         return LocalBridgeConfig()
     data = json.loads(path.read_text(encoding="utf-8"))
     return LocalBridgeConfig.model_validate(data)
+
+
+def set_development_auto(enabled: bool) -> None:
+    """Persist just this explicit local preference, preserving unknown keys."""
+    path = config_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    data["development_auto"] = enabled
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as out:
+        tmp = Path(out.name)
+        json.dump(data, out, ensure_ascii=False, indent=2)
+        out.write("\n")
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def save_local_config(cfg: LocalBridgeConfig, target: Path | None = None) -> Path:
