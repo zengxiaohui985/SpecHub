@@ -1,7 +1,7 @@
 {
-  "source": "0f35606b5a8af55786d706600d8efd4d12edee4a",
+  "source": "501de115b36a3a62c2c33c2422a7cff93cb6915e",
   "sha256": {
-    "spechub_bridge-0.1.0-py3-none-any.whl": "6cbb47995cce2c3a19ad5d222059aa1a50db19b9057e1b4e010f0a90beba95f2",
-    "spechub_content-0.1.0-py3-none-any.whl": "25c4250e8841e2e0754f2947784b000c282e4f8bd2202b233ae15546f341d9c8"
+    "spechub_bridge-0.1.0-py3-none-any.whl": "ac4d9d507651c6cd53bbb23444b6c5b86653a2c6415c29fdac773147cc7b59c0",
+    "spechub_content-0.1.0-py3-none-any.whl": "931818c42fbdbd362360648eb2f691e691785f6ac2ff0e12beb6a32079f50f1a"
   }
 }
