@@ -21,6 +21,7 @@ from typing import Any
 
 import httpx
 import pytest
+from legacy_dispatch import legacy_dispatch
 from pg_isolation import _drop_ephemeral_db, isolated_pg_server
 
 from spechub_bridge.compliance_engine import PackManager
@@ -559,7 +560,7 @@ def test_test_analysis_full_e2e_on_pg17(
     )["data"]["track_version"]
 
     # Design
-    d_des = rt.task_dispatch(track_id=tid, role="design", expected_version=ver)["data"]
+    d_des = legacy_dispatch(rt, track_id=tid, role="design", expected_version=ver)["data"]
     ver = d_des["track_version"]
     ver = rt.task_record(
         track_id=tid, run_id=d_des["run_id"], execution_id=d_des["execution_id"],
@@ -572,7 +573,7 @@ def test_test_analysis_full_e2e_on_pg17(
     ver = g2["track_version"]
     ver = rt.gate_confirm(gate_id=g2["gate_id"], decision="approve", payload_sha256=g2["payload_sha256"])["data"]["track_version"]
 
-    d_dev = rt.task_dispatch(track_id=tid, role="development", expected_version=ver)["data"]
+    d_dev = legacy_dispatch(rt, track_id=tid, role="development", expected_version=ver)["data"]
     # Development: introduce a high-risk submit/third-party change
     (repo_dir / "src" / "BornService.java").write_text(
         "public class BornService {\n    public void submit() {\n        // new submit filter\n        String s = \"filtered\";\n    }\n}\n",
@@ -594,7 +595,7 @@ def test_test_analysis_full_e2e_on_pg17(
     )["data"]["version"]
 
     # Code Review: deliberately mark review NOT passed (Major issue) to verify AT13 later
-    d_rev = rt.task_dispatch(track_id=tid, role="code-review", expected_version=ver)["data"]
+    d_rev = legacy_dispatch(rt, track_id=tid, role="code-review", expected_version=ver)["data"]
     ver = d_rev["track_version"]
     rev_rec = rt.task_record(
         track_id=tid, run_id=d_rev["run_id"], execution_id=d_rev["execution_id"],
@@ -921,7 +922,7 @@ def _advance_to_test_analysis(
         options={"change_repos": [repo_name]},
     )["data"]["track_version"]
 
-    d_des = rt.task_dispatch(track_id=tid, role="design", expected_version=ver)["data"]
+    d_des = legacy_dispatch(rt, track_id=tid, role="design", expected_version=ver)["data"]
     ver = d_des["track_version"]
     ver = rt.task_record(
         track_id=tid, run_id=d_des["run_id"], execution_id=d_des["execution_id"],
@@ -935,7 +936,7 @@ def _advance_to_test_analysis(
     )["data"]
     ver = rt.gate_confirm(gate_id=g2["gate_id"], decision="approve", payload_sha256=g2["payload_sha256"])["data"]["track_version"]
 
-    d_dev = rt.task_dispatch(track_id=tid, role="development", expected_version=ver)["data"]
+    d_dev = legacy_dispatch(rt, track_id=tid, role="development", expected_version=ver)["data"]
     ver = d_dev["track_version"]
     if prepare_branch:
         rt.spec_get_rules(run_token=d_dev["run_token"])
@@ -976,7 +977,7 @@ def _advance_to_test_analysis(
     assert dev_rec["ok"] is True, dev_rec
     ver = dev_rec["data"]["version"]
 
-    d_rev = rt.task_dispatch(track_id=tid, role="code-review", expected_version=ver)["data"]
+    d_rev = legacy_dispatch(rt, track_id=tid, role="code-review", expected_version=ver)["data"]
     ver = d_rev["track_version"]
     rev_rec = rt.task_record(
         track_id=tid, run_id=d_rev["run_id"], execution_id=d_rev["execution_id"],
@@ -1175,7 +1176,7 @@ def test_r2_finding_a_snapshot_fail_and_pack_missing_and_finding_c_rule_drift(
     rt_bad = SpecHubBridgeRuntime(LocalBridgeConfig(server_url=live_pg_server, workspace_root=str(tmp_path / "ws_bad"), code_roots=[], pack_paths=[str(pack_copy)]))
     rt_bad.test_plan_save(run_token=d_bad["run_token"], plan=plan)
     fail_s2 = rt_bad.spec_get_rules(run_token=d_bad["run_token"])
-    assert fail_s2["ok"] is False and fail_s2["code"] == "TEST_SNAPSHOT_FAILED"
+    assert fail_s2["ok"] is False and fail_s2["code"] == "REPO_NOT_FOUND"
 
     # Subcase A2: Frontend without pack -> completed with UNVERIFIED (never clean green MATCH!)
     code_root = tmp_path / "repos_fe"
@@ -1207,7 +1208,7 @@ def test_r2_finding_a_snapshot_fail_and_pack_missing_and_finding_c_rule_drift(
     rules_c = rt.spec_get_rules(run_token=tok_c)["data"]["rules"]
     orig_yaml = sec_idx.read_text(encoding="utf-8")
 
-    # Mutate rule ID BEFORE render -> TEST_RULES_STALE
+    # Mutate rule ID BEFORE render -> SPEC_CONTENT_STALE
     sec_idx.write_text(orig_yaml.replace("SEC-File-Access", "SEC-File-Access-V2"), encoding="utf-8")
     stale_ren = rt.test_report_render(
         run_token=tok_c,
@@ -1218,7 +1219,7 @@ def test_r2_finding_a_snapshot_fail_and_pack_missing_and_finding_c_rule_drift(
             "findings": [],
         },
     )
-    assert stale_ren["ok"] is False and stale_ren["code"] == "TEST_RULES_STALE"
+    assert stale_ren["ok"] is False and stale_ren["code"] == "SPEC_CONTENT_STALE"
 
     # Restore Pack -> render, commit & record succeed -> mutate Pack BEFORE Gate #3!
     sec_idx.write_text(orig_yaml, encoding="utf-8")
@@ -1371,6 +1372,7 @@ def test_frozen_suite_rework_pg(live_pg_server, tmp_path, monkeypatch, mixed):
                                 code_roots=[str(root)], pack_paths=[str(TONGBAN_PACK_DIR)]))
     http = httpx.Client(base_url=live_pg_server, timeout=10)
     tid, ver, dispatch = _advance_to_test_analysis(rt, http, "suite-mixed" if mixed else "suite-rework", "born-repo", prepare_branch=True)
+    assert dispatch["work_brief"]["method"] == "test-analysis.initial"
     point = dict(id="P", rule="提交过滤", basis="req.md")
     cases = [dict(id=f"C{i}", point_ids=["P"], title=f"场景{i}", expected=f"预期{i}") for i in range(40)]
     plan = dict(points=[point], cases=cases[:35])
@@ -1542,7 +1544,7 @@ def test_frozen_suite_rework_pg(live_pg_server, tmp_path, monkeypatch, mixed):
         else:
             ver = rt.gate_confirm(gate_id=gate["gate_id"], decision="reject", comment="修改公共方法",
                                   payload_sha256=gate["payload_sha256"])["data"]["track_version"]
-        dev = rt.task_dispatch(track_id=tid, role="development", expected_version=ver)["data"]
+        dev = legacy_dispatch(rt, track_id=tid, role="development", expected_version=ver)["data"]
         assert rt.test_finalize(run_token=dev["run_token"])["code"] == "ROLE_FORBIDDEN"
         handoff = json.loads((Path(dev["workspace_dir"]) / dev["handoff_rel_path"]).read_text())
         if targeted:
@@ -1560,7 +1562,7 @@ def test_frozen_suite_rework_pg(live_pg_server, tmp_path, monkeypatch, mixed):
         ver = rt.task_record(track_id=tid, run_id=dev["run_id"], execution_id=dev["execution_id"],
                              expected_version=dev["track_version"], outcome="succeeded",
                              result_json=dict(spec_compliance=compliance))["data"]["version"]
-        review = rt.task_dispatch(track_id=tid, role="code-review", expected_version=ver)["data"]
+        review = legacy_dispatch(rt, track_id=tid, role="code-review", expected_version=ver)["data"]
         if targeted:
             scoped = json.loads((Path(review["workspace_dir"]) / review["handoff_rel_path"]).read_text())
             assert "fixes" not in scoped and not scoped["sources"]
@@ -1693,7 +1695,7 @@ def test_quality_cross_check_and_manual_exclusion_pg(live_pg_server, tmp_path, m
     assert response.status_code == 200, response.text
     revised = http.get(url).json()["data"]
     assert revised["summary"]["retest"] == 1 and revised["snapshot"]["totals"]["MISMATCH"] == 2
-    dev = rt.task_dispatch(track_id=tid, role="development", expected_version=response.json()["data"]["track_version"])["data"]
+    dev = legacy_dispatch(rt, track_id=tid, role="development", expected_version=response.json()["data"]["track_version"])["data"]
     handoff = json.loads((Path(dev["workspace_dir"]) / dev["handoff_rel_path"]).read_text())
     assert len(handoff["fixes"]) == 1 and handoff["fixes"][0]["targets"][0]["cases"] == ["C2"]
     source = repo / "src" / "BornService.java"
@@ -1717,7 +1719,7 @@ def test_quality_cross_check_and_manual_exclusion_pg(live_pg_server, tmp_path, m
         again = http.get(f"/api/v1/tracks/{tid}/quality/{next_gate['gate_id']}").json()["data"]
         assert again["snapshot"]["no_change"] and len(again["history"]) == 2
         return
-    review = rt.task_dispatch(track_id=tid, role="code-review", expected_version=ver)["data"]
+    review = legacy_dispatch(rt, track_id=tid, role="code-review", expected_version=ver)["data"]
     record = rt.task_record(track_id=tid, run_id=review["run_id"], execution_id=review["execution_id"],
                             expected_version=review["track_version"], outcome="succeeded",
                             result_json=dict(review_conclusion="评审通过"))["data"]

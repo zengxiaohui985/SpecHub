@@ -1,4 +1,4 @@
-"""Pin the pilot to a specific Run. Older clients and in-flight runs retain their contract."""
+"""Pin role methods and validation to a specific Run. Older clients and in-flight runs retain their contract."""
 from sqlalchemy import select
 
 from spechub_content.receipts import parse_receipt, ReceiptError, specialist_errors
@@ -9,15 +9,13 @@ from spechub_server.services import project_capabilities
 from spechub_server.services.state_machine import DomainError
 
 
-async def prepare(db, story, track, handoff, pilot, repeated):
-    if not pilot:
-        return
-    if pilot.rules and (not pilot.manifest or set(pilot.manifest.profiles) != set(track.change_repos or ["@default"])):
-        raise DomainError("PROFILE_CONFLICT", "规范清单应覆盖且仅覆盖当前授权仓库。")
-    cfg = pilot.model_dump(exclude_none=True)
-    handoff["specialist"] = cfg
-    if not cfg["methods"]:
-        return
+async def prepare(db, story, track, handoff, contract, repeated):
+    # Legacy clients still receive a work method but cannot supply signed-off
+    # rule manifests or specialist receipts. Never rewrite an existing Run.
+    if contract:
+        if contract.rules and (not contract.manifest or set(contract.manifest.profiles) != set(track.change_repos or ["@default"])):
+            raise DomainError("PROFILE_CONFLICT", "规范清单应覆盖且仅覆盖当前授权仓库。")
+        handoff["specialist"] = contract.model_dump(exclude_none=True)
     design = {}
     if handoff["role"] == "development":
         run = await db.scalar(select(Run).where(

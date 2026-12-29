@@ -29,10 +29,8 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    with isolated_pg_server("specialist", port=port) as (url, _):
-        cfg = LocalBridgeConfig(server_url=url, code_roots=[str(tmp_path)], pack_paths=[str(TONGBAN_PACK_DIR)],
-            specialist_pilots=[dict(stack_profile="java-backend", roles=["design", "development", "code-review", "delivery"],
-                                    environment="test", repos=["sample"])])
+    with isolated_pg_server("specialist", port=port, test_analysis_default_policy="always" if nested else "off") as (url, _):
+        cfg = LocalBridgeConfig(server_url=url, code_roots=[str(tmp_path)], pack_paths=[str(TONGBAN_PACK_DIR)])
         rt = SpecHubBridgeRuntime(cfg)
 
         def ok(r):
@@ -77,13 +75,14 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
                 payload_sha256=gate["payload_sha256"]))["track_version"]
 
         req = dispatch("requirement", track["version"])
+        assert req["work_brief"]["method"] == "requirement.initial"
         ok(rt.artifact_commit(run_token=req["run_token"], files=[dict(
             rel_path="01-requirement/req.md", kind="requirement_doc", content="独立审核")]))
         rec = ok(rt.task_record(**args(req), result_json=dict(change_repos=["sample"])))
         des = dispatch("design", approve(rec, "confirm_design_scope"))
         assert submit(des, quality_checks=[])["code"] == "RECEIPT_INCOMPLETE"
         ok(submit(des, capability_evidence=[dict(repo="sample", file="src/BornService.java", line=1,
-                  symbol="BornService", capability="file_io", environment="test")], change_kind="new", must_preserve=["原流程不变"], quality_checks=[
+                  symbol="BornService", capability="file_io")], change_kind="new", must_preserve=["原流程不变"], quality_checks=[
             dict(check_id="repeat", repo="sample", subject="申请", scenario="重复审核", expected="拒绝")]))
         ver = approve(ok(rt.task_record(**args(des))), "confirm_design")
         bad = rt.task_dispatch(track_id=tid, role="development", expected_version=ver,
@@ -151,7 +150,6 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         ref = dict(repo="sample", file="src/BornService.java", line=3)
         completed = dict(implementation=[dict(ref, expected="拒绝", observed="仅脚本样本", verification="unverified")],
             spec_compliance=[dict(rule_code=code, status="compliant", evidence=[ref]) for code in scan["loaded_rule_codes"]])
-        pilot = cfg.specialist_pilots.pop()  # Does not relax the existing Run.
         ok(submit(dev, **completed))
         assert dest.exists()
         assert rt.task_record(**args(dev), result_json=completed)["code"] == "RECEIPT_REQUIRED"
@@ -171,7 +169,6 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         ok(rt.git_prepare_branch(run_token=token))
         final = ok(rt.task_record(**args(dev)))
         assert final["next_stage"] == "REVIEW_RUNNING"
-        cfg.specialist_pilots.append(pilot)
         review = dispatch("code-review", final["version"])
         review_ctx = json.loads(Path(review["workspace_dir"], review["handoff_rel_path"]).read_text())
         assert "capability_candidates" not in review_ctx and not review_ctx["sources"]
@@ -184,6 +181,20 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         assert submit(review, **result, review_conclusion="评审不通过")["code"] == "RECEIPT_INCOMPLETE"
         ok(submit(review, **result, review_conclusion=report["review_conclusion"]))
         confirmed = ok(rt.task_record(**args(review)))
+        if nested:
+            assert confirmed["next_stage"] == "TEST_ANALYSIS_RUNNING"
+            test = dispatch("test-analysis", confirmed["version"])
+            assert test["work_brief"]["method"] == "test-analysis.initial"
+            token = test["run_token"]
+            plan = dict(points=[dict(id="P", rule="重复审核", basis="设计")],
+                        cases=[dict(id="C", point_ids=["P"], title="重提", expected="拒绝", check_id="repeat")])
+            ok(rt.test_plan_save(run_token=token, plan=plan))
+            ok(rt.git_review_snapshot(run_token=token))
+            codes = ok(rt.spec_get_rules(run_token=token))["required_rule_codes"]
+            ok(rt.test_finalize(run_token=token, result=dict(
+                case_results=[dict(id="C", status="UNVERIFIED", inferred="需要验证并发行为")],
+                rules=[dict(rule_code=code, case_ids=["C"]) for code in codes])))
+            confirmed = ok(rt.task_record(**args(test)))
         assert confirmed["next_stage"] == "CODE_CONFIRMING"
         git("branch", "-m", "wrong_branch")
         assert rt.gate_request(track_id=tid, gate_type="confirm_code", expected_version=confirmed["version"],

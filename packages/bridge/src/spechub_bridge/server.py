@@ -703,7 +703,7 @@ class SpecHubBridgeRuntime:
             data["target_branch"] = tr.get("target_branch") or ""
             handoff = data.get("handoff") or {}
             data["local_tools"] = tools_available
-            data["specialist_enabled"] = bool(contract)
+            data["specialist_enabled"] = bool(handoff.get("work"))
             if planned_branch:
                 handoff["git_preflight"] = preview
                 data["planned_branch"] = planned_branch

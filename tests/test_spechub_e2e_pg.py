@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from legacy_dispatch import legacy_dispatch
 from pg_isolation import isolated_pg_server
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -264,7 +265,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     assert "tracks/backend/01-scope-decisions.md" not in fe_init["data"]["synced_shared_files"]
 
     # ---- STAGE 2: Design two-beat (`need_human` first without tripping breaker, then design + SQL + API draft) ----
-    disp_des1 = rt.task_dispatch(track_id=be_track_id, role="design", expected_version=ver)
+    disp_des1 = legacy_dispatch(rt, track_id=be_track_id, role="design", expected_version=ver)
     ver = disp_des1["data"]["track_version"]
     rec_pause = rt.task_record(
         track_id=be_track_id,
@@ -276,7 +277,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     )
     assert rec_pause["ok"] and rec_pause["data"]["consecutive_fail_count"] == 0
 
-    disp_des2 = rt.task_dispatch(track_id=be_track_id, role="design", expected_version=rec_pause["data"]["version"])
+    disp_des2 = legacy_dispatch(rt, track_id=be_track_id, role="design", expected_version=rec_pause["data"]["version"])
     des_token = disp_des2["data"]["run_token"]
     ver = disp_des2["data"]["track_version"]
     assert rt.spec_get_rules(run_token=des_token)["ok"]
@@ -345,7 +346,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     ver = g2_conf["data"]["track_version"]
 
     # ---- STAGE 3: Development + Hard Gate #1 + Diff-Hunk protection + Human Exemption + Gate #3 ----
-    disp_dev = rt.task_dispatch(track_id=be_track_id, role="development", expected_version=ver)
+    disp_dev = legacy_dispatch(rt, track_id=be_track_id, role="development", expected_version=ver)
     dev_token = disp_dev["data"]["run_token"]
     bundle_id = disp_dev["data"]["spec_bundle_id"]
     ver = disp_dev["data"]["track_version"]
@@ -452,7 +453,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     ver = rec_dev["data"]["version"]
 
     # ---- STAGE 4: Independent Review + Conclusion Priority Block + TWEAK Fast-Path ----
-    disp_rev = rt.task_dispatch(track_id=be_track_id, role="code-review", expected_version=ver)
+    disp_rev = legacy_dispatch(rt, track_id=be_track_id, role="code-review", expected_version=ver)
     rev_token = disp_rev["data"]["run_token"]
     ver = disp_rev["data"]["track_version"]
 
@@ -579,7 +580,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     assert g3_tweak["ok"] and g3_tweak["data"]["next_stage"] == "TWEAK_RUNNING"
     ver = g3_tweak["data"]["track_version"]
 
-    disp_tw = rt.task_dispatch(track_id=be_track_id, role="development", expected_version=ver)
+    disp_tw = legacy_dispatch(rt, track_id=be_track_id, role="development", expected_version=ver)
     tw_tok = disp_tw["data"]["run_token"]
     ver = disp_tw["data"]["track_version"]
     rt.spec_get_rules(run_token=tw_tok)
@@ -600,7 +601,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
         },
     )
     assert rec_tw["ok"] and rec_tw["data"]["next_stage"] == "REVIEW_RUNNING", rec_tw
-    again = rt.task_dispatch(track_id=be_track_id, role="code-review", expected_version=rec_tw["data"]["version"])["data"]
+    again = legacy_dispatch(rt, track_id=be_track_id, role="code-review", expected_version=rec_tw["data"]["version"])["data"]
     delta = json.loads((Path(again["workspace_dir"]) / again["handoff_rel_path"]).read_text())["review_delta"]
     assert any(f.endswith("OrderService.java") for f in delta)
     rt.spec_get_rules(run_token=again["run_token"])

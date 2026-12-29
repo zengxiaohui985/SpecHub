@@ -23,18 +23,6 @@ class AdapterConfig(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
-class SpecialistPilot(BaseModel):
-    stack_profile: str
-    roles: list[str]
-    repos: list[str]
-    methods: bool = True
-    rules: bool = True
-    preflight: bool = True
-    knowledge: bool = True
-    agents_dir: str = ""
-    environment: str = ""
-
-
 class LocalBridgeConfig(BaseModel):
     server_url: str = "http://127.0.0.1:8765"
     personal_key: str = ""
@@ -42,7 +30,6 @@ class LocalBridgeConfig(BaseModel):
     code_roots: list[str] = Field(default_factory=list)
     knowledge_root: str = ""
     pack_paths: list[str] = Field(default_factory=list)
-    specialist_pilots: list[SpecialistPilot] = Field(default_factory=list)
     default_stack_profile: str = "java-backend"
     development_auto: bool = False
 
@@ -83,16 +70,21 @@ def set_development_auto(enabled: bool) -> None:
     _set_preference("development_auto", enabled)
 
 
-def set_specialist_pilots(pilots: list[SpecialistPilot]) -> None:
-    _set_preference("specialist_pilots", [p.model_dump() for p in pilots])
+def remove_obsolete_pilots() -> None:
+    """Drop only the obsolete key during a successful live client sync."""
+    path = config_file_path()
+    if path.exists() and "specialist_pilots" in json.loads(path.read_text(encoding="utf-8")):
+        _set_preference("specialist_pilots", None)
 
 
 def _set_preference(key: str, value: Any) -> None:
-    """Persist just this explicit local preference, preserving unknown keys."""
     path = config_file_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    data[key] = value
+    if value is None:
+        data.pop(key, None)
+    else:
+        data[key] = value
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as out:
         tmp = Path(out.name)
         json.dump(data, out, ensure_ascii=False, indent=2)

@@ -135,10 +135,10 @@ class RuleSelection(StrictModel):
 
 class SpecialistContract(StrictModel):
     version: Literal[1]
-    methods: bool
+    methods: Literal[True] = True
     rules: bool
-    preflight: bool
-    knowledge: bool
+    preflight: Literal[True] = True
+    knowledge: Literal[True] = True
     environment: str = Field(default="", max_length=64, pattern=r"^[a-zA-Z0-9_.-]*$")
     manifest: RuleManifest | None = None
 

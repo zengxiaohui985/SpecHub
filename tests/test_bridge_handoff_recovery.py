@@ -34,6 +34,7 @@ def test_committed_run_survives_local_failure(tmp_path, monkeypatch, fault):
         return dict(run_token="test-only", run_id="r", execution_id="e", track_version=21, handoff=deepcopy(context))
 
     monkeypatch.setattr(rt.api, "request", request)
+    monkeypatch.setattr(rt.pack_mgr, "bind", lambda *args: rt.pack_mgr)
     monkeypatch.setattr(server, "resolve_repo_path", lambda *a: (tmp_path, ""))
     monkeypatch.setattr(server, "prepare_clean_branches", lambda **kw: {"preview": kw["preview"]})
     monkeypatch.setattr(handoff, "resolve_repo_path", lambda *a: (tmp_path, ""))

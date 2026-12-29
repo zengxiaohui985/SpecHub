@@ -26,6 +26,7 @@ from spechub_bridge.config import (
     load_local_config,
     save_local_config,
     set_development_auto,
+    remove_obsolete_pilots,
 )
 from spechub_bridge.local_store import BridgeError, LocalBridgeStore
 from spechub_bridge.executors.git_exec import resolve_repo_path
@@ -145,44 +146,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
         )
         results.append(res_cx)
 
+    if not args.opencode_dir and not args.codex_dir:
+        remove_obsolete_pilots()
     print(json.dumps({"ok": True, "synced": results}, ensure_ascii=False, indent=2))
-    return 0
-
-
-def cmd_pilot(args: argparse.Namespace) -> int:
-    """Activate only exact single-repo matches, after checking installed skills."""
-    from spechub_bridge.config import SpecialistPilot, set_specialist_pilots
-    from spechub_bridge.compliance_engine import PackManager
-
-    cfg = load_local_config()
-    repo = args.repo.strip()
-    stack = cfg.default_stack_profile
-    if not repo or repo in (".", "..") or any(ch in repo for ch in ("*", "/", "\\", ":")):
-        print("请指定单个仓库目录名。", file=sys.stderr)
-        return 2
-    roles = ["design", "development", "code-review", "test-analysis", "delivery"]
-    pilot = SpecialistPilot(stack_profile=stack, repos=[repo], roles=roles,
-                            agents_dir=str(opencode1.config_dir(None) / "agents"))
-    pilots = list(cfg.specialist_pilots)
-    if any(p != pilot and p.stack_profile == stack and ("*" in p.repos or repo in p.repos) for p in pilots):
-        print("已有自定义试点覆盖该仓库，已保留配置。", file=sys.stderr)
-        return 2
-    if args.disable:
-        pilots = [p for p in pilots if p != pilot]
-    else:
-        try:
-            resolve_repo_path(repo, cfg.code_roots)
-            manager = PackManager(cfg.pack_paths, cfg.role_skills_override).bind([repo], cfg.code_roots)
-            for role in roles:
-                manager.manifest(stack, role, pilot.agents_dir)
-        except (BridgeError, ValueError, OSError) as exc:
-            print(f"试点预检失败，未写入配置。{exc}", file=sys.stderr)
-            return 2
-        if pilot not in pilots:
-            pilots.append(pilot)
-    if pilots != cfg.specialist_pilots:
-        set_specialist_pilots(pilots)
-    print(json.dumps(dict(repo=repo, enabled=not args.disable, roles=roles), ensure_ascii=False))
     return 0
 
 
@@ -226,9 +192,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     checks: dict[str, Any] = {
         "config_path": str(config_file_path()),
         "bridge_code_version": BRIDGE_CODE_VERSION,
-        "specialist_pilots": [dict(stack=p.stack_profile, repos=p.repos, roles=p.roles,
-                                    methods=p.methods, rules=p.rules, preflight=p.preflight)
-                              for p in cfg.specialist_pilots],
+        "specialist_mode": "automatic",
         "mcp_tool_count": len(tool_names),
         "mcp_tools_expected_27": len(tool_names) == 27,
         "registered_spi_plugins": {
@@ -370,11 +334,6 @@ def main() -> None:
     p_sync.add_argument("--development-auto", action=argparse.BooleanOptionalAction, default=None,
                         help="预授权 OpenCode 开发角色的常规命令和本地构建。默认目录同步时记住设置。")
     p_sync.set_defaults(func=cmd_sync)
-
-    setup = sub.add_parser("pilot", help="按单个仓库启用或关闭 OpenCode 1.x 专业化试点")
-    setup.add_argument("--repo", required=True)
-    setup.add_argument("--disable", action="store_true")
-    setup.set_defaults(func=cmd_pilot)
 
     pilot = sub.add_parser("pilot-preview", help="在临时目录核验新版角色，可只读比较已安装目录")
     pilot.add_argument("--client", choices=["opencode1", "opencode"], default="opencode1")

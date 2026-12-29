@@ -1,4 +1,4 @@
-"""Bridge side of the opt-in, per-execution specialist protocol."""
+"""Bridge side of the default per-execution specialist protocol."""
 from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
@@ -25,15 +25,14 @@ def local_tools(cfg):
 def prepare(cfg, manager, track, role):
     repos = track.get("change_repos") or []
     stack = track["stack_profile"]
-    pilot = next((p for p in cfg.specialist_pilots if p.stack_profile == stack and role in p.roles
-                  and (p.repos == ["*"] or (repos and set(repos) <= set(p.repos)))), None)
-    if not pilot:
-        return manager, None
-    contract = dict(version=1, methods=pilot.methods, rules=pilot.rules,
-                    preflight=pilot.preflight, knowledge=pilot.knowledge, environment=pilot.environment)
-    if pilot.rules:
-        manager = manager.bind(repos, cfg.code_roots)
-        contract["manifest"] = manager.manifest(stack, role, pilot.agents_dir)
+    # A repository-free requirement uses the stack defaults. Missing optional
+    # profiles do not disable the role method or receipt validation.
+    manager = manager.bind(repos, cfg.code_roots)
+    profile = manager.load_profile(stack)
+    rules = role in (profile.get("roles") or {})
+    contract = dict(version=1, methods=True, rules=rules, preflight=True, knowledge=True, environment="")
+    if rules:
+        contract["manifest"] = manager.manifest(stack, role)
     return manager, contract
 
 
