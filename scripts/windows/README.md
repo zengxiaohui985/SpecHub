@@ -39,3 +39,24 @@ D:\SpecHub\.venv\Scripts\spechub.exe sync --client opencode1 --development-auto
 该选项将本机 SpecHub 配置中的 `development_auto` 设为 true，以后同步或更新会沿用。恢复默认询问可把参数换成 `--no-development-auto`。指定 `--opencode-dir` 时只影响该次生成。项目文件和规范包不能开启此开关。
 
 只在可信工程中启用。该模式将开发角色的普通 Shell 命令设为自动允许，包含本地增量构建与测试。常见的直接提交、推送、删除分支、强制重置等命令直接拒绝。建分支和切分支走 SpecHub 工具，交付仍须单独确认。OpenCode 命令匹配无法隔离脚本内部行为、别名或任意程序，组织和宿主的额外权限限制仍可能生效。未开启时仅对列出的常用只读 Git 命令免询问。
+
+## 2026-12-29.5 流程更新
+
+先升级服务端再更新 Bridge。运行 `spechub doctor` 核对 `bridge_code_version`。服务端和 Bridge 的开发基线协议不兼容时会在派发前停止。
+
+- **开发前检查**。Bridge 在创建开发任务前检查仓库唯一性、基线、工作区和本地锁归属。首次使用非默认基线时，在派发的 `scope.base_ref` 传已确认的引用，优先使用提交 SHA。预检不会切分支或加锁，正式建分支仍会检查远端冲突。相同的 `blocker_id` 表示阻塞条件相似，先排查再恢复。遇到网络错误，先用 `task_inspect` 确认是否已派发、是否有待记账回执。
+- **微调后的评审**。对比上次独立评审的代码指纹。仅改分支名、Markdown 或 RST 文档、可识别的 Java 缩进与单行注释时可沿用原评审。业务变更先复评相关文件，基线不同或证据不足时复评完整需求差异。复测仍只取未通过用例，质量报告列出微调后需人工验证的范围。不会补改历史报告或审批记录。
+- **测试分析**。按交接中的 `test_template` 和允许的检查项编写计划。保存后用 `result_template` 和第二步规则清单填报本轮用例。校验失败时，查看 `details.errors`，在原工具的 `plan` 或 `result` 里携带 `draft_id`，按 `id` 或 `rule_code` 补交更正行。缺少或重复 ID 的数组须整体重传。草稿仅在同一 Bridge 进程、同一次执行、同一阶段有效，最多保留 16 份，单份上限 1 MiB。草稿失效后重传完整对象。冻结计划不可改写，报告上传中断仍省略 result 续传。
+- **诊断和用量**。派发返回本机知识库与接口工具的配置状态。配置存在不保证网络或账号可用。日志中的 `parent_call_id` 用于区分内部调用和外层重试。OpenCode 1.x 在记账时核实总指挥会话，按同一会话累计值更新，重复上报不累加。无法可靠归属时返回 `orchestrator_usage=unavailable`。同一主会话跨任务复用时不向第二条任务重复记账，建议一项需求单独使用一个主会话。最后一次同步后的消耗可能尚未统计。
+
+### 单仓库专业化试点
+
+更新后，在 PowerShell 中将 sample 替换成已配置代码根目录下的唯一 Git 仓库名。
+
+```powershell
+Set-Location D:\SpecHub
+.\.venv\Scripts\spechub.exe pilot --repo sample
+.\.venv\Scripts\spechub.exe doctor
+```
+
+命令校验本机角色文件和必读规范包后再保存。只影响默认技术栈中修改范围恰好为该仓库的后续派发，包括设计、开发、评审、测试分析和交付。需求分析阶段可能尚未确定仓库，沿用原流程。通过 `specialist_enabled` 和 `work_brief` 核对方法、规则与回执预检是否生效。专项回执预检用于设计、开发和评审。关闭试点使用 `spechub pilot --repo sample --disable`，已派发任务仍按原约定执行。

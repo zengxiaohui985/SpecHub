@@ -572,12 +572,12 @@ def test_test_analysis_full_e2e_on_pg17(
     ver = g2["track_version"]
     ver = rt.gate_confirm(gate_id=g2["gate_id"], decision="approve", payload_sha256=g2["payload_sha256"])["data"]["track_version"]
 
+    d_dev = rt.task_dispatch(track_id=tid, role="development", expected_version=ver)["data"]
     # Development: introduce a high-risk submit/third-party change
     (repo_dir / "src" / "BornService.java").write_text(
         "public class BornService {\n    public void submit() {\n        // new submit filter\n        String s = \"filtered\";\n    }\n}\n",
         encoding="utf-8",
     )
-    d_dev = rt.task_dispatch(track_id=tid, role="development", expected_version=ver)["data"]
     ver = d_dev["track_version"]
     rules_dev = rt.spec_get_rules(run_token=d_dev["run_token"])["data"]["rules"]
     rt.spec_lint_files(run_token=d_dev["run_token"], ack_spec_bundle_id=d_dev["spec_bundle_id"])
@@ -888,6 +888,8 @@ def _advance_to_test_analysis(
     project_key: str,
     repo_name: str,
     *,
+    prepare_branch: bool = False,
+    add_import_service: bool = False,
     track_type: str = "backend",
     stack_profile: str = "java-backend",
 ) -> tuple[str, int, dict[str, Any]]:
@@ -935,6 +937,15 @@ def _advance_to_test_analysis(
 
     d_dev = rt.task_dispatch(track_id=tid, role="development", expected_version=ver)["data"]
     ver = d_dev["track_version"]
+    if prepare_branch:
+        rt.spec_get_rules(run_token=d_dev["run_token"])
+        assert rt.git_prepare_branch(run_token=d_dev["run_token"])["ok"]
+    if add_import_service:
+        repo_dir = Path(rt.cfg.code_roots[0]) / repo_name
+        (repo_dir / "src" / "ImportService.java").write_text(
+            "public class ImportService { MultipartFile f; RestTemplate rt = new RestTemplate(); }\n",
+            encoding="utf-8",
+        )
     if rt.cfg.code_roots:
         bs_file = Path(rt.cfg.code_roots[0]) / repo_name / "src" / "BornService.java"
         if bs_file.is_file():
@@ -1049,10 +1060,6 @@ def test_r2_finding_a_step2_lock_matrix(
     code_root = tmp_path / "repos"
     repo_dir = code_root / "born-repo"
     _init_git_repo(repo_dir)
-    (repo_dir / "src" / "ImportService.java").write_text(
-        "public class ImportService { MultipartFile f; RestTemplate rt = new RestTemplate(); }\n",
-        encoding="utf-8",
-    )
     cfg = LocalBridgeConfig(
         server_url=live_pg_server,
         workspace_root=str(tmp_path / "ws"),
@@ -1061,7 +1068,7 @@ def test_r2_finding_a_step2_lock_matrix(
     )
     rt = SpecHubBridgeRuntime(cfg)
     http = httpx.Client(base_url=live_pg_server, timeout=10.0)
-    tid, ver, d_ta = _advance_to_test_analysis(rt, http, f"r2-a-{scenario}", "born-repo")
+    tid, ver, d_ta = _advance_to_test_analysis(rt, http, f"r2-a-{scenario}", "born-repo", add_import_service=True)
     tok = d_ta["run_token"]
     exec_id = d_ta["execution_id"]
 
@@ -1151,10 +1158,6 @@ def test_r2_finding_a_snapshot_fail_and_pack_missing_and_finding_c_rule_drift(
     code_root = tmp_path / "repos"
     repo_dir = code_root / "born-repo"
     _init_git_repo(repo_dir)
-    (repo_dir / "src" / "ImportService.java").write_text(
-        "public class ImportService { MultipartFile f; RestTemplate rt = new RestTemplate(); }\n",
-        encoding="utf-8",
-    )
     # Copy tongban-java-pack into a temp mutable pack dir so we can safely test rule mutations!
     pack_copy = tmp_path / "temp-java-pack"
     shutil.copytree(TONGBAN_PACK_DIR, pack_copy)
@@ -1168,15 +1171,17 @@ def test_r2_finding_a_snapshot_fail_and_pack_missing_and_finding_c_rule_drift(
 
     # Subcase A1: Step-2 spec_get_rules fails closed when snapshot fails (empty code_roots during test-analysis)
     rt_setup = SpecHubBridgeRuntime(LocalBridgeConfig(server_url=live_pg_server, workspace_root=str(tmp_path / "ws_bad"), code_roots=[str(code_root)], pack_paths=[str(pack_copy)]))
-    tid_bad, _v_bad, d_bad = _advance_to_test_analysis(rt_setup, http, "r2-snap-fail", "born-repo")
+    tid_bad, _v_bad, d_bad = _advance_to_test_analysis(rt_setup, http, "r2-snap-fail", "born-repo", add_import_service=True)
     rt_bad = SpecHubBridgeRuntime(LocalBridgeConfig(server_url=live_pg_server, workspace_root=str(tmp_path / "ws_bad"), code_roots=[], pack_paths=[str(pack_copy)]))
     rt_bad.test_plan_save(run_token=d_bad["run_token"], plan=plan)
     fail_s2 = rt_bad.spec_get_rules(run_token=d_bad["run_token"])
     assert fail_s2["ok"] is False and fail_s2["code"] == "TEST_SNAPSHOT_FAILED"
 
     # Subcase A2: Frontend without pack -> completed with UNVERIFIED (never clean green MATCH!)
+    code_root = tmp_path / "repos_fe"
+    _init_git_repo(code_root / "born-repo")
     rt_fe = SpecHubBridgeRuntime(LocalBridgeConfig(server_url=live_pg_server, workspace_root=str(tmp_path / "ws_fe"), code_roots=[str(code_root)], pack_paths=[str(pack_copy)]))
-    tid_fe, ver_fe, d_fe = _advance_to_test_analysis(rt_fe, http, "r2-fe-nopack", "born-repo", track_type="frontend", stack_profile="vue-frontend")
+    tid_fe, ver_fe, d_fe = _advance_to_test_analysis(rt_fe, http, "r2-fe-nopack", "born-repo", track_type="frontend", stack_profile="vue-frontend", add_import_service=True)
     rt_fe.test_plan_save(run_token=d_fe["run_token"], plan=plan)
     s2_fe = rt_fe.spec_get_rules(run_token=d_fe["run_token"])
     assert s2_fe["ok"] is True and s2_fe["data"]["pack_missing"] is True and s2_fe["data"]["rules"] == []
@@ -1193,8 +1198,10 @@ def test_r2_finding_a_snapshot_fail_and_pack_missing_and_finding_c_rule_drift(
     assert fe_ren["data"]["test_conclusion"] == "UNVERIFIED"
 
     # Subcase C: Full valid run -> mutate Pack rule file -> render/record blocked & Gate #3 marks stale!
+    code_root = tmp_path / "repos_c"
+    _init_git_repo(code_root / "born-repo")
     rt = SpecHubBridgeRuntime(LocalBridgeConfig(server_url=live_pg_server, workspace_root=str(tmp_path / "ws_c"), code_roots=[str(code_root)], pack_paths=[str(pack_copy)]))
-    tid_c, ver_c, d_c = _advance_to_test_analysis(rt, http, "r2-c-drift", "born-repo")
+    tid_c, ver_c, d_c = _advance_to_test_analysis(rt, http, "r2-c-drift", "born-repo", add_import_service=True)
     tok_c, exec_c = d_c["run_token"], d_c["execution_id"]
     rt.test_plan_save(run_token=tok_c, plan=plan)
     rules_c = rt.spec_get_rules(run_token=tok_c)["data"]["rules"]
@@ -1363,7 +1370,7 @@ def test_frozen_suite_rework_pg(live_pg_server, tmp_path, monkeypatch, mixed):
     rt = SpecHubBridgeRuntime(LocalBridgeConfig(server_url=live_pg_server, workspace_root=str(tmp_path / "ws"),
                                 code_roots=[str(root)], pack_paths=[str(TONGBAN_PACK_DIR)]))
     http = httpx.Client(base_url=live_pg_server, timeout=10)
-    tid, ver, dispatch = _advance_to_test_analysis(rt, http, "suite-mixed" if mixed else "suite-rework", "born-repo")
+    tid, ver, dispatch = _advance_to_test_analysis(rt, http, "suite-mixed" if mixed else "suite-rework", "born-repo", prepare_branch=True)
     point = dict(id="P", rule="提交过滤", basis="req.md")
     cases = [dict(id=f"C{i}", point_ids=["P"], title=f"场景{i}", expected=f"预期{i}") for i in range(40)]
     plan = dict(points=[point], cases=cases[:35])
@@ -1638,13 +1645,17 @@ def test_quality_cross_check_and_manual_exclusion_pg(live_pg_server, tmp_path, m
     rt = SpecHubBridgeRuntime(LocalBridgeConfig(server_url=live_pg_server, workspace_root=str(tmp_path / "ws"),
                                 code_roots=[str(root)], pack_paths=[str(TONGBAN_PACK_DIR)]))
     http = httpx.Client(base_url=live_pg_server, timeout=10)
-    tid, ver, run = _advance_to_test_analysis(rt, http, "quality-retest", "born-repo")
+    tid, ver, run = _advance_to_test_analysis(rt, http, "quality-retest", "born-repo", prepare_branch=True)
     tok = run["run_token"]
     cases = [dict(id="C1", check_id="apply.create", title="首次提交", expected="正常", point_ids=["P1"]),
              dict(id="C2", title="重新提交", expected="正常", point_ids=["P2"])]
     plan = dict(points=[dict(id="P1", rule="首次提交", basis="req"), dict(id="P2", rule="重提", basis="req")],
                 cases=cases)
-    assert rt.test_plan_save(run_token=tok, plan=plan)["ok"]
+    invalid = rt.test_plan_save(run_token=tok, plan=dict(plan, cases=[dict(cases[0], expected="", check_id="unknown"), cases[1]]))
+    assert invalid["code"] == "INVALID_TEST_PLAN" and len(invalid["details"]["errors"]) >= 2
+    patch = dict(draft_id=invalid["details"]["draft_id"], cases=[dict(id="C1", expected="正常", check_id="apply.create")])
+    saved = rt.test_plan_save(run_token=tok, plan=patch)
+    assert saved["ok"] and saved["data"]["case_count"] == 2, saved
     assert rt.git_review_snapshot(run_token=tok)["ok"]
     rules = rt.spec_get_rules(run_token=tok)["data"]["rules"]
     result = dict(case_results=[dict(id=c["id"], status="MISMATCH", inferred="待修正",
@@ -1652,7 +1663,12 @@ def test_quality_cross_check_and_manual_exclusion_pg(live_pg_server, tmp_path, m
                   rules=[dict(rule_code=r["rule_code"], applicable=True, case_ids=["C1", "C2"]) for r in rules],
                   findings=[dict(id="F"+c["id"], case_ids=[c["id"]], trigger=c["title"], impact="影响", suggestion="检查")
                             for c in cases])
-    done = rt.test_finalize(run_token=tok, result=result)
+    broken = dict(result, case_results=[dict(result["case_results"][0], evidence=[]), result["case_results"][1]],
+                  rules=["bad"])
+    rejected = rt.test_finalize(run_token=tok, result=broken)
+    assert not rejected["ok"] and len(rejected["details"]["errors"]) >= 2, rejected
+    done = rt.test_finalize(run_token=tok, result=dict(draft_id=rejected["details"]["draft_id"],
+                            case_results=[result["case_results"][0]], rules=result["rules"]))
     assert done["ok"], done
     rec = rt.task_record(track_id=tid, run_id=run["run_id"], execution_id=run["execution_id"],
                          expected_version=ver, outcome="succeeded")

@@ -177,6 +177,14 @@ def test_v1_usage_db_and_fallback(tmp_path, monkeypatch):
     latest = collector.collect(None, role="design")
     assert latest["_resolved_session_id"] == "b" and latest["total_tokens"] == 9
     assert latest["model_name"] == "p/m" and latest["usage_source"] == usage["usage_source"]
+    assert collector.verified_parent("a", "design") is None
+    with sqlite3.connect(db) as conn:
+        conn.execute("ALTER TABLE session ADD COLUMN parent_id")
+        conn.execute("INSERT INTO session(id,agent) VALUES ('parent','spechub')")
+        conn.execute("UPDATE session SET parent_id='parent' WHERE id='a'")
+    assert collector.verified_parent("a", "design") == "parent"
+    assert collector.verified_parent("b", "design") is None
+    assert collector.verified_parent("a", "development") is None
 
 
 @pytest.mark.parametrize("client", ["opencode1", "opencode2"])

@@ -568,7 +568,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     wrong = rt.gate_confirm(gate_id=g3["data"]["gate_id"], decision="approve",
                             payload_sha256=g3["data"]["payload_sha256"], options={"choice_index": 1})
     assert not wrong["ok"] and wrong["code"] == "GATE_CHOICE_INVALID"
-    # Choose `tweak` -> moves to `TWEAK_RUNNING`, then returns straight to `CODE_CONFIRMING` WITHOUT re-running review!
+    # Choose `tweak` -> moves to `TWEAK_RUNNING`, then recheck changed business logic before confirmation.
     g3_tweak = rt.gate_confirm(
         gate_id=g3["data"]["gate_id"],
         decision="tweak",
@@ -599,8 +599,18 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
             ]
         },
     )
-    assert rec_tw["ok"] and rec_tw["data"]["next_stage"] == "CODE_CONFIRMING"
-    ver = rec_tw["data"]["version"]
+    assert rec_tw["ok"] and rec_tw["data"]["next_stage"] == "REVIEW_RUNNING", rec_tw
+    again = rt.task_dispatch(track_id=be_track_id, role="code-review", expected_version=rec_tw["data"]["version"])["data"]
+    delta = json.loads((Path(again["workspace_dir"]) / again["handoff_rel_path"]).read_text())["review_delta"]
+    assert any(f.endswith("OrderService.java") for f in delta)
+    rt.spec_get_rules(run_token=again["run_token"])
+    rt.spec_lint_files(run_token=again["run_token"])
+    refreshed = rt.git_review_snapshot(run_token=again["run_token"])["data"]["code_tree_sha"]
+    recheck = rt.task_record(track_id=be_track_id, run_id=again["run_id"], execution_id=again["execution_id"],
+        expected_version=again["track_version"], outcome="succeeded",
+        result_json=dict(review_conclusion="评审通过", open_findings=[], code_tree_sha=refreshed))
+    assert recheck["ok"] and recheck["data"]["next_stage"] == "CODE_CONFIRMING", recheck
+    ver = recheck["data"]["version"]
 
     insp_after_tw = rt.task_inspect(track_id=be_track_id)["data"]
     new_code_tree = insp_after_tw["track"]["code_tree_sha"]
@@ -616,6 +626,11 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
         payload={"review_conclusion": "评审通过", "code_tree_sha": new_code_tree},
         payload_sha256=agg_hex,
     )
+    final_id = g3_final["data"]["gate_id"]
+    quality = _httpx.get(f"{live_pg_server}/api/v1/tracks/{be_track_id}/quality/{final_id}").json()["data"]
+    assert quality["snapshot"]["manual_verification"] == dict(scope="incremental", files=delta)
+    final_gate = _httpx.get(f"{live_pg_server}/api/v1/gates/{final_id}").json()["data"]
+    assert final_gate["payload"]["is_review_stale"] is False
     g3_app = rt.gate_confirm(gate_id=g3_final["data"]["gate_id"], decision="approve", payload_sha256=g3_final["data"]["payload_sha256"])
     assert g3_app["ok"] and g3_app["data"]["next_stage"] == "DELIVERY_RUNNING"
     ver = g3_app["data"]["track_version"]
@@ -993,6 +1008,18 @@ def test_audit_f1_to_f10_regressions(live_pg_server: str) -> None:
             },
         )
         assert ou.status_code == 200 and ou.json()["ok"]
+
+    # A cumulative OpenCode 1.x parent must not be counted twice, even on another track.
+    def sync_parent(tid, tokens):
+        return alice.post(f"/api/v1/tracks/{tid}/orchestrator-usage", json=dict(
+            engine="opencode1", engine_session_id="ses_parent_audit", input_tokens=tokens,
+            total_tokens=tokens, usage_source="oc1_session")).json()
+
+    first = sync_parent(tid_a, 120)["data"]
+    for tokens in (300, 300, 100):
+        row = sync_parent(tid_a, tokens)["data"]
+        assert row["run_id"] == first["run_id"] and row["total_tokens"] == 300
+    assert sync_parent(tid_b, 300)["code"] == "USAGE_SESSION_SHARED"
 
     # F7: Run1 (100k, oc2) -> Run2 (0, failed, unavailable) -> Run3 (130k, oc2) => Run3 MUST be 30k, NOT 130k!
     d1 = alice.post(f"/api/v1/tracks/{tid_a}/dispatch", json={"role": "requirement", "expected_version": ver_a, "engine": "opencode2"}).json()["data"]

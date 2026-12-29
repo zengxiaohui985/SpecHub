@@ -1,5 +1,6 @@
 """Bridge side of the opt-in, per-execution specialist protocol."""
 from collections import OrderedDict
+from pathlib import Path
 from threading import Lock
 
 from spechub_content.case_suite import digest
@@ -7,6 +8,18 @@ from spechub_content.receipts import specialist_errors
 from spechub_bridge.executors.git_exec import build_review_snapshot, resolve_repo_path
 from spechub_bridge.local_store import BridgeError
 from spechub_bridge.quality import applicable_local, check_evidence, delta_index
+
+
+def local_tools(cfg):
+    """Only report presence, never include paths, adapter settings or credentials."""
+    adapter = cfg.api_platform.adapter
+    fields = {"apifox": ("access_token", "project_id"), "yapi": ("base_url", "token")}.get(adapter)
+    ready = all(str(cfg.api_platform.options.get(k) or "").strip() for k in fields) if fields else None
+    try:
+        knowledge = bool(cfg.knowledge_root and Path(cfg.knowledge_root).expanduser().is_dir())
+    except (ValueError, OSError, RuntimeError):
+        knowledge = False
+    return dict(knowledge_read=knowledge, api_list=ready, api_get=ready)
 
 
 def prepare(cfg, manager, track, role):
@@ -38,7 +51,9 @@ def bound(cfg, manager, ctx):
 def brief(handoff, rules):
     work = handoff.get("work") or {}
     result = dict(method=work.get("method"), steps=work.get("steps"),
-                  preflight=handoff["specialist"]["preflight"])
+                  rules=handoff["specialist"]["rules"],
+                  preflight=handoff["specialist"]["preflight"] and handoff["role"] in
+                  ("design", "development", "code-review"))
     if handoff["role"] == "development":
         result["first"] = "写入前 spec_get_rules → git_prepare_branch；改动后重新选规、扫描并逐项自检。"
     if rules:

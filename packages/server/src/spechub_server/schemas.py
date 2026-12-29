@@ -174,6 +174,7 @@ class RecordRunReq(StrictModel):
     result_json: dict[str, Any] = Field(default_factory=dict)
     changed_files: list[str] | None = None
     file_index: dict[str, str | None] = Field(default_factory=dict)
+    layout_index: dict[str, str] = Field(default_factory=dict)
     evidence_probes: dict[str, dict[str, Any]] = Field(default_factory=dict)
     test_analysis_signals: dict[str, Any] | None = None
     stack_default_policy: str | None = None

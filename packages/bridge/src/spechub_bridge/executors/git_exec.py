@@ -149,7 +149,7 @@ def _ahead_behind(repo_dir: Path, base_ref: str) -> tuple[int, int]:
 
 def _porcelain_dirty_lines(repo_dir: Path, extra_patterns: list[str] | None = None) -> list[str]:
     out: list[str] = []
-    for ln in _run_git(repo_dir, ["status", "--porcelain", "-uall"]).splitlines():
+    for ln in _run_git(repo_dir, ["--no-optional-locks", "status", "--porcelain", "-uall"]).splitlines():
         if len(ln) < 4:
             continue
         path_part = ln[3:].strip()
@@ -310,6 +310,7 @@ def prepare_clean_branches(
     store: LocalBridgeStore,
     extra_noise: list[str] | None = None,
     allow_rename: bool = False,
+    preview: bool = False,
     git_bases: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     branch_name = branch_name.strip()
@@ -368,7 +369,7 @@ def prepare_clean_branches(
                 details={"repo": r_name, "dirty_files": dirty[:10]},
             )
 
-        if _has_origin(r_path) and existing_target_branch != branch_name:
+        if not preview and _has_origin(r_path) and existing_target_branch != branch_name:
             ls_out = _run_git(r_path, ["ls-remote", "--heads", "origin", branch_name]).strip()
             if ls_out:
                 raise BridgeError("REMOTE_BRANCH_EXISTS", f"远端仓库 {r_name} 已存在同名分支 {branch_name}，请更换分支名防撞车。")
@@ -404,6 +405,10 @@ def prepare_clean_branches(
         if item["action"] == "create" or (existing_target_branch and not git_bases and explicit_base):
             item["start_sha"] = _run_git(item["path"], ["rev-parse", "--verify",
                 "--end-of-options", item["start_pt"] + "^{commit}"]).strip()
+    if preview:
+        return {"target_branch": branch_name, "repos": [
+            dict(repo=item["repo"], action=item["action"], base=item.get("start_sha") or item["start_pt"])
+            for item in plan]}
     # 2. Only acquire/update local lock once every repo passed pre-flight checks
     renaming = allow_rename and existing_target_branch and existing_target_branch != branch_name
     lock_branch = existing_target_branch if renaming else branch_name

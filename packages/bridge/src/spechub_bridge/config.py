@@ -80,11 +80,19 @@ def load_local_config() -> LocalBridgeConfig:
 
 
 def set_development_auto(enabled: bool) -> None:
+    _set_preference("development_auto", enabled)
+
+
+def set_specialist_pilots(pilots: list[SpecialistPilot]) -> None:
+    _set_preference("specialist_pilots", [p.model_dump() for p in pilots])
+
+
+def _set_preference(key: str, value: Any) -> None:
     """Persist just this explicit local preference, preserving unknown keys."""
     path = config_file_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    data["development_auto"] = enabled
+    data[key] = value
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as out:
         tmp = Path(out.name)
         json.dump(data, out, ensure_ascii=False, indent=2)

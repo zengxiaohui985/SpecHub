@@ -231,7 +231,10 @@ def _run_scenario(tmp_path: Path):
             assert cli.returncode == 0 and scenario.done
             trace = httpx.get(f"{url}/api/v1/tracks/{scenario.tid}/trace").json()["data"]
             assert [g["decision"] for g in trace["gates"]] == ["reject", "approve"]
-            runs = trace["runs"]
+            parents = [r for r in trace["runs"] if r["role"] == "orchestrator"]
+            assert len(parents) == 1 and parents[0]["usage_source"] == "oc1_session"
+            assert parents[0]["total_tokens"] > 0 and parents[0]["engine_session_id"] not in scenario.sessions
+            runs = [r for r in trace["runs"] if r["role"] != "orchestrator"]
             assert len(runs) == len(set(scenario.sessions)) == 2
             assert [run["engine_session_id"] for run in runs] == scenario.sessions
             assert all(run["engine"] == "opencode1" and run["usage_source"] == "oc1_session"

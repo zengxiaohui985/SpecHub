@@ -107,6 +107,14 @@ async def build_handoff(db, story, track, role, execution_id):
                     data["review_delta"] = delta
             else:
                 apply_quality(data, report, role)
+    if role == "code-review":
+        dev = await db.scalar(select(Run).where(Run.track_id == track.id, Run.role == "development",
+                              Run.status == "succeeded").order_by(Run.started_at.desc()).limit(1))
+        proof = (dev.input_scope or {}).get("_tweak_review") if dev else None
+        if proof:
+            data.pop("review_delta", None)
+            if proof["mode"] == "incremental" and (dev.output_json or {}).get("code_tree_sha") == track.code_tree_sha:
+                data["review_delta"] = proof["files"]
     if independent or data.get("fixes"):
         return data
     roles = {

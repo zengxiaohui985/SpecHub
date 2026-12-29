@@ -78,6 +78,9 @@ async function mountQuality(box,t,gid,editable){
         <span>${title}<b>${esc(result)}</b>${esc(info)}</span>${detailIcon("right")}</button>`).join("")}
     </div>
     ${total?`<div class="q-muted">累计静态结论　符合 ${counts.MATCH||0}　原始偏差 ${counts.MISMATCH||0}　待复测 ${q.retest}　待确认 ${counts.NEEDS_CONFIRMATION||0}　未验证 ${counts.UNVERIFIED||0}　不适用 ${counts.NOT_APPLICABLE||0}</div>`:""}
+    ${d.manual_verification?`<details><summary>微调后需人工验证 · ${d.manual_verification.scope==="full"?"完整需求差异":d.manual_verification.files.length+" 个变更文件"}</summary>
+      <div class="q-muted">请验证本轮变更和关联流程。历史静态结论仅适用于当时的代码版本。</div>
+      ${d.manual_verification.files.map(f=>`<div>${esc(f)}</div>`).join("")}</details>`:""}
     ${d.no_change?'<b style="color:var(--warn)">上轮整改未改变代码，已保留原证据，请核实后决定。</b>':""}
     ${d.stale.length?`<b style="color:var(--warn)">版本不一致或缺少依据，以下结论仅供参考 · ${esc(d.stale.map(k=>qRoles[k]).join("、"))}</b>`:""}
     ${d.rules_status==="unknown"?'<div style="color:var(--warn)">本轮未核验规范版本，需人工核实适用性。</div>':""}

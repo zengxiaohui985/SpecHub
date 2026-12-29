@@ -85,7 +85,23 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         ok(submit(des, capability_evidence=[dict(repo="sample", file="src/BornService.java", line=1,
                   symbol="BornService", capability="file_io", environment="test")], change_kind="new", must_preserve=["原流程不变"], quality_checks=[
             dict(check_id="repeat", repo="sample", subject="申请", scenario="重复审核", expected="拒绝")]))
-        dev = dispatch("development", approve(ok(rt.task_record(**args(des))), "confirm_design"))
+        ver = approve(ok(rt.task_record(**args(des))), "confirm_design")
+        bad = rt.task_dispatch(track_id=tid, role="development", expected_version=ver,
+                               scope=dict(base_ref="no-such-ref"), engine="opencode1")
+        assert bad["code"] == "INVALID_BASE_REF", bad
+        repeated = rt.task_dispatch(track_id=tid, role="development", expected_version=ver,
+                                    scope=dict(base_ref="no-such-ref"), engine="opencode1")
+        assert repeated["details"]["blocker_id"] == bad["details"]["blocker_id"]
+        if not nested:
+            repo.rename(tmp_path / "renamed")
+            missing = rt.task_dispatch(track_id=tid, role="development", expected_version=ver, engine="opencode1")
+            assert missing["code"] == "REPO_NOT_FOUND" and missing["details"]["blocker_id"] != bad["details"]["blocker_id"]
+            (tmp_path / "renamed").rename(repo)
+        state = ok(rt.task_inspect(track_id=tid))
+        assert state["track"]["version"] == ver and not state.get("active_run")
+        assert not rt.store.get_repo_lock(repo)
+        dev = dispatch("development", ver)
+        assert dev["specialist_enabled"] and not dev["local_tools"]["knowledge_read"]
         assert dev["work_brief"]["method"] == "development.new"
         handoff = json.loads(Path(dev["workspace_dir"], dev["handoff_rel_path"]).read_text())
         assert handoff["work"]["must_preserve"] == ["原流程不变"] and not handoff["work"]["quality_gap"]

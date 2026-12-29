@@ -51,6 +51,7 @@ async def capture(db, story, track, gate, fp):
     summary = payload["test_analysis_summary"]
     catalog = await catalog_for(db, story, track)
     inputs, probes, stale = {}, {}, []
+    tweak = {}
     for role in ("development", "code-review"):
         run = await db.scalar(select(Run).where(
             Run.track_id == track.id, Run.role == role, Run.status == "succeeded"
@@ -63,6 +64,8 @@ async def capture(db, story, track, gate, fp):
                 or handoff.get("design_snapshot_sha") != track.design_snapshot_sha
                 or handoff.get("contract_version") != story.api_contract_version):
             stale.append(role)
+        if role == "development" and run and role not in stale:
+            tweak = (run.input_scope or {}).get("_tweak_review") or {}
         inputs[role] = dict(output, execution_id=run.execution_id if run else "")
         probes[role] = (run.input_scope or {}).get("_probes", {}) if run else {}
     test = {}
@@ -85,6 +88,8 @@ async def capture(db, story, track, gate, fp):
                 scope_gaps=payload.get("scope_gaps", []), repos=track.change_repos,
                 rules_status=summary.get("rules_check_status"), test_error=summary.get("last_error"))
     data["files"] = len(payload.get("changed_files") or [])
+    if tweak.get("mode") in ("full", "incremental"):
+        data["manual_verification"] = {"files": tweak.get("files") or [], "scope": tweak["mode"]}
     data["failures"] = {c["id"]: test.get("execution_id") for c in test.get("cases", [])
                         if c.get("status") == "MISMATCH"}
     for row in test.get("ledger", []):
@@ -189,6 +194,42 @@ def effective_plan(plan, excluded):
     cases = [c for c in plan["cases"] if c["id"] not in excluded]
     point_ids = {p for c in cases for p in c["point_ids"]}
     return {**plan, "cases": cases, "points": [p for p in plan["points"] if p["id"] in point_ids]}
+
+
+def classify_tweak(review, current, index, layouts):
+    """Compare to the last independently reviewed version, not the previous tweak."""
+    old = (review.output_json or {}).get("code_tree_sha") if review else None
+    if (not isinstance(old, dict) or not isinstance(current, dict) or not old or set(old) != set(current)
+            or any(not isinstance(info, dict) or not info.get("base_commit") or not info.get("diff_sha256")
+                   for tree in (old, current) for info in tree.values())):
+        return "full", []
+    if old == current:
+        return "unchanged", []
+    scope = review.input_scope or {}
+    left, before = scope.get("_file_index"), scope.get("_layout_index") or {}
+    if (not isinstance(left, dict) or not isinstance(index, dict) or not left or not index
+            or not isinstance(before, dict) or not isinstance(layouts, dict)
+            or any(old[k]["base_commit"] != current[k]["base_commit"] for k in old)
+            or any(not value for table in (left, index) for value in table.values())):
+        return "full", []
+    delta = sorted(f for f in set(left) | set(index) if not left.get(f) or left.get(f) != index.get(f))
+    if not delta:
+        return "full", []
+    for f in delta:
+        if f.endswith((".md", ".rst")):
+            continue
+        if f.endswith(".java") and before.get(f) and before[f] == layouts.get(f):
+            continue
+        return "incremental", delta
+    return "presentation", delta
+
+
+async def tweak_scope(db, track, req):
+    review = await db.scalar(select(Run).where(
+        Run.track_id == track.id, Run.role == "code-review", Run.status == "succeeded",
+        Run.output_json["outcome"].as_string().is_distinct_from("need_human")
+    ).order_by(Run.started_at.desc()).limit(1))
+    return classify_tweak(review, (req.result_json or {}).get("code_tree_sha"), req.file_index, req.layout_index)
 
 
 async def review_delta(db, track):

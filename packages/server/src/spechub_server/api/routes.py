@@ -1662,6 +1662,7 @@ async def _serialize_track_inspection(db: AsyncSession, story: Story, track: Tra
             "reference_repos": track.reference_repos,
             "target_branch": track.target_branch,
             "git_bases": track.git_bases,
+            "git_protocol": 1,
             "design_snapshot_sha": track.design_snapshot_sha,
             "code_tree_sha": track.code_tree_sha,
             "synced_contract_version": track.synced_contract_version,
@@ -2116,11 +2117,14 @@ async def dispatch_role(
     if isinstance(req.scope, dict) and "_lint_required" in req.scope:
         init_detail = {"_lint_required": bool(req.scope.get("_lint_required"))}
 
-    reserved = {"_capability_candidates", "_rule_selection", "_deferred_cases", "_file_index", "_probes", "_suite", "_handoff", "_test", "mode", "suite_version", "selected_case_ids", "resume_plan"}
+    reserved = {"_capability_candidates", "_rule_selection", "_deferred_cases", "_file_index", "_layout_index", "_tweak_review", "_probes", "_suite", "_handoff", "_test", "mode", "suite_version", "selected_case_ids", "resume_plan"}
     effective_scope = {k: v for k, v in (req.scope or {}).items() if k not in reserved}
     handoff = await build_handoff(db, story, track, req.role, exec_id)
     if req.role in ("development", "code-review", "test-analysis"):
-        handoff["quality_checks"] = await quality_issue.catalog_for(db, story, track)
+        try:
+            handoff["quality_checks"] = await quality_issue.catalog_for(db, story, track)
+        except ValueError as exc:
+            raise DomainError("DESIGN_SCOPE_MISMATCH", "设计检查项与当前仓库不符，请核对已确认设计和仓库范围。", status_code=409) from exc
     if req.role in ("design", "development", "code-review", "test-analysis"):
         handoff["capabilities"] = await project_capabilities.applicable(db, story, track)
     effective_scope["_handoff"] = handoff
@@ -2248,6 +2252,9 @@ async def verify_run_token(
             **await specialists.worker_context(db, run, story, track),
             "spec_acknowledged": run.spec_ack_at is not None,
             "test_scope_locked": "_test" in (run.input_scope or {}),
+            "allowed_check_ids": sorted(((run.input_scope or {}).get("_handoff") or {}).get("quality_checks") or {})
+                if run.role == "test-analysis" else [],
+            "dispatch_base_ref": (run.input_scope or {}).get("base_ref") if run.role == "development" else None,
             "retest_locations": ((run.input_scope or {}).get("_test") or {}).get("locations") or {},
             "test_plan_sha": _canonical_sha256(run.input_scope["_test"]["plan"])
                 if ((run.input_scope or {}).get("_test") or {}).get("plan") else None,
@@ -2714,8 +2721,7 @@ async def record_run(
                     if any(not isinstance(code, str) or not code for code in codes) or len(set(codes)) != len(codes):
                         raise ValueError("自检规则标识缺失或重复")
                 run.input_scope = {**(run.input_scope or {}), "_probes": req.evidence_probes}
-                if run.role == "development":
-                    run.input_scope = {**run.input_scope, "_file_index": req.file_index}
+                run.input_scope = {**run.input_scope, "_file_index": req.file_index, "_layout_index": req.layout_index}
         except ValueError as exc:
             raise DomainError("QUALITY_INVALID", str(exc)) from exc
     contract = (handoff or {}).get("specialist") or {}
@@ -2899,7 +2905,14 @@ async def record_run(
     dev_warnings: list[str] = []
     test_decision_dict: dict[str, Any] | None = None
     test_decision_depth: str | None = None
-    if (prev_stage, run.role) in (("REVIEW_RUNNING", "code-review"), ("TWEAK_RUNNING", "development")):
+    require_review = False
+    if prev_stage == "TWEAK_RUNNING" and run.role == "development":
+        mode, files = await quality_issue.tweak_scope(db, track, req)
+        require_review = mode in ("full", "incremental")
+        run.input_scope = {**run.input_scope, "_tweak_review": {"mode": mode, "files": files}}
+        if require_review:
+            dev_warnings.append("微调含业务变更或缺少可核对的旧快照，须先独立复评。")
+    if not require_review and (prev_stage, run.role) in (("REVIEW_RUNNING", "code-review"), ("TWEAK_RUNNING", "development")):
         t_ov, t_ov_reason, p_pol = await _load_test_policy_context(db, story, track)
         decision = resolve_test_analysis_decision(
             track_override=t_ov,
@@ -2938,8 +2951,9 @@ async def record_run(
         run.role,
         "succeeded",
         test_analysis_decision=test_decision_depth,
+        require_review=require_review,
     )
-    if next_stage == "REVIEW_RUNNING" and (handoff or {}).get("fixes"):
+    if not require_review and next_stage == "REVIEW_RUNNING" and (handoff or {}).get("fixes"):
         prior = await quality_issue.previous(db, story, track)
         current_fp = _code_tree_fp(req.result_json.get("code_tree_sha"))
         if prior and current_fp and prior.snapshot["code"] == digest(current_fp):
@@ -2993,7 +3007,7 @@ async def record_run(
 async def upsert_orchestrator_usage(
     track_id: str,
     req: OrchestratorUsageReq,
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Idempotently record orchestrator (`spechub`) host session cumulative usage onto one `runs` row per Track/session."""
@@ -3002,11 +3016,21 @@ async def upsert_orchestrator_usage(
     if not track:
         raise DomainError("NOT_FOUND", "Track 不存在。", status_code=404)
 
-    # Include track_id prefix so two Tracks sharing one host session NEVER collide on unique `execution_id`
-    exec_id = f"orch_{str(t_uuid).replace('-', '')[:8]}_{sha256_hex(req.engine_session_id)[:16]}"
+    await _ensure_can_mutate_track(db, user, track)
+    # One 1.x parent session can only supply cumulative usage to a single track.
+    if req.engine == "opencode1":
+        if not req.engine_session_id.strip() or req.usage_source != "oc1_session":
+            raise DomainError("USAGE_INVALID", "缺少可核对的主会话用量。")
+        exec_id = "orch_oc1_" + sha256_hex(req.engine_session_id)[:40]
+    else:
+        exec_id = f"orch_{str(t_uuid).replace('-', '')[:8]}_{sha256_hex(req.engine_session_id)[:16]}"
     total_val = req.total_tokens or (req.input_tokens + req.output_tokens + req.cached_tokens)
 
     def _apply_orch_fields(target: Run) -> None:
+        if target.track_id != t_uuid:
+            raise DomainError("USAGE_SESSION_SHARED", "主会话已绑定其他任务，不重复累计。", status_code=409)
+        if req.engine == "opencode1" and target.total_tokens >= total_val:
+            return
         target.model_name = req.model_name or target.model_name
         target.input_tokens = max(target.input_tokens or 0, req.input_tokens)
         target.output_tokens = max(target.output_tokens or 0, req.output_tokens)
@@ -3019,7 +3043,7 @@ async def upsert_orchestrator_usage(
         target.finished_at = utcnow()
 
     row = (
-        await db.execute(select(Run).where(Run.execution_id == exec_id))
+        await db.execute(select(Run).where(Run.execution_id == exec_id).with_for_update())
     ).scalar_one_or_none()
     if row is None:
         row = Run(
@@ -3046,7 +3070,7 @@ async def upsert_orchestrator_usage(
             await db.commit()
         except IntegrityError:
             await db.rollback()
-            row = (await db.execute(select(Run).where(Run.execution_id == exec_id))).scalar_one()
+            row = (await db.execute(select(Run).where(Run.execution_id == exec_id).with_for_update())).scalar_one()
             _apply_orch_fields(row)
             await db.commit()
     else:
@@ -3432,6 +3456,8 @@ async def request_gate(
     if req.gate_type in ("confirm_code", "git_authorize"):
         _require_complete_code_tree_sha(track.change_repos or [], enriched_payload)
         _check_git_evidence(track, enriched_payload, authorize=req.gate_type == "git_authorize")
+        if req.gate_type == "confirm_code" and track.git_bases and enriched_payload["code_tree_sha"] != track.code_tree_sha:
+            raise DomainError("CODE_TREE_MISMATCH", "工作区已偏离开发记账快照，请先核实变更并恢复或重新评审。", status_code=409)
 
     # Expire any prior pending gate on this track
     expired_gids: list[str] = []

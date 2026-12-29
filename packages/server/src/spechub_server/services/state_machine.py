@@ -120,6 +120,7 @@ def resolve_record_next_stage(
     outcome: str,
     *,
     test_analysis_decision: str | None = None,
+    require_review: bool = False,
 ) -> str:
     if outcome in ("need_human", "failed"):
         # Stay in the current stage; caller handles circuit breaker count for 'failed' (NOT for 'need_human')
@@ -127,6 +128,8 @@ def resolve_record_next_stage(
     if outcome != "succeeded":
         raise DomainError("INVALID_OUTCOME", f"未知的 outcome: {outcome}")
 
+    if require_review and (current_stage, role) == ("TWEAK_RUNNING", "development"):
+        return "REVIEW_RUNNING"
     # Conditional routing after code-review or tweak succeeds:
     # enter TEST_ANALYSIS_RUNNING only when resolved test policy selects 'full' or 'light'.
     if (current_stage, role) in (("REVIEW_RUNNING", "code-review"), ("TWEAK_RUNNING", "development")):

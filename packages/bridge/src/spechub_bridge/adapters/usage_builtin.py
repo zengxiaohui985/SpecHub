@@ -235,6 +235,27 @@ class OpenCode1UsageCollector(UsageCollectorAdapter):
         uri = Path(db).expanduser().resolve().as_uri() + "?mode=ro"
         return sqlite3.connect(uri, uri=True, timeout=2)
 
+    def is_root_orchestrator(self, sid: str) -> bool:
+        try:
+            with closing(self._connect()) as conn:
+                return bool(conn.execute(
+                    "SELECT 1 FROM session WHERE id=? AND agent='spechub' AND parent_id IS NULL", (sid,)
+                ).fetchone())
+        except (sqlite3.Error, ValueError, OSError):
+            return False
+
+    def verified_parent(self, child: str, role: str) -> str | None:
+        """Never infer a parent from the most recently active session."""
+        try:
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    "SELECT p.id FROM session c JOIN session p ON p.id=c.parent_id "
+                    "WHERE c.id=? AND c.agent=? AND p.agent='spechub' AND p.parent_id IS NULL",
+                    (child, f"spechub-{role}")).fetchone()
+                return row[0] if row else None
+        except (sqlite3.Error, ValueError, OSError):
+            return None
+
     def session_agent(self, sid: str) -> str | None:
         try:
             with closing(self._connect()) as conn:

@@ -12,6 +12,7 @@ import tempfile
 import time
 import traceback
 from contextvars import ContextVar
+from uuid import uuid4
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -54,9 +55,10 @@ from spechub_bridge.adapters.base import (
     load_external_plugin_dirs,
 )
 from spechub_bridge import specialists
+from spechub_bridge.drafts import Drafts, template
 from spechub_bridge.compliance_engine import PackManager, enforce_spec_admission_gate
 from spechub_bridge.config import LocalBridgeConfig, config_file_path, load_local_config
-from spechub_bridge.quality import check_evidence, delta_index
+from spechub_bridge.quality import check_evidence, delta_index, java_layout_index
 from spechub_bridge.handoff import in_workspace, materialize, receipt, write_json
 from spechub_bridge.responses import Level, project
 from spechub_content.receipts import ReceiptError, parse_receipt
@@ -143,6 +145,9 @@ class SpecHubBridgeRuntime:
         self.pack_mgr = PackManager(self.cfg.pack_paths, self.cfg.role_skills_override)
         self.wake_watcher = GateWakeWatcher(self.store, self.api)
         # The receipt watcher and a worker may be using the same runtime concurrently.
+        self._drafts = Drafts()
+        self._failure_context = ContextVar("failure_context", default=None)
+        self._call_id = ContextVar('call_id', default=None)
         self._audit_ctx: ContextVar[dict[str, str | None]] = ContextVar("audit_ctx", default={})
         self._orch_sessions: dict[str, str] = {}
         self._gate_tracks: dict[str, str] = {}  # Older servers omit track_id in gate_wait.
@@ -172,6 +177,8 @@ class SpecHubBridgeRuntime:
 
     def _track_info(self, track_id: str, **kwargs) -> dict[str, Any]:
         data = self.api.request("GET", f"/api/v1/tracks/{track_id}", **kwargs)
+        if data.get("track", {}).get("track_id") == track_id:
+            self._audit_ctx.set({**self._audit_ctx.get(), "track_id": track_id})
         project_origins.set(data.pop("_repo_origins", None))
         return data
 
@@ -327,6 +334,11 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         start = time.monotonic()
         self._maybe_reload_config()
+        call = {"call_id": uuid4().hex, "bridge_code_version": BRIDGE_CODE_VERSION}
+        if self._call_id.get():
+            call["parent_call_id"] = self._call_id.get()
+        call_token = self._call_id.set(call["call_id"])
+        failure_token = self._failure_context.set(None)
         audit_token = self._audit_ctx.set({})
         origins_token = project_origins.set(None)
         indexes_token = request_indexes.set({})
@@ -334,6 +346,13 @@ class SpecHubBridgeRuntime:
             role, track_id, run_id, data = fn()
             if tool_name == "task_inspect":
                 data["bridge_code_version"] = BRIDGE_CODE_VERSION
+            elif tool_name == "task_dispatch":
+                brief = data.get("work_brief") or {}
+                call.update(specialist_enabled=data.get("specialist_enabled", False),
+                            method=brief.get("method"), rules=brief.get("rules"), preflight=brief.get("preflight"),
+                            local_tools=data.get("local_tools"), handoff_status=data.get("handoff_status"))
+            elif tool_name == "task_record" and "orchestrator_usage" in data:
+                call["orchestrator_usage"] = data["orchestrator_usage"]
             dur = int((time.monotonic() - start) * 1000)
             self.api.record_audit_best_effort(
                 track_id=track_id,
@@ -343,13 +362,15 @@ class SpecHubBridgeRuntime:
                 status="ok",
                 error_code=None,
                 duration_ms=dur,
-                summary={"bridge_code_version": BRIDGE_CODE_VERSION}
-                if tool_name in ("task_inspect", "task_dispatch", "git_prepare_branch") else None,
+                summary=call,
             )
             return {"ok": True, "data": data}
         except BridgeError as exc:
             dur = int((time.monotonic() - start) * 1000)
             st = "forbidden" if exc.code == "ROLE_FORBIDDEN" else "error"
+            if context := self._failure_context.get():
+                key = self._canonical_sha256([BRIDGE_CODE_VERSION, context, exc.code])[:20]
+                call["blocker_id"] = exc.details["blocker_id"] = key
             self.api.record_audit_best_effort(
                 track_id=self._audit_ctx.get().get("track_id"),
                 run_id=self._audit_ctx.get().get("run_id"),
@@ -358,11 +379,15 @@ class SpecHubBridgeRuntime:
                 status=st,
                 error_code=exc.code,
                 duration_ms=dur,
-                summary={"message": exc.message[:200]},
+                summary={**call, "message": exc.message[:200]},
             )
             return exc.to_envelope()
         except Exception as exc:  # noqa: BLE001
             dur = int((time.monotonic() - start) * 1000)
+            details = {"source": _error_site(exc), "bridge_code_version": BRIDGE_CODE_VERSION}
+            if context := self._failure_context.get():
+                key = self._canonical_sha256([BRIDGE_CODE_VERSION, context, "INTERNAL_BRIDGE_ERROR", details["source"]])[:20]
+                call["blocker_id"] = details["blocker_id"] = key
             self.api.record_audit_best_effort(
                 track_id=self._audit_ctx.get().get("track_id"),
                 run_id=self._audit_ctx.get().get("run_id"),
@@ -371,18 +396,20 @@ class SpecHubBridgeRuntime:
                 status="error",
                 error_code="INTERNAL_BRIDGE_ERROR",
                 duration_ms=dur,
-                summary={"exception": _error_site(exc), "bridge_code_version": BRIDGE_CODE_VERSION},
+                summary={**call, "exception": _error_site(exc)},
             )
             return {
                 "ok": False,
                 "code": "INTERNAL_BRIDGE_ERROR",
                 "message": f"Bridge 内部执行异常: {type(exc).__name__}: {exc}",
-                "details": {"source": _error_site(exc), "bridge_code_version": BRIDGE_CODE_VERSION},
+                "details": details,
                 "retryable": False,
             }
         finally:
             request_indexes.reset(indexes_token)
             project_origins.reset(origins_token)
+            self._failure_context.reset(failure_token)
+            self._call_id.reset(call_token)
             self._audit_ctx.reset(audit_token)
 
     # ==================== DOMAIN A: TASK & STATE MACHINE (5) ====================
@@ -443,6 +470,9 @@ class SpecHubBridgeRuntime:
         if not original:
             return
         try:
+            original["local_tools"] = specialists.local_tools(self.cfg)
+            if original.get("role") == "test-analysis":
+                original["test_template"] = template(original.get("quality_checks") or {})
             if baseline is not None and original.get("specialist"):
                 data["work_brief"] = specialists.brief(original, baseline)
             materialize(data, ws_dir, self.cfg.code_roots, self.cfg.extra_noise_patterns, self.cfg.knowledge_root)
@@ -587,15 +617,42 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             self._forbid_worker_token_on_master(run_token, "task_dispatch")
+            self._audit_ctx.set({"track_id": track_id, "role": "orchestrator"})
             orch_sid, orch_title = self._check_and_bind_orchestrator_session(
                 track_id, orchestrator_session_id, enforce_agent=True
             )
+            if engine == "opencode1":
+                if orch_sid:
+                    self._orch_sessions[track_id] = orch_sid
+                else:
+                    self._orch_sessions.pop(track_id, None)
             inspected = self._track_info(track_id)
             tr = inspected["track"]
             st = inspected["story"]
+            active = inspected.get("active_run")
+            if active and tr.get("version") == expected_version:
+                raise BridgeError("TRACK_ALREADY_IN_FLIGHT", "已有在途任务，请先 task_inspect 检查回执，禁止重派。",
+                                  details=dict(active_run_id=active.get("run_id"), execution_id=active.get("execution_id")))
             planned_branch = None
+            self._failure_context.set([track_id, role, tr.get("change_repos"), tr.get("git_bases"),
+                                       (scope or {}).get("base_ref")])
             if role == "development":
                 planned_branch = tr.get("target_branch") or development_branch(st)
+                if tr.get("git_protocol") != 1:
+                    raise BridgeError("GIT_PROTOCOL_MISMATCH", "请先更新 SpecHub 服务端，当前版本不支持开发基线校验。")
+                base = (scope or {}).get("base_ref")
+                if base is not None and (not isinstance(base, str) or not base.strip()):
+                    raise BridgeError("INVALID_BASE_REF", "scope.base_ref 必须是已确认的基线引用。")
+                if tr.get("target_branch") and not tr.get("git_bases") and not base:
+                    raise BridgeError("GIT_BASE_MISSING", "旧任务未保存基准，请在 scope.base_ref 指定原始提交。")
+                paths = {str(resolve_repo_path(r, self.cfg.code_roots)[0].resolve()) for r in tr["change_repos"]}
+                for lock in reconcile(self.store, self.api, paths=paths, release=False):
+                    if lock["track_id"] != track_id and lock["state"] not in ("completed", "cancelled"):
+                        raise BridgeError("LOCAL_REPO_LOCKED", f"工程由 {lock['story_key']} 占用，请核实后再派发。")
+                preview = prepare_clean_branches(change_repos=tr["change_repos"], code_roots=self.cfg.code_roots,
+                    branch_name=planned_branch, base_ref=base, story_key=st["story_key"], track_id=track_id,
+                    existing_target_branch=tr.get("target_branch"), git_bases=tr.get("git_bases"),
+                    store=self.store, extra_noise=self.cfg.extra_noise_patterns, preview=True)
             stack_prof = tr["stack_profile"]
             manager, contract = specialists.prepare(self.cfg, self.pack_mgr, tr, role)
             prof_cfg = manager.load_profile(stack_prof)
@@ -619,6 +676,7 @@ class SpecHubBridgeRuntime:
                     retryable=True,
                 ) from exc
 
+            tools_available = specialists.local_tools(self.cfg)
             dispatch_scope = dict(scope or {})
             dispatch_scope["_lint_required"] = bool(prof_cfg.get("linter") or dispatch_scope.get("_lint_required"))
             data = self.api.request(
@@ -643,7 +701,11 @@ class SpecHubBridgeRuntime:
             data["change_repos"] = tr.get("change_repos") or []
             data["req_status"] = st.get("req_status") or "draft"
             data["target_branch"] = tr.get("target_branch") or ""
+            handoff = data.get("handoff") or {}
+            data["local_tools"] = tools_available
+            data["specialist_enabled"] = bool(contract)
             if planned_branch:
+                handoff["git_preflight"] = preview
                 data["planned_branch"] = planned_branch
                 workspace = (data.get("handoff") or {}).get("workspace")
                 if isinstance(workspace, dict):
@@ -688,11 +750,13 @@ class SpecHubBridgeRuntime:
         track_id: str | None,
         engine: str = "opencode2",
         orchestrator_session_id: str | None = None,
-    ) -> None:
+    ) -> bool | None:
         """Best-effort sync of orchestrator (`spechub`) host session token usage, pinned per track_id."""
-        if self._foreground_v1 or not self._cfg_from_disk or not track_id:
+        if not self._cfg_from_disk or not track_id:
             return
-        if engine != "opencode2" or engine not in UsageCollectorAdapter.registered_names():
+        if self._foreground_v1:
+            engine = "opencode1"
+        if engine not in ("opencode1", "opencode2") or engine not in UsageCollectorAdapter.registered_names():
             return
         try:
             collector: UsageCollectorAdapter = UsageCollectorAdapter.create(engine)
@@ -702,6 +766,9 @@ class SpecHubBridgeRuntime:
                 or self._orch_sessions.get(track_id)
                 or None
             )
+            if engine == "opencode1":
+                if not bound or not collector.is_root_orchestrator(bound):
+                    return False
             if bound:
                 self._orch_sessions[track_id] = bound
                 orch = collector.collect(bound, role="orchestrator")  # type: ignore[call-arg]
@@ -725,6 +792,7 @@ class SpecHubBridgeRuntime:
                 is_write=True,
                 timeout=3.0,
             )
+            return True
         except Exception as exc:  # noqa: BLE001
             logger.warning("orchestrator-usage sync failed for track %s: %s", track_id, exc)
 
@@ -744,6 +812,7 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             self._forbid_worker_token_on_master(run_token, "task_record")
+            self._audit_ctx.set({"track_id": track_id, "role": "orchestrator", "run_id": run_id})
 
             inspected = self._track_info(track_id)
             active_role = (inspected.get("active_run") or {}).get("role")
@@ -776,6 +845,7 @@ class SpecHubBridgeRuntime:
             repo_branches = {}
             payload_json = dict(result_json or {})
             file_index = {}
+            layout_index = {}
             changed_files: list[str] | None = None
             test_signals: dict[str, Any] | None = None
             tr_info = inspected.get("track") or {}
@@ -818,8 +888,9 @@ class SpecHubBridgeRuntime:
                             payload_json.get("code_tree_sha") != snap["code_tree_sha"] or
                             (tr_info.get("target_branch") and any(r["branch"] != tr_info["target_branch"] for r in snap["snapshots"]))):
                         raise BridgeError("DEVELOPMENT_SNAPSHOT_STALE", "回执后分支或代码已变化，请由开发重新核验。")
-                    if active_role == "development":
+                    if active_role in ("development", "code-review"):
                         file_index = delta_index(snap)
+                        layout_index = java_layout_index(snap, self.cfg.code_roots)
                     if (active_role in ("code-review", "test-analysis") and tr_info.get("target_branch")
                             and any(r["branch"] != tr_info["target_branch"] for r in snap["snapshots"])):
                         raise BridgeError("BRANCH_MISMATCH", "本轮取证后仓库分支已变化。")
@@ -903,6 +974,7 @@ class SpecHubBridgeRuntime:
                     "result_json": payload_json,
                     "changed_files": changed_files,
                     "file_index": file_index,
+                    "layout_index": layout_index,
                     **({"repo_branches": repo_branches} if repo_branches else {}),
                     "evidence_probes": check_evidence(payload_json, self.cfg.code_roots, change_repos)
                         if outcome == "succeeded" and (active_role in ("development", "code-review")
@@ -918,7 +990,13 @@ class SpecHubBridgeRuntime:
                 is_write=True,
             )
             self.wake_watcher.stop_receipt_watch(execution_id)
-            self._sync_orchestrator_usage_best_effort(track_id, engine)
+            if engine == "opencode1":
+                parent = (OpenCode1UsageCollector().verified_parent(resolved_session_id, active_role)
+                          if resolved_session_id and active_role else None)
+                ok = self._sync_orchestrator_usage_best_effort(track_id, engine, parent)
+                data["orchestrator_usage"] = "synced" if ok else "unavailable"
+            else:
+                self._sync_orchestrator_usage_best_effort(track_id, engine)
             return "orchestrator", track_id, run_id, data
 
         return self._execute_audited("task_record", _run)
@@ -1376,6 +1454,7 @@ class SpecHubBridgeRuntime:
                         "phase": "step2",
                         "acknowledged": True,
                         "snapshot_ok": snapshot_ok,
+                        "required_rule_codes": sorted(set(ctx.get("loaded_rule_codes") or []) | set(live["rule_codes"])),
                         "pack_missing": live["pack_missing"],
                         "unreadable_files": live["unreadable_files"],
                         "rules_sha256": live["rules_sha256"],
@@ -1536,6 +1615,8 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "git_prepare_branch")
+            self._failure_context.set([ctx["track_id"], ctx["role"], ctx.get("change_repos"), ctx.get("git_bases"),
+                                       ctx.get("dispatch_base_ref") or base_ref])
             manager = specialists.bound(self.cfg, self.pack_mgr, ctx)
             enforce_spec_admission_gate(
                 run_ctx=ctx,
@@ -1558,9 +1639,13 @@ class SpecHubBridgeRuntime:
                 current = self._verify_worker_token(run_token, "git_prepare_branch")
                 if current["change_repos"] != ctx["change_repos"]:
                     raise BridgeError("REPO_SCOPE_CHANGED", "可修改仓库已变更，请重新核对范围。")
+                approved_base = current.get("dispatch_base_ref")
+                if approved_base and base_ref and approved_base != base_ref:
+                    raise BridgeError("GIT_BASE_MISMATCH", "本轮已指定开发基线，请省略 base_ref 或沿用派发引用。")
+                effective_base = approved_base or base_ref
                 bound = current.get("target_branch")
                 bases = current.get("git_bases")
-                if bound and not bases and not base_ref:
+                if bound and not bases and not effective_base:
                     raise BridgeError("GIT_BASE_MISSING", "旧任务未锁定基线，请核实并传入原始基准提交 SHA。")
                 target = bound
                 if not bound or allow_rename:
@@ -1569,7 +1654,7 @@ class SpecHubBridgeRuntime:
                     change_repos=ctx["change_repos"],
                     code_roots=self.cfg.code_roots,
                     branch_name=target,
-                    base_ref=base_ref,
+                    base_ref=effective_base,
                     story_key=ctx["story_key"],
                     track_id=ctx["track_id"],
                     existing_target_branch=bound, git_bases=bases, allow_rename=allow_rename,
@@ -2127,17 +2212,29 @@ class SpecHubBridgeRuntime:
                 Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"]
             )
             out_dir = ws_dir / "tracks" / ctx["track_key"] / "03-test" / ctx["execution_id"]
-            selected = plan
+            eid = ctx["execution_id"]
+            candidate = self._drafts.merge(eid, "plan", plan)
+            selected = candidate
             scope = {}
-            if ctx.get("test_scope_locked"):
-                body = {"run_token": run_token}
-                if plan is not None:
-                    body["plan"] = normalize_plan(plan)
-                scope = self.api.request("POST", "/api/v1/runs/test-plan", json_body=body, is_write=True)
-                selected = scope.get("plan")
+            try:
+                if candidate is not None:
+                    selected = normalize_plan(candidate)
+                if ctx.get("test_scope_locked"):
+                    body = {"run_token": run_token}
+                    if selected is not None:
+                        body["plan"] = selected
+                    scope = self.api.request("POST", "/api/v1/runs/test-plan", json_body=body, is_write=True)
+                    selected = scope.get("plan")
+            except BridgeError as exc:
+                if exc.code == "INVALID_TEST_PLAN":
+                    self._drafts.rejected(exc, eid, "plan", candidate, ctx.get("allowed_check_ids") or [])
+                raise
             if not selected:
                 raise BridgeError("TEST_PLAN_REQUIRED", "首轮尚无已保存计划，请传入 plan。")
             res = save_test_plan(selected, out_dir)
+            res["result_template"] = dict(case_results=[dict(id=selected["cases"][0]["id"], status="MATCH",
+                inferred="推演结果", evidence=[dict(repo="仓库", file="相对路径", lines=[1])])],
+                rules=[dict(rule_code="第二步返回的规则编号", case_ids=[selected["cases"][0]["id"]])])
             if scope:
                 res.update(mode=scope["mode"], suite_version=scope["suite_version"])
                 if plan is None:
@@ -2277,28 +2374,33 @@ class SpecHubBridgeRuntime:
                         or (scope and (resume.get("progress") or {}).get("suite_version") != scope.get("suite_version"))):
                     raise BridgeError("TEST_BASELINE_MISMATCH", "续传时基线已变化，请重新核验。")
                 return ctx["role"], ctx["track_id"], ctx["run_id"], resume
-            rendered = render_test_analysis_report(
-                result=result, test_scope=scope,
-                output_dir=out_dir,
-                story_key=ctx["story_key"],
-                track_key=ctx["track_key"],
-                execution_id=exec_id,
-                depth=dec_depth,
-                code_tree_sha=code_tree_sha,
-                code_roots=self.cfg.code_roots,
-                allowed_repos=change_repos,
-                required_rule_codes=all_required_codes,
-                locked_code_tree_sha=locked_sha,
-                rules_sha256=rules_sha256,
-                input_sha256=input_sha256,
-                req_snapshot_sha=req_snap_sha,
-                design_snapshot_sha=design_snap_sha,
-                contract_version=contract_ver,
-                pack_missing=pack_missing,
-                require_step2_lock=True,
-                step2_meta=rl,
-                unreadable_files=merged_unreadable,
-            )
+            candidate = self._drafts.merge(exec_id, "result", result)
+            try:
+                rendered = render_test_analysis_report(
+                    result=candidate, test_scope=scope,
+                    output_dir=out_dir,
+                    story_key=ctx["story_key"],
+                    track_key=ctx["track_key"],
+                    execution_id=exec_id,
+                    depth=dec_depth,
+                    code_tree_sha=code_tree_sha,
+                    code_roots=self.cfg.code_roots,
+                    allowed_repos=change_repos,
+                    required_rule_codes=all_required_codes,
+                    locked_code_tree_sha=locked_sha,
+                    rules_sha256=rules_sha256,
+                    input_sha256=input_sha256,
+                    req_snapshot_sha=req_snap_sha,
+                    design_snapshot_sha=design_snap_sha,
+                    contract_version=contract_ver,
+                    pack_missing=pack_missing,
+                    require_step2_lock=True,
+                    step2_meta=rl,
+                    unreadable_files=merged_unreadable,
+                )
+            except BridgeError as exc:
+                self._drafts.rejected(exc, exec_id, "result", candidate, required=all_required_codes)
+                raise
             # Attach canonical rel_paths for artifact_commit
             prefix = f"tracks/{ctx['track_key']}/03-test/{exec_id}"
             rendered["rel_paths"] = {
@@ -2326,19 +2428,20 @@ class SpecHubBridgeRuntime:
             receipt_keys = ("counts", "test_conclusion", "baseline", "depth", "artifact_shas", "code_tree_sha")
             summary_keys = ("test_conclusion", "counts", "progress", "method", "executed_count",
                             "has_rule_gap", "has_evidence_gap", "pack_missing", "depth")
+            effective = self._drafts.merge(eid, "result", result)
             if checkpoint.exists():
                 saved = json.loads(checkpoint.read_text(encoding="utf-8"))
                 if saved["execution_id"] != eid or (
-                    result is not None and saved["result_digest"] != self._canonical_sha256(result)
+                    effective is not None and saved["result_digest"] != self._canonical_sha256(effective)
                 ):
                     raise BridgeError("TEST_FINALIZE_CONFLICT", "本轮已有报告，请省略 result 续传原报告。")
                 report = checked(self._prepare_test_report(run_token=run_token, result={}, resume=saved["report"]))
             else:
                 if result is None:
                     raise BridgeError("TEST_RESULT_REQUIRED", "本轮暂无可续传报告，请传入 result。")
-                rendered = checked(self.test_report_render(run_token=run_token, result=result))
+                rendered = checked(self.test_report_render(run_token=run_token, result=effective))
                 report = {k: rendered[k] for k in (*receipt_keys, *summary_keys)}
-                write_json(checkpoint, dict(execution_id=eid, result_digest=self._canonical_sha256(result), report=report))
+                write_json(checkpoint, dict(execution_id=eid, result_digest=self._canonical_sha256(effective), report=report))
 
             names = ("test-plan.json", "test-result.json", "test-cases.html", "test-report.html")
             expected = {f"{prefix}/{name}": report["artifact_shas"][name] for name in names}
@@ -2802,7 +2905,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         plan: dict[str, Any] | None = None,
         level: Level = "summary",
     ) -> str:
-        """首轮传 plan 锁定预期，复测或中断恢复省略 plan，自动装载已锁定范围。"""
+        """首轮传 plan 锁定预期，校验失败可在 plan 内传 draft_id 和按 ID 修正的行，复测或中断恢复省略 plan，自动装载已锁定范围。"""
         return _wrap(project(rt.test_plan_save(run_token=run_token, plan=plan), "test_plan_save", level))
 
     @mcp.tool()
@@ -2815,7 +2918,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
 
     @mcp.tool()
     def test_finalize(run_token: str, result: dict[str, Any] | None = None) -> str:
-        """提交测试分析结果，校验并生成四份产物，同步成功后发布回执。上传中断省略 result 续传。"""
+        """提交测试分析结果，校验并生成四份产物，同步成功后发布回执。校验失败可在 result 内传 draft_id 与修正行，上传中断省略 result 续传。"""
         return _wrap(rt.test_finalize(run_token=run_token, result=result))
 
     # F. API Contract Platform (4)

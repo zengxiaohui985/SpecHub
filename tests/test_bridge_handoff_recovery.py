@@ -22,16 +22,20 @@ def test_committed_run_survives_local_failure(tmp_path, monkeypatch, fault):
                    workspace=dict(allowed_repos=["sample"], branch=None))
     active = dict(run_id="r", execution_id="e", engine="opencode1", role="development", handoff=context)
     state = dict(story=dict(story_key="demo", title="handoff"), track=dict(track_key="backend", stack_profile="demo",
-                 change_repos=["sample"], version=21), next_action=dict(type="wait_run"), active_run=active)
+                 change_repos=["sample"], version=21, git_protocol=1), next_action=dict(type="wait_run"), active_run=active)
 
     def request(method, path, **kwargs):
         if method == "GET":
+            if not dispatches:
+                return dict(deepcopy(state), active_run=None, track=dict(state["track"], version=20))
             return deepcopy(state)
         assert method == "POST" and path.endswith("/dispatch")
         dispatches.append(path)
         return dict(run_token="test-only", run_id="r", execution_id="e", track_version=21, handoff=deepcopy(context))
 
     monkeypatch.setattr(rt.api, "request", request)
+    monkeypatch.setattr(server, "resolve_repo_path", lambda *a: (tmp_path, ""))
+    monkeypatch.setattr(server, "prepare_clean_branches", lambda **kw: {"preview": kw["preview"]})
     monkeypatch.setattr(handoff, "resolve_repo_path", lambda *a: (tmp_path, ""))
     monkeypatch.setattr(handoff, "_run_git", lambda *a: None)
     if fault == "unexpected_error":
@@ -49,7 +53,11 @@ def test_committed_run_survives_local_failure(tmp_path, monkeypatch, fault):
     else:
         assert data["handoff_status"] == "inline"
         assert data["handoff"]["workspace"].pop("planned_branch") == "story_demo_handoff"
+        assert data["handoff"].pop("git_preflight") == {"preview": True}
+        assert data["handoff"].pop("local_tools")["knowledge_read"] is False
         assert data["handoff"] == context
+    repeated = rt.task_dispatch(role="development", track_id="t", expected_version=21, engine="opencode1")
+    assert repeated["code"] == "TRACK_ALREADY_IN_FLIGHT" and repeated["details"]["execution_id"] == "e"
     mcp = server.create_mcp_server(rt)
     for tool, options in [("task_inspect", {"level": level}) for level in ("summary", "detail", "full")] + [
         ("workflow_next", {})]:

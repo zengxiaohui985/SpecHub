@@ -78,6 +78,35 @@ def delta_index(snapshot):
     return result
 
 
+def java_layout_index(snapshot, roots):
+    """Only prove simple indentation, blank line and standalone // edits. No code leaves Bridge."""
+    result = {}
+    for row in snapshot["snapshots"]:
+        root = resolve_repo_path(row["repo"], roots)[0].resolve()
+        for name in row["changed_files"]:
+            if not name.endswith(".java"):
+                continue
+            try:
+                src = root / name
+                if src.is_symlink() or not src.resolve().is_relative_to(root) or src.stat().st_size > 2_000_000:
+                    continue
+                text = src.read_text(encoding="utf-8")
+                if '"""' in text or "\\u" in text or "\x00" in text:
+                    continue
+                lines = []
+                for line in text.split("\n"):
+                    line = line.strip(" \t")
+                    if not line or (line.startswith("//") and "/*" not in line and "*/" not in line):
+                        continue
+                    lines.append(line)
+                if lines:
+                    material = [src.stat().st_mode, *lines]
+                    result[row["repo"] + "/" + name] = hashlib.sha256(repr(material).encode()).hexdigest()
+            except (OSError, UnicodeError, RuntimeError):
+                continue
+    return result
+
+
 def applicable_local(specs, roots, repos, environment="", *, include_stale=False):
     result = []
     for spec in specs:
