@@ -28,6 +28,7 @@ from spechub_bridge.config import (
 )
 from spechub_bridge.local_store import BridgeError, LocalBridgeStore
 from spechub_bridge.executors.git_exec import resolve_repo_path
+from spechub_bridge.opencode_wake import BRIDGE_CODE_VERSION
 from spechub_bridge.remote_client import ServerApiClient
 from spechub_bridge.repo_locks import reconcile, release_confirmed
 from spechub_bridge.server import SpecHubBridgeRuntime, create_mcp_server
@@ -179,6 +180,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     checks: dict[str, Any] = {
         "config_path": str(config_file_path()),
+        "bridge_code_version": BRIDGE_CODE_VERSION,
         "mcp_tool_count": len(tool_names),
         "mcp_tools_expected_27": len(tool_names) == 27,
         "registered_spi_plugins": {

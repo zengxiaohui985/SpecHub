@@ -10,6 +10,7 @@ import posixpath
 import sqlite3
 import tempfile
 import time
+import traceback
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -108,6 +109,14 @@ WORKER_TOOL_ROLES: dict[str, set[str]] = {
     "api_diff": {"design", "delivery"},
     "api_publish": {"design", "delivery", "orchestrator"},
 }
+
+
+def _error_site(exc: Exception) -> str:
+    frames = traceback.extract_tb(exc.__traceback__, limit=-1)
+    if not frames:
+        return type(exc).__name__
+    frame = frames[-1]
+    return f"{type(exc).__name__}@{Path(frame.filename).name}:{frame.lineno}"
 
 
 class SpecHubBridgeRuntime:
@@ -309,6 +318,8 @@ class SpecHubBridgeRuntime:
         indexes_token = request_indexes.set({})
         try:
             role, track_id, run_id, data = fn()
+            if tool_name == "task_inspect":
+                data["bridge_code_version"] = BRIDGE_CODE_VERSION
             dur = int((time.monotonic() - start) * 1000)
             self.api.record_audit_best_effort(
                 track_id=track_id,
@@ -318,6 +329,8 @@ class SpecHubBridgeRuntime:
                 status="ok",
                 error_code=None,
                 duration_ms=dur,
+                summary={"bridge_code_version": BRIDGE_CODE_VERSION}
+                if tool_name in ("task_inspect", "task_dispatch", "git_prepare_branch") else None,
             )
             return {"ok": True, "data": data}
         except BridgeError as exc:
@@ -344,13 +357,13 @@ class SpecHubBridgeRuntime:
                 status="error",
                 error_code="INTERNAL_BRIDGE_ERROR",
                 duration_ms=dur,
-                summary={"exception": f"{type(exc).__name__}: {exc}"[:200]},
+                summary={"exception": _error_site(exc), "bridge_code_version": BRIDGE_CODE_VERSION},
             )
             return {
                 "ok": False,
                 "code": "INTERNAL_BRIDGE_ERROR",
                 "message": f"Bridge 内部执行异常: {type(exc).__name__}: {exc}",
-                "details": {},
+                "details": {"source": _error_site(exc), "bridge_code_version": BRIDGE_CODE_VERSION},
                 "retryable": False,
             }
         finally:
@@ -409,6 +422,22 @@ class SpecHubBridgeRuntime:
 
         return self._execute_audited("task_init", _run)
 
+    def _prepare_handoff(self, data, ws_dir, baseline=None):
+        # A dispatch already committed on the server. Preserve the only copy of
+        # run_token in the response even if optional local enrichment crashes.
+        original = data.get("handoff")
+        if not original:
+            return
+        try:
+            if baseline is not None and original.get("specialist"):
+                data["work_brief"] = specialists.brief(original, baseline)
+            materialize(data, ws_dir, self.cfg.code_roots, self.cfg.extra_noise_patterns, self.cfg.knowledge_root)
+        except Exception as exc:
+            site = _error_site(exc)
+            logger.warning("Local handoff unavailable: %s", site)
+            data.update(handoff=original, handoff_status="inline",
+                        handoff_warning=f"本地交接失败（{site}），请按本次执行的内联交接继续，禁止重派。")
+
     def task_inspect(
         self,
         *,
@@ -443,7 +472,7 @@ class SpecHubBridgeRuntime:
                 # Zero-loss receipt check for OC2 async subagent recovery!
                 active = data.get("active_run")
                 if active:
-                    materialize(active, ws_dir, self.cfg.code_roots, self.cfg.extra_noise_patterns, self.cfg.knowledge_root)
+                    self._prepare_handoff(active, ws_dir)
                     if run_token and role in ("code-review", "test-analysis"):
                         data.pop("test_analysis", None)
                         data.pop("last_completed_run", None)
@@ -598,9 +627,7 @@ class SpecHubBridgeRuntime:
             data["req_status"] = st.get("req_status") or "draft"
             data["target_branch"] = tr.get("target_branch") or ""
             data["bridge_code_version"] = BRIDGE_CODE_VERSION
-            if contract and (data.get("handoff") or {}).get("specialist"):
-                data["work_brief"] = specialists.brief(data["handoff"], baseline)
-            materialize(data, ws_dir, self.cfg.code_roots, self.cfg.extra_noise_patterns, self.cfg.knowledge_root)
+            self._prepare_handoff(data, ws_dir, baseline if contract else None)
 
             # The Run is committed. An optional backfill watcher must never hide
             # its execution identity or turn a successful dispatch into a retry.

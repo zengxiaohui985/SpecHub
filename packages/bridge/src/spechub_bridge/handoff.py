@@ -114,10 +114,14 @@ def materialize(data, root, code_roots, extra_noise=None, knowledge_root=""):
         for repo in workspace["allowed_repos"] or []:
             try:
                 path, _ = resolve_repo_path(repo, code_roots)
-                branch = _run_git(path, ["branch", "--show-current"]).strip()
+                raw = _run_git(path, ["branch", "--show-current"])
+                if not isinstance(raw, str):
+                    raise BridgeError("GIT_OUTPUT_MISSING", "无法读取本地分支")
+                branch = raw.strip()
                 checks[repo] = {"actual": branch, "matches": bool(branch and branch == workspace["branch"])}
-            except (BridgeError, OSError):
-                checks[repo] = {"actual": None, "matches": False}
+            except (BridgeError, OSError) as exc:
+                checks[repo] = {"actual": None, "matches": False,
+                                "error": getattr(exc, "code", "GIT_READ_FAILED")}
         rel = f"tracks/{handoff['track_key']}/context/{handoff['execution_id']}/handoff.json"
         target = in_workspace(root, rel)
         if handoff.get("role") == "delivery" and handoff.get("delivery"):

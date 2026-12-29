@@ -16,6 +16,12 @@ import yaml
 from spechub_content.compiler import UNIVERSAL_ROLE_META
 
 
+def _bridge_command() -> list[str]:
+    # The project cwd and PYTHONPATH must not shadow the installed Windows wheels.
+    flags = ["-I", "-X", "utf8"] if sys.platform == "win32" else []
+    return [sys.executable, *flags, "-m", "spechub_bridge"]
+
+
 def config_dir(override: str | None) -> Path:
     root = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config")
     return (Path(override) if override else root / "opencode").expanduser().resolve()
@@ -90,7 +96,7 @@ def register(directory: Path) -> dict[str, Any]:
     env = old.get("environment", {})
     if not isinstance(env, dict):
         raise ValueError("mcp.spechub.environment 需要 JSON 对象")
-    cfg = {**old, "type": "local", "command": [sys.executable, "-m", "spechub_bridge"],
+    cfg = {**old, "type": "local", "command": _bridge_command(),
            "enabled": True, "timeout": 180000, "environment": {**env, "SPECHUB_CLIENT": "opencode1"}}
     result = {"mcp_registered": True, "config": str(path), "changed": _install_plugin(directory),
               "wake_plugin_installed": True}
@@ -143,7 +149,7 @@ def diagnose(directory: Path, version: str | None) -> dict[str, Any]:
         timeout = mcp.get("timeout") if isinstance(mcp, dict) else None
         ok = (isinstance(timeout, int) and timeout >= 150000
               and mcp.get("type") == "local" and mcp.get("enabled", True) is True
-              and mcp.get("command") == [sys.executable, "-m", "spechub_bridge"]
+              and mcp.get("command") == _bridge_command()
               and isinstance(mcp.get("environment"), dict)
               and mcp["environment"].get("SPECHUB_CLIENT") == "opencode1")
         errors = _agent_errors(directory)
