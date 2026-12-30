@@ -187,13 +187,18 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
             assert test["work_brief"]["method"] == "test-analysis.initial"
             token = test["run_token"]
             plan = dict(points=[dict(id="P", rule="重复审核", basis="设计")],
-                        cases=[dict(id="C", point_ids=["P"], title="重提", expected="拒绝", check_id="repeat")])
-            ok(rt.test_plan_save(run_token=token, plan=plan))
+                        cases=[dict(module="审核", category="状态流转", priority="P0", preconditions=[],
+                                    input={}, steps=["重复提交"], point_ids=["P"], title="重提", expected="拒绝", check_id="repeat")])
+            incomplete = dict(plan, cases=[dict(plan["cases"][0], steps=[])])
+            rejected = rt.test_plan_save(run_token=token, plan=incomplete)
+            assert rejected["code"] == "INVALID_TEST_PLAN"
+            saved = ok(rt.test_plan_save(run_token=token, plan=plan))
+            assert saved["case_ids"] == ["BE-001"]
             ok(rt.git_review_snapshot(run_token=token))
             codes = ok(rt.spec_get_rules(run_token=token))["required_rule_codes"]
             ok(rt.test_finalize(run_token=token, result=dict(
-                case_results=[dict(id="C", status="UNVERIFIED", inferred="需要验证并发行为")],
-                rules=[dict(rule_code=code, case_ids=["C"]) for code in codes])))
+                case_results=[dict(id="BE-001", status="UNVERIFIED", inferred="需要验证并发行为")],
+                rules=[dict(rule_code=code, case_ids=["BE-001"]) for code in codes])))
             confirmed = ok(rt.task_record(**args(test)))
         assert confirmed["next_stage"] == "CODE_CONFIRMING"
         git("branch", "-m", "wrong_branch")

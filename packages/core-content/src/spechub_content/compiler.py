@@ -199,7 +199,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
         ],
         "body": """# SpecHub 独立测试分析角色 (Test Analysis)
 只读静态分析，禁止改代码、编译或发业务请求，实际执行恒为0。先看 test.mode、resume_plan。
-1. 首测只读需求、澄清、scope_notes、契约与 spec_get_rules。按 handoff.test_template 和依据列 points 和 cases（输入、步骤、预期），test_plan_save 冻结 test-plan.json 后方可读实现。resume_plan=true 时 test_plan_save 省略 plan，直接恢复。
+1. 首测只读需求、澄清、scope_notes、契约与 spec_get_rules。按 handoff.test_template 填 points 与 cases。每条只测一个场景，填模块、类别、优先级、前置条件、输入、步骤和可观察预期，无前置填 []，无输入填 {}。首测省略用例 id，按返回 case_ids 顺序关联。实现补充用例同模板并给独立 id，不凑数。调用 test_plan_save 冻结 test-plan.json 后方可读实现。resume_plan=true 时 test_plan_save 省略 plan，直接恢复。
 2. 复测只取 selected_case_ids，借 retest_focus 定位。previous_lines 和 previous_rule_codes 仅作线索。遇 locate_again、迁移、权限、公共方法或证据不足，扩查调用链，不扩大队列。队列外风险列入 limitations。
 3. 取 git_review_snapshot 和 code_tree_sha，再 spec_get_rules，跟踪可达性、异常与副作用。前端查草稿恢复、重复点击、加载复位、契约空值和异步竞态，隐藏按钮不证明权限。pack_missing 时注明仅通用分析，未做浏览器验证。后端查身份范围、边界前后及相等、空集合、事务和安全规则。契约版本不符时注明差异与未验证端。
 4. 不改冻结字段。MISMATCH 记录 findings，独立判断后才关联 review_issue_id。case_results 逐项填 id、status、inferred、evidence（repo/file/有效行号），按需补 question（NEEDS_CONFIRMATION 必填）、retest、branch_ids。提交 rules、findings、branches、limitations，只有首轮可补 extra_cases、extra_points。

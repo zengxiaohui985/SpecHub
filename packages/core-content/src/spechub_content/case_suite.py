@@ -6,6 +6,37 @@ from collections import Counter
 STATUSES = ("MATCH", "MISMATCH", "NEEDS_CONFIRMATION", "UNVERIFIED", "NOT_APPLICABLE")
 
 
+CATEGORIES = ("正常流程", "异常流程", "边界值", "权限控制", "状态流转", "数据一致性", "安全规范", "兼容性")
+PRIORITIES = ("P0", "P1", "P2")
+
+
+def validate_template(plan):
+    """Validate raw input before normalization can invent defaults or split strings."""
+    def text(v):
+        return isinstance(v, str) and bool(v.strip())
+
+    points = index(plan.get("points"))
+    for pid, point in points.items():
+        if not text(point.get("basis")) or not text(point.get("rule")):
+            raise ValueError(f"{pid} 缺少业务规则或需求依据")
+    for key, row in index(plan.get("cases")).items():
+        for field in ("module", "title", "expected"):
+            if not text(row.get(field)):
+                raise ValueError(f"{key}.{field} 必须填写")
+        for field, options in (("category", CATEGORIES), ("priority", PRIORITIES)):
+            if row.get(field) not in options:
+                raise ValueError(f"{key}.{field} 仅支持 {'、'.join(options)}")
+        for field in ("steps", "preconditions", "point_ids"):
+            items = row.get(field)
+            if not isinstance(items, list) or not all(map(text, items)) or (field != "preconditions" and not items):
+                raise ValueError(f"{key}.{field} 需要文本数组，只有前置条件允许空数组")
+        if any(pid not in points for pid in row["point_ids"]):
+            raise ValueError(f"{key} 引用了未知测试点")
+        value = row.get("input")
+        if not (text(value) or isinstance(value, (dict, list, int, float))):
+            raise ValueError(f"{key}.input 必填，无输入请显式填空对象")
+
+
 def digest(obj):
     return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -47,8 +78,9 @@ def expand(plan, result, retest):
     return {**result, "cases": cases + extra, "points": plan["points"] + points}
 
 
-def definition(c):
-    return dict(**({"check_id": c["check_id"]} if "check_id" in c else {}), id=c["id"], point_ids=c.get("point_ids") or [], title=str(c.get("title") or "").strip(),
+def definition(c, strict=False):
+    return dict(**({k: c[k] for k in ("module", "category")} if strict else {}),
+                **({"check_id": c["check_id"]} if "check_id" in c else {}), id=c["id"], point_ids=c.get("point_ids") or [], title=str(c.get("title") or "").strip(),
                 expected=str(c.get("expected") or "").strip(), input=c.get("input") if c.get("input") is not None else {},
                 preconditions=c.get("preconditions") or [], steps=c.get("steps") or [],
                 origin=c.get("origin") or "REQUIREMENT", priority=c.get("priority") or "P1",
@@ -61,13 +93,17 @@ def merge_round(scope, plan, result):
     points = index(result.get("points"))
     cases = index(result.get("cases"))
     original_points = index(plan.get("points"))
+    strict = plan.get("schema_version") == "2.0"
+    if strict:
+        validate_template(plan)
+        validate_template(result)  # Includes implementation-only additions.
     if not scope.get("plan") or digest(scope["plan"]) != digest(plan):
         raise ValueError("本轮计划与服务端锁定内容不一致")
     if scope["mode"] == "retest":
         if set(scope["selected_case_ids"]) != cases.keys() or cases.keys() != original.keys() or points.keys() != original_points.keys():
             raise ValueError("复测只能提交服务端选定的未通过项")
     for key, c in original.items():
-        if key not in cases or digest(definition(c)) != digest(definition(cases[key])):
+        if key not in cases or digest(definition(c, strict)) != digest(definition(cases[key], strict)):
             raise ValueError(f"{key} 用例缺失或含义发生变化")
     for key, point in original_points.items():
         if any(points.get(key, {}).get(k) != point.get(k) for k in ("rule", "basis")):
@@ -79,7 +115,7 @@ def merge_round(scope, plan, result):
     pending = []
     locations = {}
     for key, c in cases.items():
-        base = definition(c)
+        base = definition(c, strict)
         status = c.get("status")
         if (status not in STATUSES or not base["title"] or not base["expected"] or not base["point_ids"]
                 or not set(base["point_ids"]).issubset(points)):
@@ -102,7 +138,7 @@ def merge_round(scope, plan, result):
                 raise ValueError(f"{key} 缺少未决原因")
         rows[key] = row
     linked = {p for c in pending for p in c["point_ids"]}
-    next_plan = dict(schema_version="1.0", cases=pending, open_questions=[],
+    next_plan = dict(schema_version=plan.get("schema_version", "1.0"), cases=pending, open_questions=[],
                      points=[{k: p[k] for k in ("id", "rule", "basis")} for k0, p in points.items() if k0 in linked])
     counts = Counter(r["status"] for r in rows.values())
     progress = dict(suite_version=scope["suite_version"], mode=scope["mode"], current_count=len(cases),

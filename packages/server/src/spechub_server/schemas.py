@@ -134,6 +134,7 @@ class RuleSelection(StrictModel):
 
 
 class SpecialistContract(StrictModel):
+    case_template: Literal[2] | None = None
     version: Literal[1]
     methods: Literal[True] = True
     rules: bool

@@ -87,7 +87,7 @@ from spechub_server.schemas import (
     VerifyTokenReq,
 )
 from spechub_content.receipts import ReceiptError, parse_receipt
-from spechub_content.case_suite import digest, merge_round, index as index_cases
+from spechub_content.case_suite import validate_template, digest, merge_round, index as index_cases
 from spechub_server.services.board_progress import board_progress
 from spechub_server.services.receipt_status import receipt_states
 from spechub_server.services.stage_results import stage_result
@@ -2131,6 +2131,8 @@ async def dispatch_role(
     if req.role == "test-analysis":
         task = await select_round(db, story, track, exec_id)
         ensure_pending(task)
+        if task.get("plan") is None and req.specialist and req.specialist.case_template == 2:
+            task["case_template"] = 2
         effective_scope["_deferred_cases"] = task.pop("_deferred_cases", None)
         effective_scope["_test"] = task
         selection = {k: task[k] for k in ("mode", "suite_version", "selected_case_ids")}
@@ -2251,6 +2253,7 @@ async def verify_run_token(
             "_repo_origins": await _project_origins(db, story),
             **await specialists.worker_context(db, run, story, track),
             "spec_acknowledged": run.spec_ack_at is not None,
+            "case_template": ((run.input_scope or {}).get("_test") or {}).get("case_template"),
             "test_scope_locked": "_test" in (run.input_scope or {}),
             "allowed_check_ids": sorted(((run.input_scope or {}).get("_handoff") or {}).get("quality_checks") or {})
                 if run.role == "test-analysis" else [],
@@ -2286,6 +2289,10 @@ async def lock_test_plan(req: TestPlanRequest, _: User = Depends(get_current_use
             raise DomainError("TEST_PLAN_CONFLICT", "禁止覆盖已锁定计划。", status_code=409)
         if scope["plan"] is None:
             try:
+                if scope.get("case_template") == 2:
+                    if req.plan.get("schema_version") != "2.0":
+                        raise ValueError("请使用本轮派发的用例模板")
+                    validate_template(req.plan)
                 index_cases(req.plan.get("cases"))
                 validate_items(req.plan["cases"], ((run.input_scope or {}).get("_handoff") or {}).get("quality_checks", {}))
                 index_cases(req.plan.get("points"))

@@ -8,14 +8,14 @@
 from __future__ import annotations
 
 import hashlib
-import html
 import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
-from spechub_content.case_suite import expand, merge_round
+from .analysis_html import render_cases as _render_cases_html, render_report as _render_report_html
+from spechub_content.case_suite import expand, merge_round, validate_template
 from spechub_bridge.executors.git_exec import resolve_repo_path
 from spechub_bridge.local_store import BridgeError
 
@@ -49,10 +49,6 @@ _INTERACTIVE_STYLE_RE = re.compile(
     re.I,
 )
 _LINE_RANGE_RE = re.compile(r"^(\d+)(?:-(\d+))?$")
-
-
-def _esc(val: Any) -> str:
-    return html.escape(str(val if val is not None else ""), quote=True)
 
 
 def _canonical_json(obj: Any) -> str:
@@ -329,6 +325,13 @@ def normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(cases, list) or not cases:
         raise BridgeError("INVALID_TEST_PLAN", "test-plan 必须包含非空 cases 数组（首轮业务预期用例）。")
 
+    strict = plan.get("schema_version") == "2.0"
+    if strict:
+        try:
+            validate_template(plan)
+        except ValueError as exc:
+            raise BridgeError("INVALID_TEST_PLAN", str(exc)) from exc
+
     seen_point_ids: set[str] = set()
     norm_points: list[dict[str, Any]] = []
     for idx, pt in enumerate(points, 1):
@@ -366,6 +369,7 @@ def normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
         norm_cases.append(
             {
                 "id": cid,
+                **({k: c[k] for k in ("module", "category")} if strict else {}),
                 **({"check_id": c["check_id"]} if "check_id" in c else {}),
                 "point_ids": [str(p) for p in pids],
                 "origin": str(c.get("origin") or "REQUIREMENT"),
@@ -380,7 +384,7 @@ def normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
         )
 
     normalized = {
-        "schema_version": "1.0",
+        "schema_version": "2.0" if strict else "1.0",
         "points": norm_points,
         "cases": norm_cases,
         "open_questions": [str(q) for q in (plan.get("open_questions") or []) if str(q).strip()],
@@ -888,204 +892,3 @@ def render_test_analysis_report(
         "files": files_meta,
         "progress": final_result.get("progress"),
     }
-
-
-_BASE_CSS = """
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:24px;line-height:1.55;}
-.wrap{max-width:1080px;margin:0 auto;}
-.card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:18px 20px;margin-bottom:16px;}
-.banner{background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af;padding:10px 14px;border-radius:8px;font-size:13px;margin-bottom:16px;}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:12px 0;}
-.kpi{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;}
-.kpi .lbl{font-size:12px;color:#64748b;}.kpi .val{font-size:20px;font-weight:700;margin-top:2px;}
-.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;}
-.b-MISMATCH{background:#fee2e2;color:#b91c1c;}
-.b-NEEDS_CONFIRMATION{background:#fef3c7;color:#b45309;}
-.b-UNVERIFIED{background:#e0e7ff;color:#3730a3;}
-.b-MATCH{background:#dcfce7;color:#15803d;}
-.b-NOT_APPLICABLE{background:#f1f5f9;color:#475569;}
-table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px;}
-th,td{border:1px solid #e2e8f0;padding:8px 10px;text-align:left;vertical-align:top;}
-th{background:#f1f5f9;color:#334155;}
-details{border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;margin-bottom:10px;background:#fff;}
-summary{cursor:pointer;font-weight:600;}
-pre{background:#0f172a;color:#e2e8f0;padding:10px;border-radius:6px;overflow-x:auto;font-size:12px;white-space:pre-wrap;}
-.q-box{margin-top:6px;padding:7px 10px;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;color:#92400e;font-size:12px;}
-.muted{color:#64748b;font-size:12px;}
-"""
-
-_CONCLUSION_LABELS = {
-    "MISMATCH": "存在明确偏差",
-    "NEEDS_CONFIRMATION": "存在待确认项",
-    "UNVERIFIED": "存在未验证项",
-    "MATCH": "静态符合",
-}
-
-
-def _render_evidence_html(ev_list: list[dict[str, Any]]) -> str:
-    if not ev_list:
-        return "<span class='muted'>无</span>"
-    parts = []
-    for ev in ev_list:
-        repo = _esc(ev.get("repo"))
-        fp = _esc(ev.get("file"))
-        lines = ", ".join(_esc(ln) for ln in (ev.get("lines") or []))
-        loc = f"{repo}/{fp}" + (f":{lines}" if lines else "")
-        parts.append(f"<code>{loc}</code>")
-    return "<br/>".join(parts)
-
-
-def _progress_html(data):
-    p = data.get("progress")
-    if not p:
-        return ""
-    counts = p["counts"]
-    rows = []
-    for row in data["ledger"]:
-        label = "本轮" if row["execution_id"] == data["execution_id"] else "历史，未复核"
-        fields = [row["id"], row["title"], label, row["status"], row.get("reason", ""),
-                  row["execution_id"], row["snapshot"][:12]]
-        rows.append("<tr>" + "".join(f"<td>{_esc(x)}</td>" for x in fields) + "</tr>")
-    return f"""<section class="card"><h2>固定用例集 · {_esc(p["suite_version"])}</h2>
-    <p>本轮复核 {p["current_count"]} 条，符合 {data["counts"]["MATCH"]} 条，仍不符合 {counts["MISMATCH"]} 条。
-    历史符合 {p["historical_match"]} 条本轮未复核。累计符合 {counts["MATCH"]}/{p["total"]}，不代表当前快照全部重验。</p>
-    <p>人工测试交接 · 待确认 {counts["NEEDS_CONFIRMATION"]}，证据不足 {counts["UNVERIFIED"]}，不适用 {counts["NOT_APPLICABLE"]}。
-    回归风险由人工测试复核，历史证据见来源执行目录的 test-result.json。</p>
-    <details><summary>累计清单与来源快照</summary><table><thead><tr><th>ID</th><th>用例</th><th>范围</th>
-    <th>最近结论</th><th>原因或待办</th><th>来源执行</th><th>快照摘要</th></tr></thead><tbody>{"".join(rows)}</tbody></table></details>
-    </section><h2>本轮静态分析明细</h2>"""
-
-
-def _render_report_html(data: dict[str, Any]) -> str:
-    conc = str(data["test_conclusion"])
-    counts = data["counts"]
-    order_rank = {"MISMATCH": 0, "NEEDS_CONFIRMATION": 1, "UNVERIFIED": 2, "MATCH": 3, "NOT_APPLICABLE": 4}
-    sorted_cases = sorted(data["cases"], key=lambda x: (order_rank.get(str(x.get("status")), 9), str(x.get("id"))))
-
-    findings_rows = ""
-    for fd in data.get("findings") or []:
-        cids = ", ".join(_esc(c) for c in (fd.get("case_ids") or []))
-        rev_ref = f"（关联评审: {_esc(fd.get('review_issue_id'))}）" if fd.get("review_issue_id") else ""
-        findings_rows += (
-            f"<tr><td>{_esc(fd.get('id'))}</td><td>{cids}</td>"
-            f"<td>{_esc(fd.get('trigger') or fd.get('title'))}{rev_ref}</td>"
-            f"<td>{_esc(fd.get('impact'))}</td><td>{_esc(fd.get('suggestion'))}</td></tr>"
-        )
-
-    point_basis_map = {
-        str(pt.get("id")): str(pt.get("basis") or "")
-        for pt in (data.get("points") or [])
-        if isinstance(pt, dict) and pt.get("id")
-    }
-    case_rows = ""
-    for c in sorted_cases:
-        st = str(c.get("status"))
-        q_txt = str(c.get("question") or "").strip()
-        basis_txt = "；".join(
-            b for pid in (c.get("point_ids") or []) if (b := point_basis_map.get(str(pid), ""))
-        )
-        inferred_cell = _esc(c.get("inferred"))
-        if q_txt:
-            q_extra = f"<div class='q-box'><strong>待确认问题：</strong>{_esc(q_txt)}"
-            if basis_txt:
-                q_extra += f"<br/><span class='muted'>依据：{_esc(basis_txt)}</span>"
-            if c.get("impact"):
-                q_extra += f"<br/><span class='muted'>影响：{_esc(c.get('impact'))}</span>"
-            q_extra += "</div>"
-            inferred_cell = (inferred_cell + q_extra) if inferred_cell else q_extra
-        case_rows += (
-            f"<tr><td><a id='case-{_esc(c.get('id'))}'>{_esc(c.get('id'))}</a></td>"
-            f"<td><span class='badge b-{_esc(st)}'>{_esc(st)}</span></td>"
-            f"<td>{_esc(c.get('title'))}</td>"
-            f"<td>{inferred_cell}</td>"
-            f"<td>{_render_evidence_html(c.get('evidence') or [])}</td>"
-            f"<td>{_esc(c.get('retest'))}</td></tr>"
-        )
-
-    rule_rows = ""
-    for r in data.get("rules") or []:
-        rc = _esc(r.get("rule_code") or r.get("code"))
-        app = "适用" if r.get("applicable", True) else "不适用"
-        cids = ", ".join(_esc(x) for x in (r.get("case_ids") or [])) or "-"
-        gap = _esc(r.get("gap_reason") or r.get("reason") or "-")
-        rule_rows += f"<tr><td>{rc}</td><td>{app}</td><td>{cids}</td><td>{gap}</td></tr>"
-
-    lim_items = "".join(f"<li>{_esc(x)}</li>" for x in (data.get("limitations") or [])) or "<li>无额外说明</li>"
-
-    return f"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"/><title>测试分析报告 - {_esc(data['story_key'])} / {_esc(data['track_key'])}</title>
-<style>{_BASE_CSS}</style></head><body><div class="wrap">
-{_progress_html(data)}
-<div class="banner"><strong>静态分析，实际执行 0 条</strong> ｜ 结论仅基于需求基线与本地源码路径推演，未执行编译、接口请求或数据库操作。</div>
-<div class="card">
-  <h2 style="margin:0 0 8px 0;">测试分析报告：{_esc(data['story_key'])} / {_esc(data['track_key'])}</h2>
-  <div class="muted">执行 ID：{_esc(data['execution_id'])} ｜ 分析深度：{_esc(data['depth'])} ｜ 生成时间：{_esc(data['generated_at'])}</div>
-  {f"<div class='q-box' style='margin-top:8px'><strong>覆盖边界：</strong>{_esc(data['coverage_scope'])}</div>" if data.get("coverage_scope") else ""}
-  <div style="margin-top:10px;">综合结论：<span class="badge b-{_esc(conc)}">{_esc(_CONCLUSION_LABELS.get(conc, conc))} ({_esc(conc)})</span></div>
-  <div class="grid">
-    <div class="kpi"><div class="lbl">实际执行数</div><div class="val">0</div></div>
-    <div class="kpi"><div class="lbl">明确偏差 (MISMATCH)</div><div class="val">{counts.get('MISMATCH', 0)}</div></div>
-    <div class="kpi"><div class="lbl">待确认 (NEEDS_CONFIRMATION)</div><div class="val">{counts.get('NEEDS_CONFIRMATION', 0)}</div></div>
-    <div class="kpi"><div class="lbl">未验证 (UNVERIFIED)</div><div class="val">{counts.get('UNVERIFIED', 0)}</div></div>
-    <div class="kpi"><div class="lbl">静态符合 (MATCH)</div><div class="val">{counts.get('MATCH', 0)}</div></div>
-    <div class="kpi"><div class="lbl">不适用 (NOT_APPLICABLE)</div><div class="val">{counts.get('NOT_APPLICABLE', 0)}</div></div>
-  </div>
-</div>
-<div class="card"><h3>明确偏差与风险发现 ({len(data.get('findings') or [])})</h3>
-  {("<table><thead><tr><th>问题 ID</th><th>关联用例</th><th>触发条件</th><th>影响</th><th>建议</th></tr></thead><tbody>" + findings_rows + "</tbody></table>") if findings_rows else "<div class='muted'>本轮未发现明确偏差问题。</div>"}
-</div>
-<div class="card"><h3>场景分析总览（按风险排序）</h3>
-  <table><thead><tr><th>用例 ID</th><th>结论</th><th>场景标题</th><th>源码推演结果</th><th>源码证据</th><th>复测建议</th></tr></thead><tbody>{case_rows}</tbody></table>
-</div>
-<div class="card"><h3>适用规范与安全覆盖 ({len(data.get('rules') or [])})</h3>
-  {("<table><thead><tr><th>规范编号/章节</th><th>适用性</th><th>关联用例</th><th>缺口/依据说明</th></tr></thead><tbody>" + rule_rows + "</tbody></table>") if rule_rows else "<div class='muted'>本轮无额外强制规范条目。</div>"}
-</div>
-<div class="card"><h3>静态分析边界与局限</h3><ul>{lim_items}</ul></div>
-</div></body></html>"""
-
-
-def _render_cases_html(data: dict[str, Any]) -> str:
-    point_basis_map = {
-        str(pt.get("id")): str(pt.get("basis") or "")
-        for pt in (data.get("points") or [])
-        if isinstance(pt, dict) and pt.get("id")
-    }
-    blocks = []
-    for c in data["cases"]:
-        cid = _esc(c.get("id"))
-        st = _esc(c.get("status"))
-        inp_txt = _esc(json.dumps(c.get("input"), ensure_ascii=False, indent=2)) if isinstance(c.get("input"), (dict, list)) else _esc(c.get("input"))
-        steps_html = "".join(f"<li>{_esc(s)}</li>" for s in (c.get("steps") or []))
-        pre_html = "".join(f"<li>{_esc(p)}</li>" for p in (c.get("preconditions") or [])) or "<li>无</li>"
-        basis_txt = "；".join(
-            b for pid in (c.get("point_ids") or []) if (b := point_basis_map.get(str(pid), ""))
-        )
-        q_txt = str(c.get("question") or "").strip()
-        q_html = f"<div class='q-box'><strong>待确认问题：</strong>{_esc(q_txt)}"
-        if c.get("impact"):
-            q_html += f"<br/><span class='muted'>影响：{_esc(c.get('impact'))}</span>"
-        q_html += "</div>"
-        blocks.append(
-            f"<details id='case-{cid}' open><summary>[{cid}] <span class='badge b-{st}'>{st}</span> "
-            f"{_esc(c.get('title'))} <span class='muted'>({_esc(c.get('priority'))} / {_esc(c.get('level'))} / {_esc(c.get('origin'))})</span></summary>"
-            f"<div style='margin-top:8px;'><strong>测试点：</strong>{', '.join(_esc(p) for p in (c.get('point_ids') or []))}"
-            f"{(f' ｜ <strong>依据：</strong>{_esc(basis_txt)}') if basis_txt else ''}</div>"
-            f"<div><strong>前置条件：</strong><ul>{pre_html}</ul></div>"
-            f"<div><strong>输入：</strong><pre>{inp_txt}</pre></div>"
-            f"<div><strong>操作步骤：</strong><ol>{steps_html}</ol></div>"
-            f"<div><strong>业务预期：</strong>{_esc(c.get('expected'))}</div>"
-            f"<div><strong>源码推演：</strong>{_esc(c.get('inferred'))}</div>"
-            f"{q_html if q_txt else ''}"
-            f"<div><strong>源码证据：</strong>{_render_evidence_html(c.get('evidence') or [])}</div>"
-            f"<div><strong>复测建议：</strong>{_esc(c.get('retest'))}</div>"
-            f"</details>"
-        )
-    return f"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"/><title>测试用例清单 - {_esc(data['story_key'])} / {_esc(data['track_key'])}</title>
-<style>{_BASE_CSS}</style></head><body><div class="wrap">
-{_progress_html(data)}
-<div class="banner"><strong>静态分析，实际执行 0 条</strong> ｜ 共 {len(data['cases'])} 条测试用例，可供人工复测与逐条核对。</div>
-<h2>测试用例清单：{_esc(data['story_key'])} / {_esc(data['track_key'])}</h2>
-<div class="muted" style="margin-bottom:14px;">执行 ID：{_esc(data['execution_id'])} ｜ 深度：{_esc(data['depth'])}</div>
-{"".join(blocks)}
-</div></body></html>"""

@@ -31,6 +31,8 @@ def prepare(cfg, manager, track, role):
     profile = manager.load_profile(stack)
     rules = role in (profile.get("roles") or {})
     contract = dict(version=1, methods=True, rules=rules, preflight=True, knowledge=True, environment="")
+    if role == "test-analysis":
+        contract["case_template"] = 2
     if rules:
         contract["manifest"] = manager.manifest(stack, role)
     return manager, contract

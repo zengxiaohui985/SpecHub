@@ -627,7 +627,7 @@ def test_test_analysis_full_e2e_on_pg17(
                 "title": "暂停期提交",
                 "input": {"date": "2027-01-05"},
                 "steps": ["调用 submit"],
-                "expected": "执行过滤逻辑",
+                "module": "申报", "category": "正常流程", "priority": "P1", "preconditions": [], "expected": "执行过滤逻辑",
             }
         ],
     }
@@ -1075,7 +1075,7 @@ def test_r2_finding_a_step2_lock_matrix(
 
     plan = {
         "points": [{"id": "TP01", "rule": "导入与调用合规", "basis": "01-requirement/req.md"}],
-        "cases": [{"id": "BE-01", "point_ids": ["TP01"], "title": "提交", "input": {"k": 1}, "steps": ["调用"], "expected": "正常"}],
+        "cases": [{"id": "BE-01", "point_ids": ["TP01"], "title": "提交", "input": {"k": 1}, "steps": ["调用"], "module": "申报", "category": "正常流程", "priority": "P1", "preconditions": [], "expected": "正常"}],
     }
     loaded_rules: list[dict[str, Any]] = []
 
@@ -1167,7 +1167,7 @@ def test_r2_finding_a_snapshot_fail_and_pack_missing_and_finding_c_rule_drift(
     http = httpx.Client(base_url=live_pg_server, timeout=10.0)
     plan = {
         "points": [{"id": "TP01", "rule": "r", "basis": "01-requirement/req.md"}],
-        "cases": [{"id": "BE-01", "point_ids": ["TP01"], "title": "t", "input": {"k": 1}, "steps": ["s"], "expected": "e"}],
+        "cases": [{"id": "BE-01", "point_ids": ["TP01"], "title": "t", "input": {"k": 1}, "steps": ["s"], "module": "申报", "category": "正常流程", "priority": "P1", "preconditions": [], "expected": "e"}],
     }
 
     # Subcase A1: Step-2 spec_get_rules fails closed when snapshot fails (empty code_roots during test-analysis)
@@ -1374,7 +1374,7 @@ def test_frozen_suite_rework_pg(live_pg_server, tmp_path, monkeypatch, mixed):
     tid, ver, dispatch = _advance_to_test_analysis(rt, http, "suite-mixed" if mixed else "suite-rework", "born-repo", prepare_branch=True)
     assert dispatch["work_brief"]["method"] == "test-analysis.initial"
     point = dict(id="P", rule="提交过滤", basis="req.md")
-    cases = [dict(id=f"C{i}", point_ids=["P"], title=f"场景{i}", expected=f"预期{i}") for i in range(40)]
+    cases = [dict(id=f"C{i}", point_ids=["P"], module="申报", category="正常流程", priority="P1", preconditions=[], input={}, steps=["提交"], title=f"场景{i}", expected=f"预期{i}") for i in range(40)]
     plan = dict(points=[point], cases=cases[:35])
     first = dispatch["execution_id"]
     assert rt.test_plan_save(run_token=dispatch["run_token"], plan=plan)["ok"]
@@ -1649,8 +1649,8 @@ def test_quality_cross_check_and_manual_exclusion_pg(live_pg_server, tmp_path, m
     http = httpx.Client(base_url=live_pg_server, timeout=10)
     tid, ver, run = _advance_to_test_analysis(rt, http, "quality-retest", "born-repo", prepare_branch=True)
     tok = run["run_token"]
-    cases = [dict(id="C1", check_id="apply.create", title="首次提交", expected="正常", point_ids=["P1"]),
-             dict(id="C2", title="重新提交", expected="正常", point_ids=["P2"])]
+    cases = [dict(id="C1", check_id="apply.create", module="申报", category="正常流程", priority="P1", preconditions=[], input={}, steps=["提交"], title="首次提交", expected="正常", point_ids=["P1"]),
+             dict(id="C2", module="申报", category="正常流程", priority="P1", preconditions=[], input={}, steps=["提交"], title="重新提交", expected="正常", point_ids=["P2"])]
     plan = dict(points=[dict(id="P1", rule="首次提交", basis="req"), dict(id="P2", rule="重提", basis="req")],
                 cases=cases)
     invalid = rt.test_plan_save(run_token=tok, plan=dict(plan, cases=[dict(cases[0], expected="", check_id="unknown"), cases[1]]))

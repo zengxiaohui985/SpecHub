@@ -2214,6 +2214,16 @@ class SpecHubBridgeRuntime:
             out_dir = ws_dir / "tracks" / ctx["track_key"] / "03-test" / ctx["execution_id"]
             eid = ctx["execution_id"]
             candidate = self._drafts.merge(eid, "plan", plan)
+            if isinstance(candidate, dict):
+                candidate = dict(candidate)
+                if ctx.get("case_template") == 2:
+                    candidate["schema_version"] = "2.0"
+                prefix = "FE" if ctx.get("stack_profile", "").endswith("frontend") else "BE"
+                if isinstance(candidate.get("cases"), list):
+                    candidate["cases"] = [
+                        {"id": f"{prefix}-{i:03}", **case} if isinstance(case, dict) else case
+                        for i, case in enumerate(candidate["cases"], 1)
+                    ]
             selected = candidate
             scope = {}
             try:
@@ -2232,6 +2242,7 @@ class SpecHubBridgeRuntime:
             if not selected:
                 raise BridgeError("TEST_PLAN_REQUIRED", "首轮尚无已保存计划，请传入 plan。")
             res = save_test_plan(selected, out_dir)
+            res["case_ids"] = [case["id"] for case in selected["cases"]]
             res["result_template"] = dict(case_results=[dict(id=selected["cases"][0]["id"], status="MATCH",
                 inferred="推演结果", evidence=[dict(repo="仓库", file="相对路径", lines=[1])])],
                 rules=[dict(rule_code="第二步返回的规则编号", case_ids=[selected["cases"][0]["id"]])])
