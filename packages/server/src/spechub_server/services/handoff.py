@@ -8,12 +8,24 @@ from spechub_server.models import Artifact, Gate, Run
 from spechub_server.services.quality_issue import previous, review_delta
 
 
+# Keep rule and feature text intact. Mask credential values, not names of business features.
+_CREDENTIAL = re.compile(
+    r"""(?ix)rt_[\w-]{8,}|bearer\s+[^\s,;，；]+|
+    (?:password|api[_-]?key|token|secret|密码|密钥)["']?
+    (?:\s*(?:[=:：]|为|是)\s*|\s+(?=[a-z0-9_./+-]))
+    (?:bearer\s+[^\s,;，；]+|"[^"]*"|'[^']*'|[^\s,;，；]+)"""
+)
+
+
 def _note(value):
     if not isinstance(value, str):
         return ""
-    if re.search(r"(?i)rt_[\w-]{8,}|bearer\s|password|api[_-]?key|token|secret|密码|密钥", value):
-        return "[敏感内容已省略]"
-    return value[:400]
+    return _CREDENTIAL.sub("[敏感内容已省略]", value)
+
+
+def _summary(value):
+    text = _note(value)
+    return text if len(text) <= 400 else text[:400] + "…（已截断，详见对应回执）"
 
 
 def _issues(output):
@@ -44,7 +56,7 @@ async def build_handoff(db, story, track, role, execution_id):
     data = dict(schema_version=1, goal=_GOALS[role], story_key=story.story_key, track_key=track.track_key,
                 execution_id=execution_id, role=role, stage=track.current_stage,
                 req_snapshot_sha=story.req_snapshot_sha, design_snapshot_sha=track.design_snapshot_sha,
-                contract_version=story.api_contract_version, spec_profile=track.stack_profile,
+                contract_version=story.api_contract_version, spec_profile=track.stack_profile, track_type=track.track_type,
                 workspace=dict(allowed_repos=track.change_repos, reference_repos=track.reference_repos,
                                branch=track.target_branch, git_bases=track.git_bases, start_snapshot=snapshot),
                 artifacts=[], decisions=[], sources={})
@@ -71,6 +83,15 @@ async def build_handoff(db, story, track, role, execution_id):
             }
         if gate.decision == "approve":
             approved[gate.gate_type] = gate.decided_at
+            if role in ("development", "code-review", "test-analysis") and gate.gate_type == "confirm_design":
+                review = (gate.payload or {}).get("design_review")
+                if review:
+                    data["design_execution_id"] = review["execution_id"]
+            if role in ("design", "code-review", "test-analysis") and gate.gate_type == "confirm_design_scope":
+                from spechub_server.services.requirement_analysis import for_design
+                review = (gate.payload or {}).get("requirement_review")
+                if review:
+                    data["requirement_analysis"] = await for_design(db, track, review)
         options = (gate.payload or {}).get("confirmed_options") or {}
         data["decisions"].append(dict(gate_id=str(gate.id), gate=gate.gate_type, decision=gate.decision,
                                       comment=_note(gate.comment), scope_notes=_note(options.get("scope_notes")),
@@ -84,11 +105,17 @@ async def build_handoff(db, story, track, role, execution_id):
     paths = set()
     for ref in refs:
         path = ref.rel_path
+        if path.endswith("/02-design/design.html"):
+            continue
         if path in paths or ".." in PurePosixPath(path).parts or "\\" in path:
             continue
         if not path.startswith(("01-requirement/", f"tracks/{track.track_key}/02-design/")):
             continue
-        if role == "test-analysis" and "/02-design/" in path and "contract" not in path.lower():
+        if (role == "test-analysis" and "/02-design/" in path
+                and path.partition("/02-design/")[2].lower() not in (
+                    "api_draft.json", "contract.json", "contract.md", "contract.yaml", "contract.yml",
+                    "api_contract.json", "api_contract.md",
+                    "openapi.json", "openapi.yaml", "swagger.json", "swagger.yaml")):
             continue
         design = "/02-design/" in path
         approved_at = approved.get("confirm_design" if design else "confirm_design_scope")
@@ -135,7 +162,7 @@ async def build_handoff(db, story, track, role, execution_id):
             if out.get("outcome") == "need_human" and source != role:
                 continue
             questions = out.get("questions") if isinstance(out.get("questions"), list) else []
-            summary = dict(execution_id=run.execution_id, summary=_note(out.get("summary")),
+            summary = dict(execution_id=run.execution_id, summary=_summary(out.get("summary")),
                            questions=[_note(x) for x in questions[:10] if isinstance(x, str)],
                            receipt=f"tracks/{track.track_key}/.receipts/{run.execution_id}.json")
             if source == "code-review":
@@ -168,7 +195,7 @@ def apply_quality(data, report, role):
         entry = dict(id=item["id"], title=_note(item["title"]), action=action,
                      historical=item.get("historical", False), reason=_note(decision.get("reason")))
         if role == "development":
-            entry["targets"] = [dict(source=_note(src["id"]), cases=src["case_ids"],
+            entry["targets"] = [dict(origin="quality", source=_note(src["id"]), cases=src["case_ids"],
                                      acceptance=_note(src["acceptance"] or src["suggestion"]),
                                      locations=[{k: _note(ref.get(k)) for k in ("repo", "file", "line", "symbol")}
                                                 for ref in src["evidence"]])
@@ -180,3 +207,5 @@ def apply_quality(data, report, role):
         data["delivery"]["quality"] = dict(gate_id=str(report.gate_id), summary=report.summary,
             compile_status=_note(report.snapshot.get("compile_status")), executed_count=0,
             checks_without_evidence=report.snapshot["gaps"], issues=entries)
+        if report.snapshot.get("test_followup"):
+            data["delivery"]["quality"]["test_followup"] = report.snapshot["test_followup"]

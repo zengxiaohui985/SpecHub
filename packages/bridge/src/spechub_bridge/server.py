@@ -58,10 +58,11 @@ from spechub_bridge import specialists
 from spechub_bridge.drafts import Drafts, template
 from spechub_bridge.compliance_engine import PackManager, enforce_spec_admission_gate
 from spechub_bridge.config import LocalBridgeConfig, config_file_path, load_local_config
-from spechub_bridge.quality import check_evidence, delta_index, java_layout_index
+from spechub_bridge.quality import check_evidence, delta_index, design_probes, java_layout_index
 from spechub_bridge.handoff import in_workspace, materialize, receipt, write_json
 from spechub_bridge.responses import Level, project
 from spechub_content.receipts import ReceiptError, parse_receipt
+from spechub_content import delivery, design as design_v2, development, requirements
 from spechub_bridge.executors.code_search_exec import retest_focus, snapshot_view
 from spechub_bridge.executors.repo_discovery import project_origins, request_indexes
 from spechub_bridge.executors.git_exec import (
@@ -472,7 +473,7 @@ class SpecHubBridgeRuntime:
         try:
             original["local_tools"] = specialists.local_tools(self.cfg)
             if original.get("role") == "test-analysis":
-                original["test_template"] = template(original.get("quality_checks") or {})
+                original["test_template"] = template(original.get("quality_checks") or {}, (original.get("test") or {}).get("case_template"))
             if baseline is not None and original.get("specialist"):
                 data["work_brief"] = specialists.brief(original, baseline)
             materialize(data, ws_dir, self.cfg.code_roots, self.cfg.extra_noise_patterns, self.cfg.knowledge_root)
@@ -853,7 +854,9 @@ class SpecHubBridgeRuntime:
             active = inspected.get("active_run") or {}
             frozen_contract = (active.get("handoff") or {}).get("specialist") or {}
             protected = (frozen_contract.get("preflight") and outcome == "succeeded"
-                         and active_role in ("development", "design", "code-review"))
+                         and (active_role in ("development", "design", "code-review")
+                              or (active_role == "delivery" and frozen_contract.get("delivery_template") == 2)
+                              or (active_role == "requirement" and frozen_contract.get("requirement_template") == 2)))
             if protected and result_json is not None:
                 raise BridgeError("RECEIPT_REQUIRED", "请省略 result_json，按原角色回执记账。")
             if result_json is None:
@@ -868,7 +871,7 @@ class SpecHubBridgeRuntime:
             change_repos = tr_info.get("change_repos") or []
             current_rules_sha: str | None = None
             rules_check_status: str | None = None
-            if outcome == "succeeded" and change_repos and self.cfg.code_roots:
+            if outcome == "succeeded" and active_role != "requirement" and change_repos and self.cfg.code_roots:
                 try:
                     snap = build_review_snapshot(
                         git_bases=tr_info.get("git_bases"),
@@ -888,6 +891,10 @@ class SpecHubBridgeRuntime:
                             payload_json.get("code_tree_sha") != snap["code_tree_sha"] or
                             (tr_info.get("target_branch") and any(r["branch"] != tr_info["target_branch"] for r in snap["snapshots"]))):
                         raise BridgeError("DEVELOPMENT_SNAPSHOT_STALE", "回执后分支或代码已变化，请由开发重新核验。")
+                    if protected and active_role == "delivery":
+                        if payload_json.get("code_tree_sha") != snap["code_tree_sha"]:
+                            raise BridgeError("DELIVERY_STALE", "交付后代码已变化，请重新核对。")
+                        file_index = delta_index(snap)
                     if active_role in ("development", "code-review"):
                         file_index = delta_index(snap)
                         layout_index = java_layout_index(snap, self.cfg.code_roots)
@@ -962,6 +969,14 @@ class SpecHubBridgeRuntime:
                     execution_id=execution_id,
                 )
 
+            evidence_probes = {}
+            if outcome == "succeeded" and (active_role in ("development", "code-review")
+                    or (active_role == "design" and frozen_contract.get("knowledge"))) and self.cfg.code_roots:
+                evidence_probes = check_evidence(payload_json, self.cfg.code_roots, change_repos)
+                if active_role == "design" and frozen_contract.get("design_template") == 2:
+                    allowed = [*change_repos, *(tr_info.get("reference_repos") or [])]
+                    evidence_probes.update(design_probes(payload_json, self.cfg.code_roots, allowed))
+
             data = self.api.request(
                 "POST",
                 f"/api/v1/tracks/{track_id}/record",
@@ -976,10 +991,7 @@ class SpecHubBridgeRuntime:
                     "file_index": file_index,
                     "layout_index": layout_index,
                     **({"repo_branches": repo_branches} if repo_branches else {}),
-                    "evidence_probes": check_evidence(payload_json, self.cfg.code_roots, change_repos)
-                        if outcome == "succeeded" and (active_role in ("development", "code-review")
-                            or (active_role == "design" and frozen_contract.get("knowledge")))
-                        and self.cfg.code_roots else {},
+                    "evidence_probes": evidence_probes,
                     "test_analysis_signals": test_signals,
                     "stack_default_policy": stack_default_policy,
                     "current_rules_sha256": current_rules_sha,
@@ -1148,7 +1160,7 @@ class SpecHubBridgeRuntime:
                 },
                 is_write=True,
             )
-            data["payload_sha256"] = sha
+            data.setdefault("payload_sha256", sha)
             data["web_gate_url"] = f"{self.cfg.server_url.rstrip('/')}/board#/detail/{track_id}?tab=confirm"
             data["bridge_code_version"] = BRIDGE_CODE_VERSION
             resolved_sess_id: str | None = (orchestrator_session_id or bound_orch_sid or "").strip() or None
@@ -1793,6 +1805,9 @@ class SpecHubBridgeRuntime:
                 "GATE_NOT_APPROVED",
                 f"执行 {tool_name} 被拒绝：门禁 {gate_id} 状态为 '{gate_data['status']}' (类型 {gate_data['gate_type']})，尚未获批！",
             )
+        if "delivery_plan" in (gate_data.get("payload") or {}):
+            if run_token or not track_id or gate_data.get("track_id") != track_id:
+                raise BridgeError("GATE_NOT_APPROVED", "仅原任务主控可执行已授权的交付计划。")
         if run_token and run_token.strip():
             ctx = self._verify_worker_token(run_token, tool_name)
             inspected = self._track_info(ctx['track_id'])
@@ -1801,13 +1816,19 @@ class SpecHubBridgeRuntime:
         if not track_id:
             raise BridgeError("INVALID_ARGUMENTS", f"总指挥直接触发 {tool_name} 时必须传入 track_id。")
         inspected = self._track_info(track_id)
+        if "delivery_plan" in (gate_data.get("payload") or {}):
+            latest = inspected.get("latest_gate") or {}
+            if (latest.get("gate_id") != gate_id or latest.get("status") != "approved"
+                    or inspected["track"]["status"] != "active" or inspected["track"]["current_stage"] != "COMMIT_CONFIRMING"
+                    or inspected["story"]["status"] == "cancelled"):
+                raise BridgeError("GATE_NOT_APPROVED", "交付授权已失效。")
         return "orchestrator", track_id, None, gate_data, inspected
 
     def git_commit_push(
         self,
         *,
         gate_id: str,
-        commit_message: str,
+        commit_message: str = "",
         run_token: str | None = None,
         track_id: str | None = None,
         push_remote: bool = True,
@@ -1833,6 +1854,16 @@ class SpecHubBridgeRuntime:
                 payload = gate_data.get("payload") or {}
                 if tr.get("git_bases") and payload.get("target_branch") != tr.get("target_branch"):
                     raise BridgeError("BRANCH_MISMATCH", "提交授权未绑定当前分支，请重新发起确认点④。")
+                if "delivery_plan" not in payload and not commit_message.strip():
+                    raise BridgeError("INVALID_ARGUMENTS", "旧版交付须提供提交说明。")
+                binding = {}
+                if "delivery_plan" in payload:
+                    local = payload["delivery_plan"].get("commit_only", False)
+                    if push_remote == local:
+                        raise BridgeError("DELIVERY_SCOPE_MISMATCH", "推送参数与确认点④批准的提交方式不一致。")
+                    if payload.get("code_tree_sha") != tr.get("code_tree_sha") or payload.get("target_branch") != tr.get("target_branch"):
+                        raise BridgeError("DELIVERY_STALE", "提交授权与当前代码快照或分支不符。")
+                    binding = {"binding": delivery.execution_binding(gate_id, payload)}
                 gate_sha = payload.get("code_tree_sha")
                 approved_sha = gate_sha if isinstance(gate_sha, dict) and gate_sha else (tr["code_tree_sha"] or {})
                 res = commit_and_push_repos(
@@ -1840,6 +1871,7 @@ class SpecHubBridgeRuntime:
                     code_roots=self.cfg.code_roots,
                     expected_branch=tr["target_branch"] or "", git_bases=tr.get("git_bases"),
                     approved_code_tree_sha=approved_sha,
+                    plans=payload["delivery_plan"]["repos"] if "delivery_plan" in payload else None,
                     commit_message=commit_message,
                     track_id=t_id,
                     store=self.store,
@@ -1850,6 +1882,7 @@ class SpecHubBridgeRuntime:
                 "POST",
                 f"/api/v1/gates/{gate_id}/delivery-receipt",
                 json_body={
+                    **binding,
                     "repos": res["pushed_repos"],
                     "commit_only": not push_remote,
                 },
@@ -1864,13 +1897,13 @@ class SpecHubBridgeRuntime:
         *,
         gate_id: str,
         title: str,
-        description_md: str,
+        description_md: str = "",
         target_base_branch: str = "main",
         run_token: str | None = None,
         track_id: str | None = None,
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
-            role, t_id, r_id, _, inspected = self._resolve_gate_authorized_context(
+            role, t_id, r_id, gate_data, inspected = self._resolve_gate_authorized_context(
                 tool_name="git_create_mr",
                 gate_id=gate_id,
                 expected_gate_types={"git_authorize"},
@@ -1878,6 +1911,10 @@ class SpecHubBridgeRuntime:
                 track_id=track_id,
             )
             tr = inspected["track"]
+            if ((gate_data.get("payload") or {}).get("delivery_plan") or {}).get("commit_only"):
+                raise BridgeError("DELIVERY_SCOPE_MISMATCH", "只授权本地提交，不能创建合并请求。")
+            if "delivery_plan" not in (gate_data.get("payload") or {}) and not description_md.strip():
+                raise BridgeError("INVALID_ARGUMENTS", "旧版交付须提供合并请求说明。")
             adapter: GitHostAdapter = GitHostAdapter.create(
                 self.cfg.git_host.adapter,
                 **(self.cfg.git_host.options or {}),
@@ -1890,7 +1927,7 @@ class SpecHubBridgeRuntime:
                     source_branch=tr["target_branch"] or "",
                     target_branch=target_base_branch,
                     title=title,
-                    description_md=description_md,
+                    description_md=((gate_data.get("payload") or {}).get("delivery_plan") or {}).get("mr_description", description_md),
                 )
                 mr_links.append({"repo": r_name, **mr})
 
@@ -1922,6 +1959,10 @@ class SpecHubBridgeRuntime:
             adapter: RequirementSourceAdapter = RequirementSourceAdapter.create(s_type, **opts)
             ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"])
             res = adapter.fetch(source_ref=s_ref, inline_content=inline_content, target_dir=ws_dir / "01-requirement")
+            if (ctx.get("specialist") or {}).get("requirement_template") == 2:
+                raw = in_workspace(ws_dir, "01-requirement/raw-source.md")
+                if raw.is_file():
+                    res["analysis_focus"] = requirements.focus(raw.read_text(encoding="utf-8"))
             return ctx["role"], ctx["track_id"], ctx["run_id"], res
 
         return self._execute_audited("requirement_fetch", _run)
@@ -1961,7 +2002,6 @@ class SpecHubBridgeRuntime:
 
             shared_uploads: list[dict[str, Any]] = []
             track_uploads: list[dict[str, Any]] = []
-            manifest_entries: list[str] = []
             writes = {}
             receipt_dest = None
 
@@ -2007,6 +2047,18 @@ class SpecHubBridgeRuntime:
                     if not rel.startswith(expected_prefix):
                         rel = f"{expected_prefix}{rel}"
                     rel_after_track = rel[len(expected_prefix) :]
+                    if rel_after_track.lower().startswith("04-delivery/exec_"):
+                        raise BridgeError("ROLE_FORBIDDEN", "分轮交付材料由系统生成。")
+                    if delivery.enabled(ctx) and rel_after_track != f".receipts/{ctx['execution_id']}.json":
+                        raise BridgeError("ROLE_FORBIDDEN", "交付文档由系统生成，请只提交本轮回执。")
+                    if (rel_after_track.lower().startswith(development.DIRECTORY)
+                            and rel_after_track.lower().endswith("/" + development.REPORT)):
+                        raise BridgeError("ROLE_FORBIDDEN", "开发报告由系统生成，请提交本轮回执。")
+                    if (rel_after_track.lower() == design_v2.REPORT or
+                            (design_v2.enabled(ctx) and rel_after_track.lower() == design_v2.MD)):
+                        raise BridgeError("ROLE_FORBIDDEN", "设计文档由系统生成，请仅交结构化回执和适用的附属文件。")
+                    if rel_after_track.lower().startswith("01-analysis/"):
+                        raise BridgeError("ROLE_FORBIDDEN", "需求分析报告由系统生成。")
                     if rel_after_track.lower().startswith("context/"):
                         raise BridgeError("ROLE_FORBIDDEN", "交接文件由系统生成，禁止通过产物接口改写。")
                     if (rel_after_track.lower().startswith(".receipts/")
@@ -2052,6 +2104,7 @@ class SpecHubBridgeRuntime:
                     if dest != ws_dir / rel:
                         raise BridgeError("INVALID_ARTIFACT_PATH", "回执路径不可重定向。")
                     receipt_dest = dest
+                    rel_receipt = rel
                     kind = "handoff_json"
                     try:
                         obj = parse_receipt(text_body, **ctx)
@@ -2060,18 +2113,46 @@ class SpecHubBridgeRuntime:
                     if run_token in text_body:
                         raise BridgeError("RECEIPT_SECRET", "请移除回执中的执行凭证并重新提交。")
                     specialists.preflight(self.cfg, self.pack_mgr, ctx, obj, self._receipt_guard, self.store)
-                    if (ctx.get("specialist") or {}).get("preflight") and role == "development" and obj["outcome"] == "succeeded":
+                    if ((ctx.get("specialist") or {}).get("preflight") and obj["outcome"] == "succeeded"
+                            and (role == "development" or design_v2.enabled(ctx) or specialists.review.enabled(ctx) or delivery.enabled(ctx))):
                         text_body = json.dumps(obj, ensure_ascii=False, sort_keys=True)
                         writes[dest] = text_body
                 sha = hashlib.sha256(text_body.encode("utf-8")).hexdigest()
                 if finalize_shas is not None and dest != receipt_dest and finalize_shas.get(rel) != sha:
                     raise BridgeError("TEST_ARTIFACT_CHANGED", "已生成的测试文件发生变化，请重新核验。")
-                manifest_entries.append(f"{rel}:{sha}")
                 entry = {"rel_path": rel, "kind": kind, "sha256": sha, "content_text": text_body}
                 if is_shared_req:
                     shared_uploads.append(entry)
                 else:
                     track_uploads.append(entry)
+
+            if (role == "requirement" and receipt_dest is not None and obj["outcome"] == "succeeded"
+                    and (ctx.get("specialist") or {}).get("requirement_template") == 2):
+                docs = [item for item in shared_uploads if item["rel_path"] == requirements.REQ_PATH]
+                source = docs[0]["content_text"] if len(docs) == 1 else ""
+                errors = requirements.validate_analysis(obj.get("analysis"), source)
+                if obj.get("execution_id") != ctx["execution_id"]:
+                    errors.append(dict(field="execution_id", reason="缺少本轮执行标识"))
+                if errors:
+                    self._receipt_guard.reject(ctx, obj, errors, requirements.source_hash(source))
+                obj["requirement_sha"] = requirements.source_hash(source)
+                body = json.dumps(obj, ensure_ascii=False, sort_keys=True)
+                writes[receipt_dest] = body
+                row = next(item for item in track_uploads if item["rel_path"] == rel_receipt)
+                row.update(content_text=body, sha256=requirements.source_hash(body))
+
+            if delivery.enabled(ctx) and receipt_dest is not None and obj["outcome"] == "succeeded":
+                docs = delivery.documents(obj, ctx["story_key"], track_key, ctx.get("target_branch"), ctx["delivery_title"])
+                for name, text in docs.items():
+                    rel = f"tracks/{track_key}/04-delivery/{ctx['execution_id']}/{name}"
+                    writes[in_workspace(ws_dir, rel)] = text
+
+            if design_v2.enabled(ctx) and receipt_dest is not None and obj["outcome"] == "succeeded":
+                rel = f"tracks/{track_key}/{design_v2.MD}"
+                text = design_v2.markdown(obj)
+                writes[in_workspace(ws_dir, rel)] = text
+                track_uploads.append(dict(rel_path=rel, kind="design_doc", content_text=text,
+                                          sha256=requirements.source_hash(text)))
 
             # Validate the entire batch first. Publish the receipt last and atomically.
             for dest, content in writes.items():
@@ -2094,6 +2175,7 @@ class SpecHubBridgeRuntime:
             if finalize_shas is None and not strict_receipt:
                 publish_receipt()
 
+            manifest_entries = [f"{item['rel_path']}:{item['sha256']}" for item in shared_uploads + track_uploads]
             manifest_sha = hashlib.sha256("\n".join(sorted(manifest_entries)).encode("utf-8")).hexdigest()
             committed_list: list[dict[str, Any]] = []
             sync_status = "synced"
@@ -2156,6 +2238,8 @@ class SpecHubBridgeRuntime:
     ) -> dict[str, Any]:
         def _run() -> tuple[str, str | None, str | None, dict[str, Any]]:
             ctx = self._verify_worker_token(run_token, "review_report_render")
+            if specialists.review.enabled(ctx):
+                raise BridgeError("REVIEW_MANAGED", "V2 仅提交结构化回执，报告由服务端生成。")
             ws_dir = self.store.get_workspace_dir(Path(self.cfg.workspace_root), ctx["story_key"], ctx["track_key"])
             review_dir = ws_dir / "tracks" / ctx["track_key"] / "03-review"
             rendered = render_review_html_report(report_type, report, review_dir)
@@ -2216,9 +2300,10 @@ class SpecHubBridgeRuntime:
             candidate = self._drafts.merge(eid, "plan", plan)
             if isinstance(candidate, dict):
                 candidate = dict(candidate)
-                if ctx.get("case_template") == 2:
-                    candidate["schema_version"] = "2.0"
-                prefix = "FE" if ctx.get("stack_profile", "").endswith("frontend") else "BE"
+                if ctx.get("case_template"):
+                    candidate["schema_version"] = str(ctx["case_template"]) + ".0"
+                from spechub_content.testing import is_frontend
+                prefix = "FE" if is_frontend(ctx) else "BE"
                 if isinstance(candidate.get("cases"), list):
                     candidate["cases"] = [
                         {"id": f"{prefix}-{i:03}", **case} if isinstance(case, dict) else case
@@ -2231,6 +2316,8 @@ class SpecHubBridgeRuntime:
                     selected = normalize_plan(candidate)
                 if ctx.get("test_scope_locked"):
                     body = {"run_token": run_token}
+                    if ctx.get("compact_test_plan"):
+                        body["compact"] = True
                     if selected is not None:
                         body["plan"] = selected
                     scope = self.api.request("POST", "/api/v1/runs/test-plan", json_body=body, is_write=True)
@@ -2248,7 +2335,16 @@ class SpecHubBridgeRuntime:
                 rules=[dict(rule_code="第二步返回的规则编号", case_ids=[selected["cases"][0]["id"]])])
             if scope:
                 res.update(mode=scope["mode"], suite_version=scope["suite_version"])
-                if plan is None:
+                if scope.get("case_template") == 3:
+                    first = selected["cases"][0]
+                    res["result_template"]["case_results"][0]["assertion_results"] = [
+                        dict(id=item["id"], status="MATCH", inferred="本项推演", evidence_ids=[1])
+                        for item in first["expectations"]]
+                    res["review_if_still_failing"] = {
+                        row["id"]: [key for key, attempts in row.get("failures", {}).items() if attempts]
+                        for row in scope.get("history", []) if row["id"] in scope.get("targeted", [])}
+                    res["approved_revisions"] = scope.get("revisions", {})
+                if plan is None or scope["mode"] == "supplement":
                     res.update(plan=selected, locations=scope.get("locations", {}))
                     if scope["mode"] == "retest":
                         res["previous_rule_codes"] = scope.get("rule_refs", {})
@@ -2526,6 +2622,9 @@ class SpecHubBridgeRuntime:
                 track_id=track_id,
             )
             expected_hash = (gate_data.get("payload") or {}).get("api_preview_hash")
+            if "delivery_plan" in (gate_data.get("payload") or {}):
+                if not expected_hash or publish_mode != "published" or delivery.preview_hash(target_group, publish_mode, apis) != expected_hash:
+                    raise BridgeError("SNAPSHOT_MISMATCH", "确认点④未授权同步此接口版本或目标分组。")
             if expected_hash and expected_hash != preview_hash:
                 raise BridgeError("SNAPSHOT_MISMATCH", "传入的 preview_hash 与确认门禁锁定的 api_preview_hash 不匹配！")
 
@@ -2826,12 +2925,12 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     @mcp.tool()
     def git_commit_push(
         gate_id: str,
-        commit_message: str,
+        commit_message: str = "",
         run_token: str | None = None,
         track_id: str | None = None,
         push_remote: bool = True,
     ) -> str:
-        """Verify approved `git_authorize` gate & untampered `code_tree_sha`, commit & push repos, and release local locks."""
+        """确认点④批准后核对快照并逐仓执行。V2 省略 commit_message，使用已授权的逐仓说明。"""
         return _wrap(
             rt.git_commit_push(
                 gate_id=gate_id,
@@ -2846,12 +2945,12 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
     def git_create_mr(
         gate_id: str,
         title: str,
-        description_md: str,
+        description_md: str = "",
         target_base_branch: str = "main",
         run_token: str | None = None,
         track_id: str | None = None,
     ) -> str:
-        """Create or reuse GitHub PR / GitLab MR via pluggable GitHostAdapter and attach links to Track."""
+        """创建或复用 GitHub PR / GitLab MR。V2 省略 description_md，使用已批准的合并请求说明。"""
         return _wrap(
             rt.git_create_mr(
                 gate_id=gate_id,

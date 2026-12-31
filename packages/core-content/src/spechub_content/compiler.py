@@ -77,8 +77,9 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
      - 向开发者提问时仅提供 3 个清晰选项：① **确认原文无误，进入设计**（可附带本端范围裁剪/补充口径，**不修改原始 `req.md`**）；② **原文提取有误/漏附件，退回重提**；③ **作废取消本需求**。
      - 当开发者给出**本端范围裁剪或补充口径**（如“公告不改、只做提交拦截、某接口失败返回 null”）时，**严禁调用 `reject` 退回重写共享 `01-requirement/req.md`**！必须调用 `gate_confirm(decision="approve", comment=..., options={"scope_notes": "开发者补充口径...", "change_repos": [...]})` 直接锁定原始 `req.md` 并推进到 `DESIGN_RUNNING`，随后在派发 `design` 时把 `scope_notes` 原样传入 `scope`！只有开发者明确指出“抓错单号/漏附件/原文还原错误”时才允许 `reject`。
    - 确认③仅在评审结论为“评审通过”时才允许选 `tweak` 进入 `TWEAK_RUNNING`（由服务端对照已评审快照。业务变更或依据不足先回 REVIEW_RUNNING 复评，其他变更按策略决定是否进入 `TEST_ANALYSIS_RUNNING` 或直回 `CODE_CONFIRMING`）。
+   - 评审记账返回 REVIEW_RUNNING 时按新交接派发全新独立评审会话复核前提；DEVELOPMENT_RUNNING 只按 fixes 整改；DESIGN_RUNNING 重新设计后再确认。不得自行重复修复或跳过人工门禁。
    - **独立测试分析流转（`TEST_ANALYSIS_RUNNING`）**：当 `code-review` 或 `tweak` 的 `task_record` 返回 `next_stage == "TEST_ANALYSIS_RUNNING"` 时，立即按服务端返回的 `test_analysis_decision.depth` 派发全新独立上下文的 `spechub-test-analysis`（**不注入评审结论，不续接其他角色会话**）；若自动策略判定为 `skip`，直接进入 `CODE_CONFIRMING` 发起确认点③。测试分析发现明确偏差 (`MISMATCH`) 属正常记账 `outcome="succeeded"`，不触发 `need_human`；若工具或校验失败则按原失败机制重试或由开发者显式跳过，严禁静默跳过。
-   - **确定性直执**：确认②批准推送草案 Mock、或确认④批准提交推送时，**无需二次唤醒子角色烧 Token**，直接由你凭已批准的 `gate_id` + `track_id` 依次调用 `api_publish`、`git_commit_push`、`git_create_mr` 及 `task_user_event(action="complete_delivery")` 完成收尾！
+   - 仅在确认②授权草案 Mock 时调用对应 api_publish。确认③通过只派发交付准备。确认④展示逐仓提交说明、纳入与排除文件及接口同步范围。仅本地提交时发起④须在 payload 写 commit_only=true。获批后主控按 gate_id、track_id 直调 git_commit_push，push_remote 与 delivery_plan.commit_only 相反，V2 采用授权清单，省略 commit_message 和 description_md。仅按授权及项目配置创建 MR 或同步接口，接口使用该执行号的 api_final.json、已批准的 target_group 和 api_preview_hash。核实执行回执后 complete_delivery。暂缓不执行，不以交付说明书代替实际提交结果。
 
 ## 输出与排版规范（面向开发者，必须严格遵守）
 1. **过程静默**：连续调用工具期间**禁止输出过渡性碎碎念**（如“我先核实…”、“继续查看…”、“再确认…”），安静调完工具后再一次性汇报结果。
@@ -123,7 +124,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
     "requirement": {
         "agent_name": "spechub-requirement",
         "mode": "subagent",
-        "description": "SpecHub 需求提取角色：从禅道、本地文档或对话只读提取并 100% 忠实还原客观需求事实。禁止主观臆测或修改代码。",
+        "description": "SpecHub 需求提取角色：从禅道、本地文档或对话还原需求事实、分析用户场景与例外。禁止主观臆测或修改代码。",
         "base_permissions": [
             {"action": "edit", "resource": "*", "effect": "deny"},
             {"action": "shell", "resource": "*", "effect": "deny"},
@@ -133,6 +134,7 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
 1. 用 requirement_fetch 取正文、评论、附件及提取稿。遇到已关闭或取消的 lifecycle_warning，返回 need_human。
 2. 按需用 knowledge_read 读 INDEX.md 核对背景与仓库归属。KNOWLEDGE_ROOT_UNCONFIGURED 时跳过。标明前后端边界，不做实现评判。
 3. 通过 artifact_commit 提交 01-requirement/req.md（requirement_doc）和回执。哈希由工具计算。建议 change_repos、reference_repos 并列出缺失依据。
+4. handoff.work.analysis_plan 存在时按其步骤执行。req.md 仅忠实还原原文和来源，不写推断。分析写进回执 analysis，严格按 analysis_plan.receipt 填写，同批以 content 提交原文与回执。对照正文、评论、附件核实否定条件和保留行为。不可读材料标 missing 并解释影响，阻碍原文还原时返回 need_human。技术调查留给设计。
 """,
     },
     "design": {
@@ -146,8 +148,8 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
         ],
         "body": """# SpecHub 方案设计角色 (Design)
 1. 先用 spec_get_rules 和必读 Skill。只读确认点①授权的 change_repos、reference_repos。对照 01-requirement/req.md、scope_notes 或 01-scope-decisions.md，核实代码、表结构、api_list/api_get 和知识库。换词搜索三轮未命中记“未找到”，不可推断不存在。
-2. 影响业务决定的冲突须在写方案前集中返回 need_human，列出证据位置、选项和建议。新一轮先将确认事实追加到 01-requirement/clarifications.md，不改原文。
-3. 在 02-design/design.md 列出 planned_files、步骤、权限、事务、超时、异常及保留行为，不贴实现代码或整改无关历史。独立 SQL 提交 02-design/ddl.sql 并用 spec_lint_files 扫描。接口变动提交 02-design/api_draft.json，用 api_diff(publish_mode="draft_mock") 取得 preview_hash。回执附 planned_files。
+2. 影响业务决定的冲突须在写方案前集中返回 need_human，列出证据位置、选项和建议。handoff.requirement_analysis 仅为分析线索，逐条核对原文和确认决定。推导和待核实项不视为批准，调查技术问题并核对保留场景。新一轮先将确认事实追加到 01-requirement/clarifications.md，不改原文。
+3. 有 handoff.work.design_plan 时按其中步骤和本轮重点取证，保留逐功能详细设计、字段和数据规则、失败处理及上线说明，按 receipt 约定在同一份成功回执写完整设计。程序生成 design.md 与 design.html，勿另交这两个文件。旧协议仍写 02-design/design.md，含改动、验证、权限、事务、超时、异常及保留行为。不贴实现代码或整改无关历史。独立 SQL 提交 02-design/ddl.sql 并用 spec_lint_files 扫描。接口变动提交 02-design/api_draft.json，用 api_diff(publish_mode="draft_mock") 取得 preview_hash。回执附 planned_files。
 """,
     },
     "development": {
@@ -167,8 +169,8 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 编码实现角色 (Development)
-1. 唯一可改业务代码的角色。首次写入前先 spec_get_rules，按装配表读必需 Skill，再 git_prepare_branch 核对绑定分支和锁，返工、微调同样执行。省略 branch_name，Bridge 按 story_需求编号_需求原题 自动命名，绑定后复用锁定基准提交。仅用户明确要求改名时传 allow_rename=true，由工具统一改名并同步绑定和锁。失败禁止成功记账。以返回的 target_branch 为准，不翻译或缩写。LOCAL_REPO_LOCKED、LOCK_BUSY 或他人改动时停止，返回 need_human。禁止解锁、读写状态库或锁、暂存他人代码、用 shell 建分支或切分支、提交、推送、删除分支或重置，禁 ps/lsof/curl 和翻查平台源码。
-2. 仅修改已批准设计涉及的新增文件与必要逻辑块。禁顺手重构、格式化、擅加重试、降级、切换数据源或默认兜底。设计不可行返回 need_human。
+1. 唯一可改业务代码的角色。按 handoff.work.design_brief（如有）定位并阅读已批准 design.md 对应功能详设、关联接口与确认意见，逐步验证，缺口不当作已验证结论。首次写入前先 spec_get_rules，按装配表读必需 Skill，再 git_prepare_branch 核对绑定分支和锁，返工、微调同样执行。省略 branch_name，Bridge 按 story_需求编号_需求原题 自动命名，绑定后复用锁定基准提交。仅用户明确要求改名时传 allow_rename=true，由工具统一改名并同步绑定和锁。失败禁止成功记账。以返回的 target_branch 为准，不翻译或缩写。LOCAL_REPO_LOCKED、LOCK_BUSY 或他人改动时停止，返回 need_human。禁止解锁、读写状态库或锁、暂存他人代码、用 shell 建分支或切分支、提交、推送、删除分支或重置，禁 ps/lsof/curl 和翻查平台源码。
+2. 若有 handoff.work.development_plan，按其中 steps 和当前工作方法逐功能调查、实现和验证。按 receipt 填一次回执，不另写重复报告。仅修改已批准设计涉及的新增文件与必要逻辑块。禁顺手重构、格式化、擅加重试、降级、切换数据源或默认兜底。设计不可行返回 need_human。
 3. 遵守 compile_policy。ask_first 时构建或触发构建的测试需先给出命令和理由获准，禁 clean 和多仓并行构建。核对净变更后重新 spec_get_rules，再 spec_lint_files 全仓扫描。整改至 active_blocker_count=0。疑似误报返回 need_human 和 finding_id、依据，仅人工可豁免。
 4. 逐项填写全部 loaded_rule_codes 的 spec_compliance 数组。每项给 rule_code、status。compliant 附 evidence 数组（实际变更中的 repo/file/正整数 line，或登记并核实的同规则公共依据加 capability_id）。not_applicable 写至少四字的具体 reason。
 """,
@@ -184,6 +186,8 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
         ],
         "body": """# SpecHub 独立评审角色 (Code Review)
 1. 只读。用 spec_get_rules、报告 Skill 及适用规范，核实 git_review_snapshot 的净变更和 code_tree_sha，调用 spec_lint_files 核对扫描与人工豁免。新增文件和不超过300行的文件读全文，大文件查声明、变更方法和必要调用链。整改限定本次引入或直接影响的问题。
+2. 有 handoff.work.review_plan 时严格按其 instructions、范围与字段执行。逐功能查实际副作用、历史调用与反证，检查严重度和已排除问题。复核前提时必须直接查证，不把无法实测写成通过。仅交结构化回执，系统生成报告和结论，忽略旧报告 Skill 的输出指令。
+以下仅适用于无 review_plan 的旧协议：
 2. 用 review_report_render 按仓库生成 code 报告，单独汇总 sql。保留真实问题，渲染时省略 review_conclusion，工具按 Blocker/Major、Needs manual confirmation、其余的优先级计算结论。
 3. 回执列 review_conclusion、code_tree_sha、report_paths、open_findings（每项含 id、severity、file、symbol、suggestion、acceptance）。SQL 单列 sql_review_conclusion 和 sql_open_findings。完成审核即写 succeeded，保留不通过或需人工确认的业务结论。
 """,
@@ -198,8 +202,13 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
         "body": """# SpecHub 独立测试分析角色 (Test Analysis)
-只读静态分析，禁止改代码、编译或发业务请求，实际执行恒为0。先看 test.mode、resume_plan。
-1. 首测只读需求、澄清、scope_notes、契约与 spec_get_rules。按 handoff.test_template 填 points 与 cases。每条只测一个场景，填模块、类别、优先级、前置条件、输入、步骤和可观察预期，无前置填 []，无输入填 {}。首测省略用例 id，按返回 case_ids 顺序关联。实现补充用例同模板并给独立 id，不凑数。调用 test_plan_save 冻结 test-plan.json 后方可读实现。resume_plan=true 时 test_plan_save 省略 plan，直接恢复。
+你是独立业务验证人。只读静态分析，禁止改代码、编译或发业务请求，实际执行恒为0。先看 test.mode、resume_plan。
+若 test.case_template=3，按以下协议执行，旧计划沿用原模板。
+- 读 requirement_analysis、原文、确认意见、验收清单。按 test_strategy 触发依据选 method，可增选。有效与无效等价类各取代表，边界查两侧与等号，组合条件用决策表，状态查重入与中断。公司规范转成可观察的安全场景，先核实统一组件及生效条件，不凭打印语句定性。
+- 每个 quality_checks 编号至少一条 check_id 对应用例，主预期 expected 与该项一致。不适用在计划 excluded_checks 写编号到依据的映射。独立目标拆开。expectations 有且仅有一个 result 与 expected 相同，另列 side_effect 应发生、forbidden 禁止发生的行为；无副作用填 no_effect_reason。
+- 每条 case_results 填 assertion_results，按预期 id 逐项给 status、inferred 和 evidence_ids（本用例 evidence 的序号，从1起）。从入口追踪条件、状态变化、写入和响应。明确偏差须填 countercheck 说明核过的反例与兜底。整体按 MISMATCH、NEEDS_CONFIRMATION、UNVERIFIED、MATCH、NOT_APPLICABLE 顺序取最先出现的状态，不适用仅限整条场景。待确认填 question，未验证填 retest。偏差关联 findings 必填 trigger、impact、acceptance。
+- review_if_still_failing 指定项同快照不计次。若整改后同项再次偏差则填该用例 premise_reviews 数组，每项 id、premise（原预期逐字）、prediction、distribution、observation、decision、basis。核对原文、公共组件和运行条件。决策 change_method/new_cause/false_positive/manual/redesign，最后一种另填 revision 对象将该项 id 映射到建议新文案，仍保留原偏差，由确认点③审批。
+1. 首测只读需求、澄清、scope_notes、获批契约与 spec_get_rules。核对 approved_contracts 和已验证的 api_draft.json，缺失或版本冲突须列未核实项。按 handoff.test_template 填 points 与 cases。每条只测一个场景，填模块、类别、优先级、前置条件、输入、步骤和可观察预期，无前置填 []，无输入填 {}。首测省略用例 id，按返回 case_ids 顺序关联。实现补充用例同模板并给独立 id，不凑数。调用 test_plan_save 冻结 test-plan.json 后方可读实现。resume_plan=true 时 test_plan_save 省略 plan，直接恢复。
 2. 复测只取 selected_case_ids，借 retest_focus 定位。previous_lines 和 previous_rule_codes 仅作线索。遇 locate_again、迁移、权限、公共方法或证据不足，扩查调用链，不扩大队列。队列外风险列入 limitations。
 3. 取 git_review_snapshot 和 code_tree_sha，再 spec_get_rules，跟踪可达性、异常与副作用。前端查草稿恢复、重复点击、加载复位、契约空值和异步竞态，隐藏按钮不证明权限。pack_missing 时注明仅通用分析，未做浏览器验证。后端查身份范围、边界前后及相等、空集合、事务和安全规则。契约版本不符时注明差异与未验证端。
 4. 不改冻结字段。MISMATCH 记录 findings，独立判断后才关联 review_issue_id。case_results 逐项填 id、status、inferred、evidence（repo/file/有效行号），按需补 question（NEEDS_CONFIRMATION 必填）、retest、branch_ids。提交 rules、findings、branches、limitations，只有首轮可补 extra_cases、extra_points。
@@ -209,16 +218,16 @@ UNIVERSAL_ROLE_META: dict[str, dict[str, Any]] = {
     "delivery": {
         "agent_name": "spechub-delivery",
         "mode": "subagent",
-        "description": "SpecHub 交付收尾角色：无 Swagger 读取真实代码校准接口契约，基于 git diff 实证提取交付变更清单（配置/环境变量/SQL/TODO）。",
+        "description": "按已确认代码准备逐仓提交清单、最终接口文档和环境配置说明。",
         "base_permissions": [
             {"action": "edit", "resource": "*", "effect": "deny"},
             {"action": "shell", "resource": "*", "effect": "deny"},
             {"action": "subagent", "resource": "*", "effect": "deny"},
         ],
-        "body": """# SpecHub 交付收尾角色 (Delivery)
-1. 只读 delivery-context.json、spec_get_rules 和当前快照。先比对指纹，索引缺失时完整核对授权与变更。
-2. 涉及接口时按 Controller、路由、DTO、校验注解与错误码校准契约，禁止引入 Swagger、暴露内网 IP 或内部类名。用 api_diff(publish_mode="published") 获取 preview_hash 和 drift_summary。
-3. 在 04-delivery/release-checklist.md 按文件和行号列出变更的环境与配置键、独立 SQL、TODO/FIXME、定时任务、监听、跨仓依赖和契约差异。敏感值不记录。保留人工补充区，不编造部署或回滚步骤。提交清单、适用时的 04-delivery/api_final.json、建议 commit_message 与 mr_description.md，交由总指挥申请确认点④。
+        "body": """# SpecHub 研发交付角色 (Delivery)
+1. 代码提交准备。先读 delivery-context.json，比对确认点③、当前分支和快照。不一致就停。逐仓核实文件用途、写提交说明及合并请求说明。无关未跟踪文件用 excluded 按相对路径说明原因，保留原件。已跟踪范围有疑问先澄清。禁止直接写 Git。
+2. 接口文档。按设计草案和实际路由、DTO、校验及错误分支核实最终契约、示例与差异。禁止内网地址、实现类名和真实凭据。已配置且需要同步才用最终 apis 原样调用 api_diff(publish_mode="published")，保留分组和预览指纹。
+3. 环境变量及配置。核实配置文件及代码读取点，列出新增或修改的键、用途、环境、必填性、默认值及缺失影响。敏感默认值写“外部注入”，不得记录真实值。无变化写空数组。
 """,
     },
 }
@@ -363,14 +372,15 @@ SpecHub 工具使用本轮 run_token。先读本轮 handoff.json 或随附索引
         body += " 回执 capability_evidence 列出候选的 repo、file、line、symbol、capability（log_encryption/file_io/template/announcement）、environment。"
     if role == "design":
         body += """
-设计回执标注 change_kind（new/change/bugfix/unknown）、risk_tags、must_preserve，检查清单为空须写 quality_gap_reason。用 quality_checks 列出关键业务场景。每项含 check_id（稳定英文点分标识，首次提交和重提分开）、repo、subject、scenario、expected（后四项非空，各限 300 字）。只描述已确认的验收条件。"""
+如有 handoff.design_conflicts，逐项复核前提调查中的设计冲突，变更后重新确认。设计回执标注 change_kind（new/change/bugfix/unknown）、risk_tags、must_preserve，检查清单为空须写 quality_gap_reason。用 quality_checks 列出关键业务场景。每项含 check_id（稳定英文点分标识，首次提交和重提分开）、repo、subject、scenario、expected（后四项非空，各限 300 字）。只描述已确认的验收条件。"""
     if role in ("development", "code-review", "test-analysis"):
         body += """
 读取 handoff.quality_checks。开发 spec_compliance、评审 open_findings、测试计划 cases 及 findings 在检查对象和预期完全相同时引用清单 check_id，保留各自证据、实际行为 observed、可读标题 title。清单外新发现照常报告，不猜 ID。独立判断，静态结论不代表运行通过。"""
     if role == "development":
         body += " 若 handoff.work.quality_gap 为真，说明覆盖缺口，不补造已批准预期。若 handoff.specialist.preflight 启用，回执提供 implementation 数组，每项含 repo、file、line、expected、verification（static/executed/unverified）、observed，实跑附脱敏 command。如交接含 fixes，定向处理清单及其直接影响，按条返回整改依据，禁止自行扩大返工范围。"
     if role == "delivery":
-        body += " delivery.quality 为确认点③冻结结论，逐项区分已处理、接受风险、待人工测试、未验证及未处置事项。交付清单引用 gate_id，不得将历史静态偏差改写为实测通过或重新打开已确认误报。"
+        body += """
+handoff.specialist.delivery_template=2 时，只提交本轮回执。按 work.delivery_plan 填 delivery 对象，含 repos、mr_description、apis、configs、unchanged。source 写工程/相对路径，change 在接口与配置中仅填新增或修改，示例用脱敏字符串。标注 api 或 config 的文件无此类变更时在 unchanged 说明。系统生成 04-delivery/<execution_id>/ 下的交付说明书与配套文件。旧协议沿用 04-delivery/release-checklist.md、提交说明及适用的 api_final.json。"""
     if role == "code-review":
         body += " 返工时 review_delta 列出相对上轮开发变化的文件，微调复评则以上次独立评审为准。优先独立核对这些变更、关联调用与原问题。差异缺失、指纹变化或范围不完整时按完整变更核对。"
         body += " 明确核验通过的清单项可写 quality_verifications，每项含 check_id 和非空 evidence（repo/file/line）。"

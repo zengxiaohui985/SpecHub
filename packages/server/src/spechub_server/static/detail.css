@@ -194,3 +194,23 @@ main:has(#view-detail:not(.hidden)){max-width:none;padding:0;gap:0}
   #view-detail .perm-checks label,#view-detail .task-link,#view-detail select{min-height:40px}
   #view-detail .quality [data-q-pick]{width:18px;height:18px}
 }
+
+.req-review{min-width:0;overflow-wrap:anywhere;font-size:14px;line-height:1.6}
+.req-review p,.req-review h3{margin:0 0 6px}
+.req-review .req-count,.req-issue small{display:block;color:var(--sub);font-size:13px}
+.req-review h4{margin:14px 0 4px}
+.req-review ul{margin:0;padding-left:20px}
+.req-issue{display:grid;grid-template-columns:5em minmax(0,1fr);padding:9px 0;border-top:1px solid var(--bd)}
+.req-issue strong{font-size:13px}
+.req-reading{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}
+.req-reading details{display:contents}
+.req-reading summary{list-style:none;cursor:pointer}
+.req-reading summary::-webkit-details-marker{display:none}
+.req-reading summary::after{content:"＋";margin-left:5px}
+.req-reading details[open] summary::after{content:"−"}
+.req-reading details[open] summary{border-color:var(--pri);color:var(--pri)}
+.req-reading .btn{white-space:normal;max-width:100%;overflow-wrap:anywhere}
+.req-notes{flex:1 0 100%;min-width:0;background:var(--content);padding:12px;border:1px solid var(--bd);border-radius:10px}
+.req-notes .gate-comment{white-space:pre-wrap;overflow-wrap:anywhere}
+.req-notes .task-muted{margin:0;font-size:13px}
+.req-back{align-self:flex-start}

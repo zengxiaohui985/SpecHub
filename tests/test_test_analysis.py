@@ -539,7 +539,7 @@ def test_test_analysis_full_e2e_on_pg17(
     ver = init_res["data"]["version"]
 
     # Requirement
-    d_req = rt.task_dispatch(track_id=tid, role="requirement", expected_version=ver)["data"]
+    d_req = legacy_dispatch(rt, track_id=tid, role="requirement", expected_version=ver)["data"]
     ver = d_req["track_version"]
     rt.artifact_commit(
         run_token=d_req["run_token"],
@@ -903,7 +903,7 @@ def _advance_to_test_analysis(
     tid = init_res["data"]["track_id"]
     ver = init_res["data"]["version"]
 
-    d_req = rt.task_dispatch(track_id=tid, role="requirement", expected_version=ver)["data"]
+    d_req = legacy_dispatch(rt, track_id=tid, role="requirement", expected_version=ver)["data"]
     ver = d_req["track_version"]
     rt.artifact_commit(
         run_token=d_req["run_token"],

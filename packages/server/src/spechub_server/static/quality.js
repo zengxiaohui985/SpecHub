@@ -1,5 +1,5 @@
 // Loaded inside the existing console script. Details stay off the board polling path.
-const qActions = {fix:"退回整改",manual:"转人工验证",covered:"公共能力已覆盖",valid:"符合业务要求",
+const qActions = {revise:"批准修订并复测",fix:"退回整改",manual:"转人工验证",covered:"公共能力已覆盖",valid:"符合业务要求",
   false_positive:"误报",accepted:"接受风险",resolved:"已核实整改",defer:"暂不处理"};
 const qRoles = {development:"开发自检","code-review":"代码评审","test-analysis":"测试分析"};
 const qKinds = {deviation:"静态偏差",question:"待确认",risk:"风险",suggestion:"建议",unverified:"未验证"};
@@ -21,8 +21,8 @@ function qSource(src){
     ${src.evidence.map(e=>`<div class="mono q-muted">${esc([e.repo,e.file].filter(Boolean).join("/"))} ${esc(e.line)} ${esc(e.symbol)} · ${e.status==="located"?"已定位":e.status==="reported"?"报告引用":"位置待核实"}</div>`).join("")}
     <small class="q-muted">${esc(src.execution_id)}</small></div>`;
 }
-function qOptions(history){
-  return '<option value="">保持原状</option>'+Object.entries(qActions).filter(([k])=>!history||k!=="fix")
+function qOptions(history,revisions){
+  return '<option value="">保持原状</option>'+Object.entries(qActions).filter(([k])=>(!history||k!=="fix")&&(k!=="revise"||(!history&&revisions)))
     .map(([k,v])=>`<option value="${k}">${v}</option>`).join("");
 }
 function qItem(i,decision,editable,noChange,expanded){
@@ -36,7 +36,9 @@ function qItem(i,decision,editable,noChange,expanded){
       <b>${esc(i.title)}</b> <span class="q-muted">${esc(roles)}${i.evidence_gap?" · 证据待核实":""}</span></summary>
       ${i.check?`<p>${esc(i.check.repo)} · ${esc(i.check.subject)} · ${esc(i.check.scenario)}</p>`:""}
       ${i.sources.map(qSource).join("")}</details>
-      ${editable?`<select data-q-action aria-label="处理方式">${qOptions(i.historical)}</select>`:""}</div>
+      ${editable?`<select data-q-action aria-label="处理方式">${qOptions(i.historical,i.revisions)}</select>`:""}</div>
+    ${Object.entries(i.revisions||{}).map(([cid,changes])=>Object.entries(changes).map(([aid,v])=>
+      `<p>预期修订 · ${esc(cid)}/${esc(aid)}　${esc(v.before)} → ${esc(v.after)}<br>依据　${esc(v.basis)}${v.former_check_id?`<br>新预期不再作为原验收项 ${esc(v.former_check_id)} 的覆盖依据`:""}</p>`).join("")).join("")}
     ${previous?`<div class="q-muted">${decision?"已记录":"上轮"} · ${esc(qActions[previous.action])} · ${esc(previous.reason)}（${esc(previous.actor)}）</div>`:""}
     ${editable?`<div data-q-extra hidden><input type="text" data-q-reason maxlength="1500" aria-label="本项处理依据" placeholder="填写本项依据，留空沿用统一确认意见">
       ${warning?'<label data-q-repeat hidden><input type="checkbox" data-q-retry> 代码或证据未变，或已两轮整改。我已复核，确认再次派发</label>':""}</div>`:""}
@@ -78,6 +80,11 @@ async function mountQuality(box,t,gid,editable){
         <span>${title}<b>${esc(result)}</b>${esc(info)}</span>${detailIcon("right")}</button>`).join("")}
     </div>
     ${total?`<div class="q-muted">累计静态结论　符合 ${counts.MATCH||0}　原始偏差 ${counts.MISMATCH||0}　待复测 ${q.retest}　待确认 ${counts.NEEDS_CONFIRMATION||0}　未验证 ${counts.UNVERIFIED||0}　不适用 ${counts.NOT_APPLICABLE||0}</div>`:""}
+    ${d.test_followup?.manual_verifications.length||d.test_followup?.premise_reviews.length||Object.keys(d.test_followup?.excluded_checks||{}).length?
+      `<details><summary>本轮独立测试 · 待人工核查与排除依据</summary>
+      ${d.test_followup.manual_verifications.map(([c,a])=>`<div>${esc(c)} / ${esc(a)}　需确认或运行验证</div>`).join("")}
+      ${d.test_followup.premise_reviews.map(([c,a,v])=>`<div>${esc(c)} / ${esc(a)}　前提复核 · ${esc(v)}</div>`).join("")}
+      ${Object.entries(d.test_followup.excluded_checks).map(([k,v])=>`<div>${esc(k)}　不适用 · ${esc(v)}</div>`).join("")}</details>`:""}
     ${d.manual_verification?`<details><summary>微调后需人工验证 · ${d.manual_verification.scope==="full"?"完整需求差异":d.manual_verification.files.length+" 个变更文件"}</summary>
       <div class="q-muted">请验证本轮变更和关联流程。历史静态结论仅适用于当时的代码版本。</div>
       ${d.manual_verification.files.map(f=>`<div>${esc(f)}</div>`).join("")}</details>`:""}
@@ -138,13 +145,15 @@ async function mountQuality(box,t,gid,editable){
     const shares=picked.filter(row=>row.knowledge).length;
     const tools=box.querySelector("[data-q-tools]");
     if(tools)tools.hidden=!box.querySelector("[data-q-pick]:checked");
+    const revisions=picked.filter(i=>i.action==="revise").length;
     const fixes=picked.filter(i=>i.action==="fix").length;
     const form=box.closest(".task-columns")?.querySelector("[data-gate-form]");
     if(!form)return;
     const count=form.querySelector("[data-q-count]");
     count.hidden=!picked.length;
     count.textContent=`已处理 ${picked.length} 项 · 退回整改 ${fixes} 项${shares?" · 将共享 "+shares+" 条依据":""}，随确认提交`;
-    form.dispatchEvent(new CustomEvent("quality-change",{detail:{fixes}}));
+    if(revisions)count.textContent="仅批准所选预期修订并退回复测，不派发开发。请单独提交。";
+    form.dispatchEvent(new CustomEvent("quality-change",{detail:{fixes,revisions}}));
   }
   box.oninput=update;
   const apply=box.querySelector("[data-q-apply]");

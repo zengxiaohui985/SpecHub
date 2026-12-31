@@ -92,9 +92,14 @@ from spechub_server.services.board_progress import board_progress
 from spechub_server.services.receipt_status import receipt_states
 from spechub_server.services.stage_results import stage_result
 from spechub_server.services.test_round import latest_schedule, round_status
-from spechub_server.services.case_queue import select_round, ensure_pending, empty_queue
+from spechub_server.services import delivery_receipt
+from spechub_server.services.case_queue import (
+    select_round, ensure_pending, empty_queue, combine_supplement, bind_checks, plan_response,
+)
 from spechub_server.services.handoff import build_handoff
-from spechub_server.services import specialists
+from spechub_content import delivery, design as design_v2, development
+from spechub_server.services import specialists, requirement_analysis, design_review, review_cycle
+from spechub_content import review as review_v2
 from spechub_server.services import quality_issue, project_capabilities
 from spechub_server.models import ProjectCapability, QualityReport
 from spechub_content.quality import design_checks, validate_items
@@ -1322,12 +1327,22 @@ async def _load_and_verify_test_artifacts(
                 if item.get("check_id") and any(by_id[k].get("check_id") not in (None, item["check_id"]) for k in links):
                     raise ValueError("发现跨越不同的检查项，请拆分或省略 check_id")
             suite = merge_round(frozen, plan_obj, result_obj)
+            if frozen.get("case_template") == 3:
+                from spechub_content.testing import summary
+                derived = summary(result_obj["cases"])
+                derived.update(schema_version="3.0", test_strategy=frozen["test_strategy"], branch=frozen["branch"],
+                               excluded_checks=plan_obj.get("excluded_checks", {}),
+                               revisions=frozen.get("revisions", {}),
+                               history=[r for r in frozen.get("history", []) if r["id"] in by_id])
+                if any(result_obj.get(k) != v for k, v in derived.items()):
+                    raise ValueError("用例索引、历史或策略与冻结数据不符")
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise DomainError("TEST_SUITE_CONFLICT", f"用例集校验失败，{exc}", status_code=409) from exc
         if (result_obj.get("progress") != suite["progress"] or result_obj.get("ledger") != suite["rows"]):
             raise DomainError("TEST_SUITE_CONFLICT", "用例版本或累计记录与服务端重算不符。", status_code=409)
         # Keep omitted failures available if a human later withdraws a disposition.
         quality_issue.restore_deferred(suite, (run.input_scope or {}).get("_deferred_cases"))
+        bind_checks(suite, frozen, result_obj["cases"])
         run.input_scope = {**run.input_scope, "_suite": suite}
 
     return {
@@ -1663,6 +1678,9 @@ async def _serialize_track_inspection(db: AsyncSession, story: Story, track: Tra
             "target_branch": track.target_branch,
             "git_bases": track.git_bases,
             "git_protocol": 1,
+            "development_template": 2, "review_template": 2, "case_template": 3, "delivery_template": 2,
+            "design_template": 2,
+            "requirement_template": 2,
             "design_snapshot_sha": track.design_snapshot_sha,
             "code_tree_sha": track.code_tree_sha,
             "synced_contract_version": track.synced_contract_version,
@@ -2117,7 +2135,7 @@ async def dispatch_role(
     if isinstance(req.scope, dict) and "_lint_required" in req.scope:
         init_detail = {"_lint_required": bool(req.scope.get("_lint_required"))}
 
-    reserved = {"_capability_candidates", "_rule_selection", "_deferred_cases", "_file_index", "_layout_index", "_tweak_review", "_probes", "_suite", "_handoff", "_test", "mode", "suite_version", "selected_case_ids", "resume_plan"}
+    reserved = {"_review_state", "_capability_candidates", "_rule_selection", "_deferred_cases", "_file_index", "_layout_index", "_tweak_review", "_probes", "_suite", "_handoff", "_test", "mode", "suite_version", "selected_case_ids", "resume_plan"}
     effective_scope = {k: v for k, v in (req.scope or {}).items() if k not in reserved}
     handoff = await build_handoff(db, story, track, req.role, exec_id)
     if req.role in ("development", "code-review", "test-analysis"):
@@ -2129,14 +2147,25 @@ async def dispatch_role(
         handoff["capabilities"] = await project_capabilities.applicable(db, story, track)
     effective_scope["_handoff"] = handoff
     if req.role == "test-analysis":
-        task = await select_round(db, story, track, exec_id)
+        task = await select_round(db, story, track, exec_id, handoff["quality_checks"])
         ensure_pending(task)
-        if task.get("plan") is None and req.specialist and req.specialist.case_template == 2:
-            task["case_template"] = 2
+        if task["mode"] == "supplement" and (not req.specialist or req.specialist.case_template != 3):
+            raise DomainError("TEST_UPGRADE_REQUIRED", "设计变更补测需要支持逐项预期的测试客户端。", status_code=409)
+        if task.get("plan") is None and req.specialist and req.specialist.case_template:
+            task.setdefault("case_template", req.specialist.case_template)
+        if task.get("case_template") == 3:
+            from spechub_content.testing import strategy
+            task.setdefault("test_strategy", strategy(handoff))
+            task["branch"] = track.target_branch
+            handoff["test_strategy"] = task["test_strategy"]
         effective_scope["_deferred_cases"] = task.pop("_deferred_cases", None)
         effective_scope["_test"] = task
         selection = {k: task[k] for k in ("mode", "suite_version", "selected_case_ids")}
         selection["resume_plan"] = bool(task["plan"])
+        if task.get("design_delta"):
+            selection["design_delta"] = task["design_delta"]
+        if task.get("case_template") == 3:
+            selection["case_template"] = 3
         effective_scope.update(selection)
         handoff["test"] = selection
         latest_dec_ev = await latest_schedule(db, track.id)
@@ -2192,7 +2221,12 @@ async def dispatch_role(
         track_id=track.id,
         event_type="track_dispatched",
         actor=user.username,
-        payload={"run_id": str(run.id), "role": req.role, "execution_id": exec_id, "engine": req.engine},
+        payload={"run_id": str(run.id), "role": req.role, "execution_id": exec_id, "engine": req.engine,
+                 "method": handoff.get("work", {}).get("method"),
+                 "handoff_bytes": len(json.dumps(handoff, ensure_ascii=False, separators=(",", ":")).encode()),
+                 **({"test_mode": task["mode"], "selection_count": len(task["selected_case_ids"]),
+                     "history_count": len(task.get("history", [])),
+                     "schedule_reason": effective_scope["decision_reason"]} if req.role == "test-analysis" else {})},
     )
     try:
         await db.commit()
@@ -2207,7 +2241,7 @@ async def dispatch_role(
             "execution_id": exec_id,
             "run_token": raw_token,
             "spec_bundle_id": bundle_id,
-            "scope": {k: v for k, v in effective_scope.items() if k not in ("_handoff", "_test")},
+            "scope": {k: v for k, v in effective_scope.items() if k not in ("_handoff", "_test", "_deferred_cases")},
             "handoff": handoff,
             "session_policy": "new",
             "resume_engine_session_id": None,
@@ -2246,6 +2280,7 @@ async def verify_run_token(
             "track_id": str(track.id),
             "track_key": track.track_key,
             "stack_profile": track.stack_profile,
+            "track_type": track.track_type,
             "current_stage": track.current_stage,
             "role": run.role,
             "execution_id": run.execution_id,
@@ -2255,6 +2290,7 @@ async def verify_run_token(
             "spec_acknowledged": run.spec_ack_at is not None,
             "case_template": ((run.input_scope or {}).get("_test") or {}).get("case_template"),
             "test_scope_locked": "_test" in (run.input_scope or {}),
+            "compact_test_plan": True,
             "allowed_check_ids": sorted(((run.input_scope or {}).get("_handoff") or {}).get("quality_checks") or {})
                 if run.role == "test-analysis" else [],
             "dispatch_base_ref": (run.input_scope or {}).get("base_ref") if run.role == "development" else None,
@@ -2272,6 +2308,7 @@ async def verify_run_token(
 
 
 class TestPlanRequest(VerifyTokenReq):
+    compact: bool = False
     plan: dict[str, Any] | None = None
 
 
@@ -2285,14 +2322,24 @@ async def lock_test_plan(req: TestPlanRequest, _: User = Depends(get_current_use
     if not scope:
         raise DomainError("TEST_SCOPE_REQUIRED", "缺少本轮测试范围。", status_code=409)
     if req.plan is not None:
-        if scope["plan"] is not None and _canonical_sha256(scope["plan"]) != _canonical_sha256(req.plan):
+        if (scope["plan"] is not None and _canonical_sha256(scope["plan"]) != _canonical_sha256(req.plan)
+                and scope.get("_supplement_sha") != _canonical_sha256(req.plan)):
             raise DomainError("TEST_PLAN_CONFLICT", "禁止覆盖已锁定计划。", status_code=409)
         if scope["plan"] is None:
             try:
-                if scope.get("case_template") == 2:
-                    if req.plan.get("schema_version") != "2.0":
+                if scope.get("case_template"):
+                    if req.plan.get("schema_version") != str(scope["case_template"]) + ".0":
                         raise ValueError("请使用本轮派发的用例模板")
                     validate_template(req.plan)
+                    if scope["case_template"] == 3:
+                        from spechub_content.testing import check_plan
+                        if scope["mode"] == "supplement":
+                            scope["_supplement_sha"] = _canonical_sha256(req.plan)
+                            req.plan = combine_supplement(scope, req.plan)
+                            scope["selected_case_ids"] = [c["id"] for c in req.plan["cases"]]
+                            scope.pop("retained_plan")
+                        else:
+                            check_plan(req.plan, run.input_scope["_handoff"].get("quality_checks", {}))
                 index_cases(req.plan.get("cases"))
                 validate_items(req.plan["cases"], ((run.input_scope or {}).get("_handoff") or {}).get("quality_checks", {}))
                 index_cases(req.plan.get("points"))
@@ -2300,8 +2347,10 @@ async def lock_test_plan(req: TestPlanRequest, _: User = Depends(get_current_use
                 raise DomainError("INVALID_TEST_PLAN", str(exc)) from exc
             scope["plan"] = req.plan
             run.input_scope = {**run.input_scope, "_test": scope}
+            if scope["mode"] == "supplement":
+                run.input_scope["selected_case_ids"] = scope["selected_case_ids"]
             await db.commit()
-    return {"ok": True, "data": scope}
+    return {"ok": True, "data": plan_response(scope, req.compact)}
 
 
 @router.post("/runs/{run_id}/spec-ack")
@@ -2611,7 +2660,7 @@ async def record_run(
     _check_cas(track, req.expected_version)
 
     handoff = (run.input_scope or {}).get("_handoff")
-    if handoff and req.outcome == "succeeded" and run.role in ("development", "code-review", "test-analysis"):
+    if handoff and req.outcome == "succeeded" and (run.role in ("development", "code-review", "test-analysis") or delivery.enabled(handoff)):
         if (handoff["req_snapshot_sha"] != story.req_snapshot_sha or handoff["design_snapshot_sha"] != track.design_snapshot_sha
                 or handoff["contract_version"] != story.api_contract_version):
             raise DomainError("HANDOFF_STALE", "交接后需求、设计或契约已变化，请重新核对。", status_code=409)
@@ -2624,7 +2673,17 @@ async def record_run(
             if last_gp and last_gp.status != "ok":
                 raise DomainError("BRANCH_PREPARE_FAILED", "本轮最后一次分支准备失败，须先成功重试。", status_code=409)
         _check_git_evidence(track, dict(req.result_json or {}, repo_branches=req.repo_branches))
-    await specialists.check_record(db, track, run, req, handoff)
+    exempted_rules = await specialists.check_record(db, track, run, req, handoff)
+    if req.outcome == "succeeded" and delivery.enabled(handoff):
+        docs = delivery.documents(req.result_json, story.story_key, track.track_key, track.target_branch, handoff["delivery"]["title"])
+        for name, text in docs.items():
+            path = f"tracks/{track.track_key}/04-delivery/{run.execution_id}/{name}"
+            db.add(Artifact(story_id=story.id, track_id=track.id, kind="delivery_doc", rel_path=path, version=1,
+                            sha256=hashlib.sha256(text.encode()).hexdigest(), content_text=text, uploaded_by=user.id))
+    if req.outcome == "succeeded" and design_v2.enabled(handoff):
+        await design_review.publish(db, story, track, run, req.result_json, user.id)
+    if req.outcome == "succeeded" and requirement_analysis.enabled(handoff):
+        await requirement_analysis.publish(db, story, track, run, req.result_json, user.id)
 
     # Record authoritative finish time first so single-run duration uses server wall-clock
     now_ts = utcnow()
@@ -2912,6 +2971,11 @@ async def record_run(
     dev_warnings: list[str] = []
     test_decision_dict: dict[str, Any] | None = None
     test_decision_depth: str | None = None
+    review_next = None
+    if review_v2.enabled(handoff):
+        review_next = review_cycle.publish(db, story, track, run, req, handoff, user.id)
+        if review_next == "DEVELOPMENT_RUNNING":
+            track.rework_count += 1
     require_review = False
     if prev_stage == "TWEAK_RUNNING" and run.role == "development":
         mode, files = await quality_issue.tweak_scope(db, track, req)
@@ -2919,7 +2983,7 @@ async def record_run(
         run.input_scope = {**run.input_scope, "_tweak_review": {"mode": mode, "files": files}}
         if require_review:
             dev_warnings.append("微调含业务变更或缺少可核对的旧快照，须先独立复评。")
-    if not require_review and (prev_stage, run.role) in (("REVIEW_RUNNING", "code-review"), ("TWEAK_RUNNING", "development")):
+    if not review_next and not require_review and (prev_stage, run.role) in (("REVIEW_RUNNING", "code-review"), ("TWEAK_RUNNING", "development")):
         t_ov, t_ov_reason, p_pol = await _load_test_policy_context(db, story, track)
         decision = resolve_test_analysis_decision(
             track_override=t_ov,
@@ -2934,6 +2998,8 @@ async def record_run(
         test_decision_dict = decision.to_dict()
         if test_decision_depth in ("full", "light"):
             selection = await select_round(db, story, track, "")
+            if selection.get("design_delta"):
+                test_decision_dict["design_delta"] = selection["design_delta"]
             if empty_queue(selection):
                 test_decision_depth = "skip"
                 test_decision_dict.update(depth="skip", skip_code="no_mismatch", reason="本轮无待复测项，历史未决项交人工测试")
@@ -2959,14 +3025,19 @@ async def record_run(
         "succeeded",
         test_analysis_decision=test_decision_depth,
         require_review=require_review,
+        review_next=review_next,
     )
     if not require_review and next_stage == "REVIEW_RUNNING" and (handoff or {}).get("fixes"):
         prior = await quality_issue.previous(db, story, track)
         current_fp = _code_tree_fp(req.result_json.get("code_tree_sha"))
-        if prior and current_fp and prior.snapshot["code"] == digest(current_fp):
+        fixes = (req.result_json.get("development") or {}).get("fixes", []) if development.enabled(handoff) else []
+        if prior and current_fp and prior.snapshot["code"] == digest(current_fp) and not any(
+                f.get("counterevidence") for f in fixes):
             # Never infer a pass. Return to the same human gate with the original evidence.
             next_stage = "CODE_CONFIRMING"
             dev_warnings.append("定向返工后代码指纹未改变，未重复派发评审或测试，请核对整改依据。")
+    if development.enabled(handoff):
+        specialists.publish_development(db, story, track, run, req, handoff, existing_detail, user.id, exempted_rules)
     run.status = "succeeded"
     track.current_stage = next_stage
     track.consecutive_fail_count = 0
@@ -3278,10 +3349,14 @@ async def handle_user_event(
                 status_code=409,
             )
         change_repos = [str(r).strip() for r in (track.change_repos or []) if str(r).strip()]
-        receipt = req.payload.get("execution_receipt")
-        if not isinstance(receipt, dict):
-            receipt = (latest_g4.payload or {}).get("_delivery_receipt") if isinstance(latest_g4.payload, dict) else None
-        if change_repos:
+        v2_delivery = "delivery_plan" in (latest_g4.payload or {})
+        if v2_delivery:
+            receipt = delivery_receipt.completion(track, latest_g4, req.payload)
+        else:
+            receipt = req.payload.get("execution_receipt")
+            if not isinstance(receipt, dict):
+                receipt = (latest_g4.payload or {}).get("_delivery_receipt")
+        if change_repos and not v2_delivery:
             if not isinstance(receipt, dict) or not isinstance(receipt.get("repos"), list):
                 raise DomainError(
                     "DELIVERY_RECEIPT_MISSING",
@@ -3334,7 +3409,8 @@ async def handle_user_event(
             track_id=track.id,
             event_type="track_completed",
             actor=user.username,
-            payload={**req.payload, "gate_id": str(latest_g4.id)},
+            payload=({"gate_id": str(latest_g4.id), "binding": receipt["binding"], "source": receipt["source"]}
+                     if v2_delivery else {**req.payload, "gate_id": str(latest_g4.id)}),
         )
         await db.commit()
         return {"ok": True, "data": {"current_stage": "COMPLETED", "status": "completed", "version": track.version}}
@@ -3457,6 +3533,18 @@ async def request_gate(
     check_can_request_gate(track.current_stage, req.gate_type)
 
     enriched_payload = dict(req.payload or {})
+    enriched_payload.pop("delivery_plan", None)
+    enriched_payload.pop("_delivery_receipt", None)
+    enriched_payload.pop("design_review", None)
+    if req.gate_type == "confirm_design":
+        review = await design_review.preview(db, story, track)
+        if review:
+            enriched_payload["design_review"] = review
+    enriched_payload.pop("requirement_review", None)
+    if req.gate_type == "confirm_design_scope":
+        review = await requirement_analysis.preview(db, track)
+        if review:
+            enriched_payload["requirement_review"] = review
     for name in ("confirmed_options", "scope_gaps", "is_review_stale", "reviewed_diff_sha256",
                  "test_analysis_summary", "quality_report", "quality_summary"):
         enriched_payload.pop(name, None)
@@ -3465,6 +3553,29 @@ async def request_gate(
         _check_git_evidence(track, enriched_payload, authorize=req.gate_type == "git_authorize")
         if req.gate_type == "confirm_code" and track.git_bases and enriched_payload["code_tree_sha"] != track.code_tree_sha:
             raise DomainError("CODE_TREE_MISMATCH", "工作区已偏离开发记账快照，请先核实变更并恢复或重新评审。", status_code=409)
+
+    if req.gate_type == "git_authorize":
+        last = await db.scalar(select(Run).where(Run.track_id == track.id, Run.role == "delivery")
+                               .order_by(Run.started_at.desc()).limit(1))
+        handoff = (last.input_scope or {}).get("_handoff") if last else None
+        if delivery.enabled(handoff):
+            code_gate = await db.scalar(select(Gate).where(Gate.track_id == track.id, Gate.gate_type == "confirm_code")
+                                        .order_by(Gate.created_at.desc()).limit(1))
+            out = last.output_json or {}
+            if (last.status != "succeeded" or out.get("outcome") != "succeeded" or not code_gate
+                    or code_gate.decision != "approve" or str(code_gate.id) != handoff["delivery"]["approved_gate_id"]
+                    or out.get("code_tree_sha") != track.code_tree_sha or track.code_tree_sha != enriched_payload["code_tree_sha"]
+                    or handoff["workspace"]["branch"] != track.target_branch):
+                raise DomainError("DELIVERY_STALE", "交付材料与当前批准范围不一致，请重新核实。", status_code=409)
+            plan = delivery.authorization(out)
+            local = enriched_payload.pop("commit_only", False)
+            if type(local) is not bool:
+                raise DomainError("INVALID_ARGUMENTS", "commit_only 必须为布尔值。")
+            plan["commit_only"] = local
+            for key in ("commit_message", "commit_messages", "mr_description", "choices", "changed_files"):
+                enriched_payload.pop(key, None)
+            enriched_payload.update(delivery_plan=plan, repos=list(plan["repos"]), api_preview_hash=plan["api_preview_hash"],
+                                    target_branch=track.target_branch)
 
     # Expire any prior pending gate on this track
     expired_gids: list[str] = []
@@ -3547,7 +3658,7 @@ async def request_gate(
             status="pending",
             summary=req.summary,
             payload=enriched_payload,
-            payload_sha256=req.payload_sha256,
+            payload_sha256=_canonical_sha256(enriched_payload) if "delivery_plan" in enriched_payload else req.payload_sha256,
         )
         track.version += 1
         db.add(gate)
@@ -3561,7 +3672,7 @@ async def request_gate(
             track_id=track.id,
             event_type="gate_requested",
             actor=user.username,
-            payload={"gate_id": str(gate.id), "gate_type": req.gate_type, "payload_sha256": req.payload_sha256},
+            payload={"gate_id": str(gate.id), "gate_type": req.gate_type, "payload_sha256": gate.payload_sha256},
         )
         await db.commit()
     except IntegrityError:
@@ -3578,9 +3689,12 @@ async def request_gate(
         "gate_id": str(gate.id),
         "gate_type": gate.gate_type,
         "choices": menu,
+        "payload_sha256": gate.payload_sha256,
         "status": "pending",
         "track_version": track.version,
     }
+    if "delivery_plan" in enriched_payload:
+        res_data["delivery_plan"] = enriched_payload["delivery_plan"]
     if warnings:
         res_data["warnings"] = warnings
     return {"ok": True, "data": res_data}
@@ -3742,13 +3856,17 @@ async def confirm_gate(
     review_passed = (
         await _compute_confirm_code_tweak_allowed(db, track.id) if gate.gate_type == "confirm_code" else False
     )
+    revise_cases = isinstance(opts.get("quality"), list) and any(
+        isinstance(row, dict) and row.get("action") == "revise" for row in opts["quality"])
+    if revise_cases:
+        _require_knowledge_web(request, "用例修订须由网页端人工确认")
     transition = resolve_gate_decision(
         gate.gate_type,
         track.current_stage,
         req.decision,
         story_req_already_confirmed=(story.req_status == "confirmed"),
         unlock_shared_req=unlock_shared_req,
-        review_passed=review_passed,
+        review_passed=review_passed, revise_cases=revise_cases,
     )
 
     warnings: list[str] = []
@@ -3773,6 +3891,7 @@ async def confirm_gate(
 
     # Apply locked metadata (NEVER let `options.change_repos` override frozen `gate.payload.change_repos`!)
     if gate.gate_type == "confirm_design_scope" and req.decision == "approve":
+        await requirement_analysis.ensure_current(db, track, gate.payload.get("requirement_review"))
         frozen_repos = _normalize_repo_list(gate.payload.get("change_repos") or [])
         if "change_repos" in opts and opts.get("change_repos") is not None:
             opt_repos = _normalize_repo_list(opts.get("change_repos"))
@@ -3827,6 +3946,8 @@ async def confirm_gate(
             )
 
     if transition.lock_design_sha:
+        if gate.payload.get("design_review") != await design_review.preview(db, story, track):
+            raise design_review.stale()
         track.design_snapshot_sha = gate.payload_sha256
         ref_repos_opt = opts.get("reference_repos") if isinstance(opts.get("reference_repos"), list) else None
         ref_repos_pl = gate.payload.get("reference_repos") if isinstance(gate.payload.get("reference_repos"), list) else None
@@ -3920,6 +4041,19 @@ async def record_delivery_receipt(
         "mr_links": req.mr_links or [],
         "recorded_at": utcnow().isoformat(),
     }
+    if "delivery_plan" in (gate.payload or {}):
+        latest = await db.scalar(select(Gate.id).where(
+            Gate.track_id == track.id, Gate.gate_type == "git_authorize"
+        ).order_by(Gate.created_at.desc()).limit(1))
+        if latest != gate.id or track.current_stage != "COMMIT_CONFIRMING" or track.status != "active":
+            raise DomainError("DELIVERY_STALE", "提交授权已失效。", status_code=409)
+        receipt.update(binding=req.binding, source=req.source)
+        delivery_receipt.verify(track, gate, receipt)
+        saved = gate.payload.get("_delivery_receipt")
+        if saved:
+            if any(saved.get(k) != receipt[k] for k in ("binding", "source", "repos", "commit_only", "mr_links")):
+                raise DomainError("DELIVERY_STALE", "本轮已登记不同的执行结果，不能覆盖。", status_code=409)
+            return {"ok": True, "data": {"gate_id": str(gate.id), "recorded_repos": len(req.repos)}}
     gate.payload = {**(gate.payload or {}), "_delivery_receipt": receipt}
     await db.commit()
     return {"ok": True, "data": {"gate_id": str(gate.id), "recorded_repos": len(req.repos)}}
@@ -3962,7 +4096,7 @@ async def reopen_commit_gate(
         )
     last_def = latest_g4
 
-    new_payload = {k: v for k, v in (last_def.payload or {}).items() if k != "confirmed_options"}
+    new_payload = {k: v for k, v in (last_def.payload or {}).items() if k not in ("confirmed_options", "_delivery_receipt")}
     _require_complete_code_tree_sha(track.change_repos or [], new_payload)
     new_gate = Gate(
         story_id=track.story_id,
@@ -4169,6 +4303,16 @@ async def upload_artifacts(
             if not norm_rel.startswith(expected_prefix):
                 raise DomainError("INVALID_ARTIFACT_PATH", f"Track 产物路径必须位于 {expected_prefix} 下。", status_code=400)
             sub_rel = norm_rel[len(expected_prefix) :]
+            if sub_rel.lower().startswith("04-delivery/exec_"):
+                raise DomainError("ROLE_FORBIDDEN", "分轮交付材料由系统生成。", status_code=403)
+            if sub_rel.lower().startswith("03-review/") and sub_rel.lower().endswith(("/review.html", "/sql-review.html")):
+                raise DomainError("ROLE_FORBIDDEN", "V2 评审报告由系统生成。", status_code=403)
+            if sub_rel.lower().startswith(development.DIRECTORY) and sub_rel.lower().endswith("/" + development.REPORT):
+                raise DomainError("ROLE_FORBIDDEN", "开发实施与自检记录由系统生成。", status_code=403)
+            if sub_rel.lower() == design_v2.REPORT:
+                raise DomainError("ROLE_FORBIDDEN", "技术设计说明书由系统生成。", status_code=403)
+            if sub_rel.lower().startswith("01-analysis/"):
+                raise DomainError("ROLE_FORBIDDEN", "需求分析报告由系统生成。", status_code=403)
             if sub_rel.lower().startswith("context/"):
                 raise DomainError("ROLE_FORBIDDEN", "交接索引由系统管理。", status_code=403)
             if sub_rel.lower().startswith(".receipts/"):
@@ -4800,6 +4944,8 @@ async def track_trace(
                     "decision": g.decision,
                     "channel": g.channel,
                     "comment": g.comment,
+                    "scope_notes": ((g.payload or {}).get("confirmed_options") or {}).get("scope_notes")
+                        if g.gate_type == "confirm_design_scope" and g.decision == "approve" else None,
                     "summary": g.summary,
                     "wait_ms": (
                         int((g.decided_at - g.created_at).total_seconds() * 1000)
@@ -5273,11 +5419,11 @@ async def quality_detail(track_id: str, gate_id: str, user: User = Depends(get_c
                                              for gid, status, at in history])}
 
 
-def _require_knowledge_web(request: Request) -> None:
+def _require_knowledge_web(request: Request, message="共享依据仅可由网页端人工维护") -> None:
     session = request.cookies.get(SESSION_COOKIE_NAME) or request.cookies.get(LEGACY_KEY_COOKIE_NAME)
     if (request.headers.get("authorization") or request.headers.get("sec-fetch-site") != "same-origin"
             or (settings.auth_mode.lower() != "off" and not session)):
-        raise DomainError("WEB_SESSION_REQUIRED", "共享依据仅可由网页端人工维护", status_code=403)
+        raise DomainError("WEB_SESSION_REQUIRED", message, status_code=403)
 
 
 @router.post("/quality/capabilities/{entry_id}/revoke")

@@ -31,6 +31,29 @@ def coordinates(item, catalog):
     return check
 
 
+def missing_features(index, rows):
+    """Use approved design-local IDs. Older receipts can match a unique name only."""
+    by_name = {}
+    expected = {}
+    for position, feature in enumerate(index):
+        name = feature["name"]
+        key = feature.get("feature_id") or f"legacy-{position}"
+        expected[key] = name
+        by_name.setdefault(name, []).append(key)
+    covered = set()
+    for row in rows:
+        if row.feature_id is not None:
+            if expected.get(row.feature_id) != row.feature:
+                raise ValueError("功能编号与获批名称不一致，请核对本轮功能索引")
+            covered.add(row.feature_id)
+        else:
+            keys = by_name.get(row.feature, [])
+            if len(keys) > 1:
+                raise ValueError("存在同名功能，请按本轮功能索引填写 feature_id")
+            covered.update(keys)
+    return [name for key, name in expected.items() if key not in covered]
+
+
 def validate_items(items, catalog):
     if not isinstance(items, list):
         raise ValueError("质量检查项必须为数组")

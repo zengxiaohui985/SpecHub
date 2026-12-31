@@ -179,7 +179,7 @@ def test_full_e2e_backend_and_frontend_chain_on_pg17(
     be_track_id = init_res["data"]["track_id"]
     ver = init_res["data"]["version"]
 
-    disp_req = rt.task_dispatch(track_id=be_track_id, role="requirement", expected_version=ver)
+    disp_req = legacy_dispatch(rt, track_id=be_track_id, role="requirement", expected_version=ver)
     assert disp_req["ok"]
     req_token = disp_req["data"]["run_token"]
     assert req_token.startswith("rt_")
@@ -772,7 +772,7 @@ def test_monitoring_delta_tokens_orch_usage_and_filters(
     ver = init_r["data"]["version"]
 
     # Round 1 on shared session `ses_shared_01`: need_human WITHOUT `questions` -> fallback summary captured!
-    d1 = rt.task_dispatch(track_id=tid, role="requirement", expected_version=ver)
+    d1 = legacy_dispatch(rt, track_id=tid, role="requirement", expected_version=ver)
     ver = d1["data"]["track_version"]
     r1 = _httpx.post(
         f"{live_pg_server}/api/v1/tracks/{tid}/record",
@@ -795,7 +795,7 @@ def test_monitoring_delta_tokens_orch_usage_and_filters(
     ver = r1["data"]["version"]
 
     # Round 2 reusing SAME session `ses_shared_01`: cumulative 1600/350/500 => delta MUST be 600/150/200 = 950!
-    d2 = rt.task_dispatch(track_id=tid, role="requirement", expected_version=ver)
+    d2 = legacy_dispatch(rt, track_id=tid, role="requirement", expected_version=ver)
     ver = d2["data"]["track_version"]
     r2 = _httpx.post(
         f"{live_pg_server}/api/v1/tracks/{tid}/record",

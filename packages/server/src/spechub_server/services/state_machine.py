@@ -4,7 +4,7 @@ Stages (mapped to 5 board phases):
 1. Requirement & Scope: REQUIREMENT_RUNNING -> SCOPE_CONFIRMING
 2. Design:              DESIGN_RUNNING <-> DESIGN_CONFIRMING
 3. Development:         DEVELOPMENT_RUNNING
-4. Review & Tweak:      REVIEW_RUNNING -> CODE_CONFIRMING <-> TWEAK_RUNNING
+4. Review & Tweak:      REVIEW_RUNNING -> remediation, premise check, test or CODE_CONFIRMING <-> TWEAK_RUNNING
 5. Delivery & Commit:   DELIVERY_RUNNING -> COMMIT_CONFIRMING -> COMPLETED
 """
 
@@ -121,6 +121,7 @@ def resolve_record_next_stage(
     *,
     test_analysis_decision: str | None = None,
     require_review: bool = False,
+    review_next: str | None = None,
 ) -> str:
     if outcome in ("need_human", "failed"):
         # Stay in the current stage; caller handles circuit breaker count for 'failed' (NOT for 'need_human')
@@ -128,6 +129,11 @@ def resolve_record_next_stage(
     if outcome != "succeeded":
         raise DomainError("INVALID_OUTCOME", f"未知的 outcome: {outcome}")
 
+    if review_next is not None:
+        if (current_stage, role) != ("REVIEW_RUNNING", "code-review") or review_next not in (
+                "DESIGN_RUNNING", "DEVELOPMENT_RUNNING", "REVIEW_RUNNING", "CODE_CONFIRMING"):
+            raise DomainError("INVALID_STAGE_TRANSITION", "评审只能退回设计、定向整改、复核前提或进入人工确认。")
+        return review_next
     if require_review and (current_stage, role) == ("TWEAK_RUNNING", "development"):
         return "REVIEW_RUNNING"
     # Conditional routing after code-review or tweak succeeds:
@@ -171,6 +177,7 @@ def resolve_gate_decision(
     story_req_already_confirmed: bool = False,
     unlock_shared_req: bool = False,
     review_passed: bool = False,
+    revise_cases: bool = False,
 ) -> GateTransitionResult:
     check_can_request_gate(current_stage, gate_type)
 
@@ -205,6 +212,8 @@ def resolve_gate_decision(
         if decision == "approve":
             return GateTransitionResult(next_stage="DELIVERY_RUNNING", lock_code_sha=True)
         if decision == "reject":
+            if revise_cases:
+                return GateTransitionResult(next_stage="TEST_ANALYSIS_RUNNING")
             return GateTransitionResult(next_stage="DEVELOPMENT_RUNNING", increment_rework=True)
         # decision == "tweak": only permitted when latest code-review passed (no unresolved Blocker/Major)
         if not review_passed:

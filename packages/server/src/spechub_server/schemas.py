@@ -134,7 +134,12 @@ class RuleSelection(StrictModel):
 
 
 class SpecialistContract(StrictModel):
-    case_template: Literal[2] | None = None
+    delivery_template: Literal[2] | None = None
+    review_template: Literal[2] | None = None
+    development_template: Literal[2] | None = None
+    design_template: Literal[2] | None = None
+    requirement_template: Literal[2] | None = None
+    case_template: Literal[2, 3] | None = None
     version: Literal[1]
     methods: Literal[True] = True
     rules: bool
@@ -255,6 +260,8 @@ class LintSyncReq(StrictModel):
 
 
 class DeliveryReceiptReq(StrictModel):
+    binding: dict[str, Any] | None = None
+    source: Literal["bridge", "manual"] = "bridge"
     repos: list[dict[str, Any]] = Field(default_factory=list)
     commit_only: bool = False
     mr_links: list[dict[str, Any]] | None = None

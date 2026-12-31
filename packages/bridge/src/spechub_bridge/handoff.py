@@ -30,21 +30,39 @@ def delivery_index(handoff, code_roots, extra_noise):
     """Provide paths and line references only. Do not copy diff lines or config values."""
     workspace = handoff["workspace"]
     snapshot = build_review_snapshot(git_bases=workspace.get("git_bases"), repos=workspace["allowed_repos"] or [], code_roots=code_roots,
-                                     extra_noise=extra_noise)
+                                     extra_noise=extra_noise, include_actions=True, include_untracked_texts=True)
     approved = workspace.get("start_snapshot")
+    return dict(execution_id=handoff["execution_id"], approved=handoff["delivery"],
+                contract_version=handoff["contract_version"], sources=handoff["sources"],
+                aggregate_code_sha256=snapshot["aggregate_code_sha256"],
+                matches_approval=approved == snapshot["code_tree_sha"],
+                branches=workspace["branches"], files=delivery_files(snapshot))
+
+
+def delivery_files(snapshot):
+    def mark(item, line, number):
+        for tag, markers in (("config", ("@Value", "@ConfigurationProperties", "System.getenv", "process.env.", "import.meta.env.")),
+                             ("api", ("@RequestMapping", "@GetMapping", "@PostMapping", "@PutMapping", "@DeleteMapping", "@PatchMapping"))):
+            for marker in markers:
+                if marker in line:
+                    if tag not in item["tags"]:
+                        item["tags"].append(tag)
+                    item.setdefault("markers", {}).setdefault(marker, []).append(number)
+
     files = []
     for repo in snapshot["snapshots"]:
         entries = {}
         untracked = set(repo["untracked_files"])
         for path in repo["changed_files"]:
             tags = []
-            if path.lower().endswith(".sql"):
-                tags.append("sql")
             if path.lower().endswith((".yml", ".yaml", ".properties")) or Path(path).name.startswith(".env"):
                 tags.append("config")
             if re.search(r"(controller|router|routes|dto|/api/)", path, re.I):
                 tags.append("api")
-            entries[path] = dict(repo=repo["repo"], path=path, untracked=path in untracked, tags=tags)
+            entries[path] = dict(repo=repo["repo"], path=path, untracked=path in untracked, tags=tags,
+                                 action=repo["file_actions"][path])
+            for number, line in enumerate(repo["untracked_texts"].get(path, "").splitlines(), 1):
+                mark(entries[path], line, number)
         item = None
         line_no = None
         for line in repo["diff_text"].splitlines():
@@ -56,17 +74,10 @@ def delivery_index(handoff, code_roots, extra_noise):
                 line_no = int(match[1]) if match else None
             elif line_no is not None and line.startswith(("+", " ")):
                 if item and line.startswith("+"):
-                    for key in ("TODO", "FIXME", "@Value", "@ConfigurationProperties", "@Scheduled",
-                                "@KafkaListener", "@RabbitListener", "@RequestMapping"):
-                        if key in line:
-                            item.setdefault("markers", {}).setdefault(key, []).append(line_no)
+                    mark(item, line, line_no)
                 line_no += 1
         files.extend(entries.values())
-    return dict(execution_id=handoff["execution_id"], approved=handoff["delivery"],
-                contract_version=handoff["contract_version"], sources=handoff["sources"],
-                aggregate_code_sha256=snapshot["aggregate_code_sha256"],
-                matches_approval=approved == snapshot["code_tree_sha"],
-                branches=workspace["branches"], files=files)
+    return files
 
 
 def knowledge_paths(root, repos):

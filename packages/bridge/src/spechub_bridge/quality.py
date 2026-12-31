@@ -7,7 +7,7 @@ from spechub_bridge.local_store import BridgeError
 from spechub_content.quality import evidence_id, evidence_path
 
 
-def probe(repo, path, line, symbol, roots, allowed):
+def probe(repo, path, line, symbol, roots, allowed, *, exact=False):
     if repo not in allowed or not evidence_path(repo) or "/" in repo or not evidence_path(path):
         return "unknown", None
     try:
@@ -23,14 +23,26 @@ def probe(repo, path, line, symbol, roots, allowed):
     match = re.fullmatch(r"(\d{1,8})(?:[-–](\d{1,8}))?", str(line))
     if not match or not 1 <= int(match[1]) <= int(match[2] or match[1]) <= len(lines):
         return "unverified_line", fingerprint
+    if exact:
+        lines = lines[int(match[1])-1:int(match[1])]
     if symbol and not any(str(symbol) in text for text in lines):
         return "unverified_symbol", fingerprint
     return "located", fingerprint
 
 
+def design_probes(obj, roots, allowed):
+    from spechub_content.design import refs
+    results = {}
+    for key, ref in refs(obj):
+        if key not in results and len(results) < 300:
+            status, sha = probe(ref.repo, ref.file, ref.line, ref.symbol, roots, allowed, exact=True)
+            results[key] = dict(status=status, sha256=sha, repo=ref.repo, path=ref.file, line=ref.line)
+    return results
+
+
 def check_evidence(data, roots, allowed):
     results = {}
-    for field in ("implementation", "spec_compliance", "open_findings", "quality_verifications", "capability_evidence"):
+    for field in ("implementation", "spec_compliance", "open_findings", "sql_open_findings", "quality_verifications", "capability_evidence"):
         rows = data.get(field)
         if not isinstance(rows, list):
             continue

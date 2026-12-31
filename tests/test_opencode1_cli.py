@@ -82,6 +82,9 @@ class Scenario:
             if "PROBE-CHILD" not in str(message):
                 return "spechub_task_init", dict(track_type="backend", title="1.x 隔离验收")
             receipt = dict(execution_id=self.run["execution_id"], outcome="succeeded", change_repos=["demo"])
+            receipt["analysis"] = dict(goal="核对需求", issues=[],
+                rules=[dict(id="R1", kind="rule", text="核对版本", quote=f"demo {self.round}")],
+                scenarios=[dict(rule_id="R1", when="核对", expected="版本一致", basis="inferred")])
             return "spechub_artifact_commit", dict(run_token=self.run["run_token"], files=[
                 dict(kind="requirement_doc", rel_path="01-requirement/req.md", content=f"demo {self.round}"),
                 dict(kind="handoff_json", rel_path=self.run["receipt_rel_path"], content=json.dumps(receipt)),

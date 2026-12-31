@@ -87,6 +87,8 @@ async def capture(db, story, track, gate, fp):
                 suite=(summary.get("progress") or {}).get("suite_version"), test_id=test.get("execution_id"),
                 scope_gaps=payload.get("scope_gaps", []), repos=track.change_repos,
                 rules_status=summary.get("rules_check_status"), test_error=summary.get("last_error"))
+    if test.get("schema_version") == "3.0" and "test-analysis" not in stale:
+        data["test_followup"] = {k: test[k] for k in ("manual_verifications", "premise_reviews", "excluded_checks")}
     data["files"] = len(payload.get("changed_files") or [])
     if tweak.get("mode") in ("full", "incremental"):
         data["manual_verification"] = {"files": tweak.get("files") or [], "scope": tweak["mode"]}
@@ -132,7 +134,7 @@ def reconcile(data, decisions, prior):
                 now["rounds"] = old.get("rounds", 0) + 1
             if prior.snapshot["code"] == data["code"] and old["fingerprint"] == now["fingerprint"]:
                 now["unchanged"] = True
-                if action["action"] != "fix":
+                if action["action"] not in ("fix", "revise"):
                     decisions[key] = action
 
 
@@ -154,6 +156,9 @@ def decide(report, rows, decision, actor, note):
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 1500:
             raise DomainError("QUALITY_REASON_REQUIRED", "请提供处理依据或统一确认意见（不超过 1500 字）")
         issue = known[key]
+        if action == "revise" and (decision != "reject" or issue.get("historical") or not issue.get("revisions")
+                                   or any(r.get("action") != "revise" for r in rows if isinstance(r, dict))):
+            raise DomainError("QUALITY_REVISION_INVALID", "请单独确认当前用例修订，不能同时退回开发")
         if action == "fix":
             if decision != "reject" or issue.get("historical"):
                 raise DomainError("QUALITY_FIX_INVALID", "请针对本轮问题选择退回开发")

@@ -4,7 +4,7 @@ from collections import Counter
 from spechub_content.case_suite import digest
 from spechub_content.quality import coordinates, evidence_id
 
-ACTIONS = {"fix", "manual", "accepted", "covered", "valid", "false_positive", "defer", "resolved"}
+ACTIONS = {"revise", "fix", "manual", "accepted", "covered", "valid", "false_positive", "defer", "resolved"}
 CLOSED = {"covered", "valid", "false_positive", "resolved"}
 LEVEL = {"blocker": 0, "critical": 0, "major": 1, "high": 1, "medium": 2, "minor": 3, "low": 3}
 
@@ -73,7 +73,7 @@ def aggregate(dev, review, test, catalog, *, stale=(), probes=None):
         status = text(item.get("status"))
         add("development", item, item.get("rule_code") or str(i), status,
             issue=status not in ("compliant", "not_applicable", "exempted"))
-    for idx, item in enumerate(review.get("open_findings") or []):
+    for idx, item in enumerate([*(review.get("open_findings") or []), *(review.get("sql_open_findings") or [])]):
         fields = item if isinstance(item, dict) else {}
         add("code-review", item, fields.get("id") or fields.get("issue_id") or f"R{idx+1}", "open",
             kind="suggestion" if text(fields.get("severity")).lower() in ("minor", "low") else "risk")
@@ -107,6 +107,19 @@ def aggregate(dev, review, test, catalog, *, stale=(), probes=None):
             group["priority"] = min(group["priority"], 1)
         group["evidence_gap"] = any(not s["evidence"] or any(
             r["status"] not in ("located", "reported") for r in s["evidence"]) for s in group["sources"])
+        for src in group["sources"]:
+            if src["role"] != "test-analysis" or src["stale"]:
+                continue
+            for cid in src["case_ids"]:
+                case = cases[cid]
+                if not case.get("revision") or test.get("schema_version") != "3.0":
+                    continue
+                proposed = case["revision"]
+                basis = {r["id"]: r["basis"] for r in case["premise_reviews"]}
+                group.setdefault("revisions", {})[cid] = {
+                    x["id"]: dict(before=x["expected"], after=proposed[x["id"]], basis=basis[x["id"]],
+                                  former_check_id=case.get("check_id") if x["kind"] == "result" else None)
+                    for x in case["expectations"] if x["id"] in proposed}
         group["fingerprint"] = digest([{k: v for k, v in src.items() if k != "execution_id"}
                                        for src in group["sources"]])
     return dict(issues=sorted(groups.values(), key=lambda x: (x["priority"], x["id"])),

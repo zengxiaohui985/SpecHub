@@ -3,11 +3,12 @@ from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
 
+from spechub_content import delivery, design, development, review
 from spechub_content.case_suite import digest
 from spechub_content.receipts import specialist_errors
 from spechub_bridge.executors.git_exec import build_review_snapshot, resolve_repo_path
 from spechub_bridge.local_store import BridgeError
-from spechub_bridge.quality import applicable_local, check_evidence, delta_index
+from spechub_bridge.quality import applicable_local, check_evidence, delta_index, design_probes
 
 
 def local_tools(cfg):
@@ -31,8 +32,18 @@ def prepare(cfg, manager, track, role):
     profile = manager.load_profile(stack)
     rules = role in (profile.get("roles") or {})
     contract = dict(version=1, methods=True, rules=rules, preflight=True, knowledge=True, environment="")
+    if role == "delivery" and track.get("delivery_template") == 2:
+        contract["delivery_template"] = 2
+    if role == "code-review" and track.get("review_template") == 2:
+        contract["review_template"] = 2
+    if role == "development" and track.get("development_template") == 2:
+        contract["development_template"] = 2
+    if role == "design" and track.get("design_template") == 2:
+        contract["design_template"] = 2
+    if role == "requirement" and track.get("requirement_template") == 2:
+        contract["requirement_template"] = 2
     if role == "test-analysis":
-        contract["case_template"] = 2
+        contract["case_template"] = 3 if track.get("case_template") == 3 else 2
     if rules:
         contract["manifest"] = manager.manifest(stack, role)
     return manager, contract
@@ -55,6 +66,8 @@ def brief(handoff, rules):
                   rules=handoff["specialist"]["rules"],
                   preflight=handoff["specialist"]["preflight"] and handoff["role"] in
                   ("design", "development", "code-review"))
+    if work.get("analysis_plan") or delivery.enabled(handoff):
+        result["preflight"] = True
     if handoff["role"] == "development":
         result["first"] = "写入前 spec_get_rules → git_prepare_branch；改动后重新选规、扫描并逐项自检。"
     if rules:
@@ -85,16 +98,32 @@ def preflight(cfg, manager, ctx, obj, guard, store):
     role = ctx["role"]
     contract = ctx.get("specialist") or {}
     if (not contract.get("preflight") or obj["outcome"] != "succeeded"
-            or role not in ("development", "design", "code-review")):
+            or (role not in ("development", "design", "code-review") and not delivery.enabled(ctx))):
         return
     repos = ctx.get("change_repos") or []
     errors, changed, probes, tree = [], None, None, None
     bound(cfg, manager, ctx)
     if obj.get("execution_id") != ctx["execution_id"]:
         errors.append(dict(field="execution_id", reason="缺少本轮执行标识"))
+    if delivery.enabled(ctx):
+        from spechub_bridge.handoff import delivery_files
+        from spechub_bridge.adapters.api_platform_builtin import validate_contract_redlines
+
+        snap = build_review_snapshot(repos=repos, git_bases=ctx.get("git_bases"), code_roots=cfg.code_roots,
+                                     extra_noise=cfg.extra_noise_patterns, include_actions=True, include_untracked_texts=True)
+        tree = snap["code_tree_sha"]
+        if tree != ctx.get("code_tree_sha") or any(r["branch"] != ctx.get("target_branch") for r in snap["snapshots"]):
+            errors.append(dict(field="code_tree_sha", reason="分支或代码与确认点③不一致"))
+        obj.update(code_tree_sha=tree, delivery_files=delivery_files(snap))
+        errors.extend(delivery.validate(obj, repos, set(delta_index(snap))))
+        if errors:
+            guard.reject(ctx, obj, errors, tree)
+        if obj["delivery"]["apis"]:
+            validate_contract_redlines(obj["delivery"]["apis"])
+        return
     if role == "development":
         snap = build_review_snapshot(repos=repos, git_bases=ctx.get("git_bases"), code_roots=cfg.code_roots, extra_noise=cfg.extra_noise_patterns,
-                                     include_untracked_texts=True)
+                                     include_untracked_texts=True, include_actions=development.enabled(ctx))
         tree = snap["code_tree_sha"]
         for row in snap["snapshots"]:
             lock = store.get_repo_lock(resolve_repo_path(row["repo"], cfg.code_roots)[0]) or {}
@@ -106,6 +135,10 @@ def preflight(cfg, manager, ctx, obj, guard, store):
             errors.append(dict(field="code_tree_sha", reason="提交快照已变化"))
         obj["code_tree_sha"] = tree
         changed = set(delta_index(snap))
+        if development.enabled(ctx):
+            obj["file_actions"] = {row["repo"] + "/" + path: action for row in snap["snapshots"]
+                                   for path, action in row["file_actions"].items()}
+            errors.extend(development.validate(obj, ctx["work"], ctx.get("quality_checks") or {}, changed))
         probes = check_evidence(obj, cfg.code_roots, repos)
         registered = applicable_local(ctx.get("capabilities", []), cfg.code_roots, repos, contract.get("environment", ""))
         rows = obj.get("spec_compliance")
@@ -134,9 +167,30 @@ def preflight(cfg, manager, ctx, obj, guard, store):
             errors.append(dict(field="spec_get_rules", reason="扫描发现尚未领取的适用规则"))
         if ctx.get("blockers"):
             errors.append(dict(field="spec_lint_files", reason="仍有未解决的阻塞项", codes=ctx["blockers"]))
-    errors.extend(specialist_errors(obj, role, repos=repos, catalog=ctx.get("quality_checks"),
+    if review.enabled(ctx):
+        snap = build_review_snapshot(repos=repos, git_bases=ctx.get("git_bases"), code_roots=cfg.code_roots,
+                                     extra_noise=cfg.extra_noise_patterns, include_untracked_texts=True)
+        tree = snap["code_tree_sha"]
+        if tree != ctx.get("code_tree_sha") or obj.setdefault("code_tree_sha", tree) != tree:
+            errors.append(dict(field="code_tree_sha", reason="开发与评审快照不一致"))
+        changed = set(delta_index(snap))
+        probes = check_evidence(obj, cfg.code_roots, repos)
+        errors.extend(review.validate(obj, ctx["work"]["review_plan"], ctx["quality_checks"], changed,
+                                      probes, prepare=True))
+        errors.extend(review.check_tools(ctx, ctx.get("spec_acknowledged"), tree))
+        if errors:
+            guard.reject(ctx, obj, errors, tree)
+    errors.extend(specialist_errors(obj, role, review_v2=review.enabled(ctx), repos=repos, catalog=ctx.get("quality_checks"),
         loaded=ctx.get("loaded_rule_codes") or [], exempted=ctx.get("exempted", []),
         changed=changed, probes=probes, open_codes=ctx.get("open_codes", [])))
+    if design.enabled(ctx):
+        references = ctx.get("reference_repos") or []
+        errors.extend(design.validate(obj, repos, references, work=ctx["work"]["design_plan"]))
+        if not errors:
+            proofs = design_probes(obj, cfg.code_roots, [*repos, *references])
+            errors.extend(design.validate(obj, repos, references, proofs))
+            obj["design_evidence_sha"] = design.fingerprint(obj, proofs)
+            obj["design_layout"] = 2
     if errors:
         guard.reject(ctx, obj, errors, tree)
 

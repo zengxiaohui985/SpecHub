@@ -1509,6 +1509,8 @@ function artifactMeta(a, story){
 
   const namedDocs=new Map([
     ["api_draft.json",[2,"接口契约草案","拟定的接口与字段"]],
+    ["delivery.html",[4,"研发交付说明书","代码提交范围、接口文档与环境配置"]],
+    ["commit-notes.md",[4,"逐仓提交说明","各工程的提交信息"]],
     ["api_final.json",[4,"最终接口契约","交付时的接口与字段"]],
     ["commit_message.md",[4,"提交说明","本次提交的说明文本"]],
     ["mr_description.md",[4,"合并请求说明","合并范围与变更说明"]],
@@ -1518,6 +1520,9 @@ function artifactMeta(a, story){
   if(named&&lower.includes(named[0]===2?"02-design/":"04-delivery/")){
     const [stage,name,shortDesc]=named;
     return {stage,scope,name,shortDesc,label:name,badge:stage===2?"设计方案":"交付材料",cls:"b-pri"};
+  }
+  if(lower.endsWith("/01-analysis/requirement.html")){
+    return {stage:1, scope, name:"需求分析报告", shortDesc:"业务规则、保留行为与验收场景", label:"需求分析报告", badge:"需求分析", cls:"b-pri"};
   }
   if(lower === "01-requirement/req.md"){
     const locked = story && story.req_status === "confirmed";
@@ -1537,6 +1542,9 @@ function artifactMeta(a, story){
   if(lower.endsWith("/01-scope-decisions.md") || rawName.toLowerCase() === "01-scope-decisions.md"){
     return { stage: 2, scope, name: "本端范围确认单", shortDesc: "仓库清单与范围裁剪口径", label: "本端范围确认单", badge: "范围确认", cls: "b-pri" };
   }
+  if(lower === "02-design/design.html" || lower.endsWith("/02-design/design.html")){
+    return { stage: 2, scope, name: "技术设计说明书", shortDesc: "方案取舍、代码依据与验收场景", label: "技术设计说明书", badge: "设计说明", cls: "b-pri" };
+  }
   if(lower === "02-design/design.md" || lower.endsWith("/02-design/design.md") || rawName.toLowerCase() === "design.md"){
     return { stage: 2, scope, name: "技术设计方案", shortDesc: "改动清单、接口与回滚方案", label: "技术设计方案", badge: "设计方案", cls: "b-pri" };
   }
@@ -1547,6 +1555,12 @@ function artifactMeta(a, story){
   if(lower.includes("contract") || lower.includes("openapi") || (lower.includes("api") && (ext === "json" || ext === "yaml" || ext === "yml" || ext === "md"))){
     const cn = hasZh ? baseNoExt : "接口契约文档";
     return { stage: 2, scope, name: cn, shortDesc: "前后端联调接口定义", label: cn, badge: "接口契约", cls: "b-pri" };
+  }
+  if(lower.includes("/03-development/") && lower.endsWith("/development.html")){
+    return { stage: 3, scope, name: "开发实施与自检记录", shortDesc: "功能实现、真实文件差异、验证记录和待核实项", label: "开发实施与自检记录", badge: "开发记录", cls: "b-pri" };
+  }
+  if(lower.includes("/03-review/") && lower.endsWith("/sql-review.html")){
+    return {stage: 3, scope, name: "SQL 评审报告", shortDesc: "逐项审查、依据与结论", label: "SQL 评审报告", badge: "SQL 评审", cls: "b-pri"};
   }
   if(lower.includes("03-review/") || lower.includes("review")){
     const project=baseNoExt.match(/^(.+?)_(?:story|bug|hotfix)_/i)?.[1];
@@ -1623,8 +1637,10 @@ function isReceiptArtifact(a){
 function artifactSortRank(a){
   const p = String((a && a.rel_path) || "").replace(/\\/g, "/").toLowerCase();
   if(p === "01-requirement/req.md") return 0;
+  if(p.endsWith("/01-analysis/requirement.html")) return 5;
   if(p.startsWith("01-requirement/")) return 10;
   if(p.endsWith("/01-scope-decisions.md") || p === "01-scope-decisions.md") return 15;
+  if(p.endsWith("/02-design/design.html")) return 19;
   if(p === "02-design/design.md" || p.endsWith("/02-design/design.md")) return 20;
   if(p.endsWith("/ddl.sql") || p === "02-design/ddl.sql") return 25;
   if(p.includes("02-design/")) return 30;
@@ -2857,7 +2873,25 @@ function mountArtifactPreview(story, track, tr, latestArt){
     frame.setAttribute("title", meta.name || "文档预览");
     // Assign via DOM property `srcdoc`, never interpolate into HTML string templates.
     if(spec.kind === "html"){
-      frame.srcdoc = previewText;
+      // Use the board's own selector for local companion links inside srcdoc.
+      if(tbSlot && /[/]03-test[/]exec_[a-f0-9]+[/]test-(cases|report)[.]html$/.test(latestArt.rel_path)){
+        const base = latestArt.rel_path.split("/").slice(0,-1);
+        const added = new Set();
+        for(const match of previewText.matchAll(/<a class="file-link" href="([.][.][/]exec_[a-f0-9]+[/])?(test-(?:cases|report)[.]html)"/g)){
+          const path = match[1] ? [...base.slice(0,-1),match[1].split("/")[1],match[2]].join("/") : [...base,match[2]].join("/");
+          const linked = (state.artifactsData||[]).find(a=>a.track_id===latestArt.track_id && a.rel_path===path);
+          if(!linked || added.has(path))continue;
+          added.add(path);
+          const button = document.createElement("button");
+          button.type="button";
+          button.className="btn btn-sm";
+          button.dataset.act="pick-art";
+          button.dataset.aid=linked.artifact_id;
+          button.textContent=match[1]?"来源报告 · "+match[1].split("/")[1]:match[2]==="test-cases.html"?"查看用例":"查看报告";
+          bar.appendChild(button);
+        }
+        frame.srcdoc = previewText.replace('<head>', '<head><style>.file-link{display:none}</style>');
+      } else frame.srcdoc = previewText;
     } else if(spec.kind === "md"){
       frame.srcdoc = buildMdDocHtml(previewText);
     } else if(spec.kind === "diff"){
@@ -3342,7 +3376,10 @@ function renderDetailView(){
           </div>`);
         }
 
-        if(isScope && payload.requirement_summary){
+        const analysis=isScope && payload.requirement_review;
+        if(analysis){
+          ctxBlocks.push(requirementSummary(analysis));
+        } else if(isScope && payload.requirement_summary){
           const rPts = parseSummaryPoints(payload.requirement_summary);
           if(rPts.length){
             ctxBlocks.push(`<div style="display:flex;flex-direction:column;gap:6px">
@@ -3369,7 +3406,7 @@ function renderDetailView(){
         }
 
         const chFiles = Array.isArray(payload.changed_files) ? payload.changed_files : [];
-        if(chFiles.length){
+        if(chFiles.length && !payload.delivery_plan){
           ctxBlocks.push(`<div style="display:flex;flex-direction:column;gap:6px">
             <div style="font-size:12px;font-weight:600">变更文件清单（${chFiles.length} 个）</div>
             <div style="border:1px solid var(--bd);border-radius:10px;background:var(--content);padding:9px 12px;display:flex;flex-direction:column;gap:4px">
@@ -3385,8 +3422,29 @@ function renderDetailView(){
           const hit = arts.find(a => a.rel_path === rp || a.rel_path.endsWith("/" + rp) || a.rel_path.endsWith(rp));
           if(hit && hit.artifact_id) docLinks.push(`<button class="btn btn-sm" data-act="pick-art-open" data-aid="${esc(hit.artifact_id)}">${esc(label)} →</button>`);
         };
-        if(isScope) tryDocLink("01-requirement/req.md", "查看需求说明书");
-        tryDocLink(payload.design_doc || "02-design/design.md", "查看技术设计方案");
+        if(pg.gate_type==="git_authorize" && payload.delivery_plan){
+          const plan=payload.delivery_plan;
+          ctxBlocks.push(`<div class="task-info" style="overflow-wrap:anywhere"><h3>本次提交范围</h3>
+            <div>分支　<code>${esc(payload.target_branch)}</code></div>
+            <div>接口变更 ${esc(plan.api_count)} 项 · 配置变更 ${esc(plan.config_count)} 项 · ${plan.api_preview_hash?"同步接口至 "+esc(plan.target_group):"不同步接口平台"}</div>
+            ${Object.entries(plan.repos).map(([repo,r])=>`<h4>${esc(repo)}</h4>
+              <div style="white-space:pre-wrap">${esc(r.commit_message)}</div>
+              <details><summary>纳入提交 · ${r.files.length} 个文件</summary>
+              ${r.files.map(f=>`<div class="mono">${esc(f)}</div>`).join("")}</details>
+              ${Object.entries(r.excluded).map(([f,reason])=>`<div style="color:var(--warn)">排除并保留本地　${esc(f)} · ${esc(reason)}</div>`).join("")}`).join("")}
+            <details><summary>合并请求说明</summary><div style="white-space:pre-wrap">${esc(plan.mr_description)}</div></details></div>`);
+          tryDocLink("04-delivery/"+plan.execution_id+"/delivery.html", "查看研发交付说明书");
+        } else if(payload.design_review){
+          const d=payload.design_review;
+          ctxBlocks.push(`<div><strong>总体技术方案</strong><p>${esc(d.summary)}</p>
+            <div class="sub">${esc(d.file_count)} 个计划文件 · ${esc(d.decision_count)} 项决策 · ${esc(d.check_count)} 个验收场景</div>
+            ${d.preserve.length ? "<p><b>保持不变</b></p><ul>"+d.preserve.map(v=>"<li>"+esc(v)+"</li>").join("")+"</ul>" : ""}
+            ${d.gaps.length ? "<p><b>待核实</b></p><ul>"+d.gaps.map(v=>"<li>"+esc(v)+"</li>").join("")+"</ul>" : ""}</div>`);
+          tryDocLink("tracks/"+t.track_key+"/02-design/design.html", "查看技术设计说明书");
+          tryDocLink("tracks/"+t.track_key+"/02-design/design.md", "查看开发用 Markdown");
+        } else {
+          tryDocLink(payload.design_doc || "02-design/design.md", "查看技术设计方案");
+        }
         if(payload.review_report) tryDocLink(payload.review_report, "查看独立代码评审报告");
         if(docLinks.length){
           ctxBlocks.push(`<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"><span style="font-size:12px;color:var(--sub)">关联文档：</span>${docLinks.join("")}</div>`);
@@ -3395,11 +3453,12 @@ function renderDetailView(){
         // Generic fallback for any extra meaningful keys (commit msg, env vars, api diff, notes, options, etc.)
         const handledKeys = new Set([
           "phase","story_key","external_source","external_ref","directory_manifest_sha256","payload_sha256",
-          "code_tree_sha","artifacts","change_repos","reference_repos","scope_notes","requirement_summary",
+          "code_tree_sha","artifacts","change_repos","reference_repos","scope_notes","requirement_summary","requirement_review","design_review",
           "revision_note","open_questions","top_open_questions","review_conclusion","review_verdict","tweak_allowed","lint","compile","commit_push",
           "highlights","issues","changed_files","design_doc","review_report","target_branch","confirmed_options","figma_url","choices",
           "is_review_stale","reviewed_diff_sha256","current_diff_sha256","scope_gaps","test_analysis_summary"
         ]);
+        if(payload.delivery_plan) ["repos","repo_branches","delivery_plan","api_preview_hash"].forEach(k=>handledKeys.add(k));
         const extraRows = Object.entries(payload).filter(([k,v]) => !handledKeys.has(k) && v !== null && v !== undefined && v !== "");
         if(extraRows.length){
           ctxBlocks.push(`<details class="task-more"><summary>更多待核对信息 · ${extraRows.length} 项</summary>
@@ -3479,6 +3538,7 @@ function renderDetailView(){
             <span class="badge b-pri">确认点 ${gateStep.gate} / 4</span></div>
             ${liveReport?`<div class="task-summary">评审与静态分析共 ${Number(t.quality.pending)||0} 项待跟进，${Number(t.quality.conflicts)||0} 项结论分歧。确认后进入交付准备，提交代码需另行授权。</div>`:pg.summary?`<div class="task-summary">${esc(pg.summary)}</div>`:""}</div>
           <button type="button" class="task-link task-jump">前往确认区 ↓</button></div>
+          ${isScope?requirementReading(t,tr,_docArts):""}
           ${staleWarnHtml}
           ${scopeGapsHtml}
           ${liveReport?`<section class="quality" id="quality-live">正在核对质量报告…</section>
@@ -3501,7 +3561,7 @@ function renderDetailView(){
             }).join("")}</div>
           </div>` : ""}
           ${isScope?`<div><label class="field-lbl" for="cf-repos">拟修改仓库（必填${regRepos.length?"":"，仅填目录名，英文逗号分隔，基准分支写入补充意见"}）</label>${repoPickerHtml}</div>`:""}
-          ${stageHistory(gateStep,tr,pg.gate_id)}
+          ${isScope?"":stageHistory(gateStep,tr,pg.gate_id)}
           </div>
           <div class="task-side" data-gate-form="${esc(pg.gate_id)}">
             <div class="task-info task-decision" tabindex="-1">
@@ -3659,6 +3719,7 @@ function renderDetailView(){
               </h3>
               <div id="art-head-meta" class="art-meta-line tnum">归属：${esc(curMeta.scope)} · 第 ${activeArt.version} 版${activeArt.size_bytes != null ? " · 大小 " + fmtBytes(activeArt.size_bytes) : ""}</div>
             </div>
+            ${t.pending_gate?.gate_type==="confirm_design_scope"?'<button type="button" class="task-link req-back" data-act="detail-tab" data-tab="confirm">← 返回范围确认</button>':""}
             <div id="art-toolbar-slot"></div>
           </div>
           <div id="art-preview-slot" class="art-body-wrap"></div>
@@ -3829,6 +3890,9 @@ async function submitGateDecision(choice, btn){
     if(pg.gate_type==="confirm_code" && quality){
       if(!quality.dataset.sha){ toast("请等待质量报告加载完成或重试","err"); return; }
       const rows=qRead(quality);
+      if(rows.some(i=>i.action==="revise")&&(decision!=="reject"||rows.some(i=>i.action!=="revise"))){
+        toast("请单独提交修订，并选择退回复测","err"); return;
+      }
       if(decision!=="reject" && rows.some(i=>i.action==="fix")){
         toast("有需要整改的项目，请选择退回开发","err"); return;
       }

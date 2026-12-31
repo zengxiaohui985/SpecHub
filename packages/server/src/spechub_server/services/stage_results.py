@@ -48,7 +48,7 @@ def stage_result(role: str, output: Any) -> dict[str, Any]:
             file_count=len(files),
         )
     elif role == "code-review":
-        items = rows("open_findings")
+        items = rows("open_findings") + rows("sql_open_findings")
         result.update(
             conclusion=text(output.get("review_conclusion") or output.get("review_verdict"), 100),
             finding_count=len(items),

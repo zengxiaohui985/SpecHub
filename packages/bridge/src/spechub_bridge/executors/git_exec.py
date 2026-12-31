@@ -483,6 +483,7 @@ def build_review_snapshot(
     git_bases: dict[str, str] | None = None,
     extra_noise: list[str] | None = None,
     include_untracked_texts: bool = False,
+    include_actions: bool = False,
 ) -> dict[str, Any]:
     """Read-only snapshot + cryptographic `code_tree_sha` fingerprint (raw diff NEVER leaves local machine!)."""
     code_tree_sha: dict[str, dict[str, str]] = {}
@@ -542,6 +543,19 @@ def build_review_snapshot(
             "untracked_files": untracked,
             "diff_text": diff_committed_and_work,
         }
+        if include_actions:
+            # Ask Git for status rather than inferring a deletion from an empty diff.
+            parts = iter(_run_git(r_path, ["diff", "--name-status", "-z", merge_base]).split("\0"))
+            actions = {name: "新增" for name in untracked}
+            for status in parts:
+                if not status:
+                    break
+                name = next(parts, "")
+                if status[0] in "RC":
+                    name = next(parts, "")
+                actions[name] = {"M": "修改", "A": "新增", "D": "删除", "T": "类型变更",
+                                 "R": "重命名", "C": "新增"}.get(status[0], "待核对")
+            snap_entry["file_actions"] = {f: actions.get(f, "待核对") for f in all_changed}
         if include_untracked_texts:
             snap_entry["untracked_texts"] = untracked_texts
             snap_entry["unreadable_untracked_files"] = unreadable_untracked
@@ -571,12 +585,41 @@ def _resolve_merge_base(repo_dir: Path, hint: str) -> str:
     return _run_git(repo_dir, ["rev-parse", "HEAD"]).strip()
 
 
+def _legacy_stage_paths(dirty_lines, extra_noise):
+    stage_paths: list[str] = []
+    for ln in dirty_lines:
+        raw_p = ln[3:].strip()
+        if " -> " in raw_p:
+            old_p, new_p = raw_p.split(" -> ", 1)
+            stage_paths.extend([_strip_dot_slash(old_p), _strip_dot_slash(new_p)])
+        else:
+            stage_paths.append(_strip_dot_slash(raw_p))
+    return list(dict.fromkeys(p for p in stage_paths if p and not _is_noise_path(p, extra_noise)))
+
+
+def _git_paths(repo, *args):
+    # Avoid display quoting and pathspec interpretation for user-controlled filenames.
+    return set(_run_git(repo, [*args, "-z"]).split("\0")) - {""}
+
+
+def _planned_paths(repo, plan, extra_noise):
+    included, excluded = set(plan["files"]), set(plan["excluded"])
+    untracked = _git_paths(repo, "ls-files", "--others", "--exclude-standard")
+    tracked = _git_paths(repo, "diff", "--name-only", "HEAD")
+    dirty = {p for p in tracked | untracked if not _is_noise_path(p, extra_noise)} - excluded
+    if not included or included & excluded or not excluded <= untracked or not dirty <= included:
+        raise BridgeError("DELIVERY_SCOPE_MISMATCH", "工作区文件与授权范围不一致，保留本地文件并停止提交。")
+    unstaged = _git_paths(repo, "diff", "--name-only")
+    return dirty, sorted((unstaged | untracked) & dirty)
+
+
 def commit_and_push_repos(
     *,
     change_repos: list[str],
     code_roots: list[str],
     expected_branch: str,
     approved_code_tree_sha: dict[str, Any],
+    plans: dict[str, Any] | None = None,
     commit_message: str,
     track_id: str,
     store: LocalBridgeStore,
@@ -589,7 +632,9 @@ def commit_and_push_repos(
     if not approved_code_tree_sha:
         raise BridgeError("CODE_TREE_MISSING", "缺少确认点③锁定的 code_tree_sha 代码指纹，拒绝提交。")
 
-    # Phase 1: Preflight ALL repos BEFORE writing any commit or push (all-or-nothing!)
+    if plans is not None and set(plans) != set(change_repos):
+        raise BridgeError("DELIVERY_SCOPE_MISMATCH", "授权工程与交付计划不一致。")
+    # Phase 1: Preflight ALL repos BEFORE writing any commit or push.
     live_snap = build_review_snapshot(repos=change_repos, code_roots=code_roots, extra_noise=extra_noise, git_bases=git_bases)
     snap_by_repo = {s["repo"]: s for s in live_snap["snapshots"]}
     preflight: list[dict[str, Any]] = []
@@ -608,12 +653,15 @@ def commit_and_push_repos(
             raise BridgeError("GIT_BASE_MISMATCH", f"{r_name} 授权与锁定基线不一致。")
         expected_sha = str(expected_info.get("diff_sha256") or "")
         actual_info = live_snap["code_tree_sha"].get(r_name) or {}
-        dirty_lines = _porcelain_dirty_lines(r_path, extra_noise)
-        raw_staged = [
-            _strip_dot_slash(p)
-            for p in _run_git(r_path, ["diff", "--cached", "--name-only"]).splitlines()
-            if p.strip()
-        ]
+        plan = plans[r_name] if plans is not None else None
+        if plan is not None:
+            if push_remote and not _has_origin(r_path):
+                raise BridgeError("DELIVERY_INCOMPLETE", f"{r_name} 缺少 origin，无法执行已授权推送。")
+            dirty_lines, to_add = _planned_paths(r_path, plan, extra_noise)
+        else:
+            dirty_lines = _porcelain_dirty_lines(r_path, extra_noise)
+            to_add = None
+        raw_staged = _git_paths(r_path, "diff", "--cached", "--name-only")
         head_sha = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
         head_tree = _run_git(r_path, ["rev-parse", "HEAD^{tree}"]).strip()
         prev_rec = store.get_delivery_commit(track_id, r_name)
@@ -637,6 +685,10 @@ def commit_and_push_repos(
                 )
             # P0-3: Block commit if index ALREADY holds pre-staged noise or files outside approved snapshot!
             approved_files = {_strip_dot_slash(f) for f in (snap_by_repo.get(r_name, {}).get("changed_files") or [])}
+            if plan is not None:
+                if approved_files != set(plan["files"]) | set(plan["excluded"]):
+                    raise BridgeError("DELIVERY_SCOPE_MISMATCH", "确认清单与实际变更不一致。")
+                approved_files = set(plan["files"])
             unexpected_staged = [
                 sp for sp in raw_staged if _is_noise_path(sp, extra_noise) or sp not in approved_files
             ]
@@ -654,6 +706,8 @@ def commit_and_push_repos(
                 "remote_url": remote_url,
                 "expected_sha": expected_sha,
                 "dirty_lines": dirty_lines,
+                "to_add": to_add,
+                "message": plan["commit_message"] if plan is not None else commit_message,
                 "already_committed": already_committed,
                 "already_pushed": bool(already_committed and prev_rec and prev_rec.get("pushed")),
             }
@@ -670,23 +724,15 @@ def commit_and_push_repos(
         if not item["already_committed"]:
             dirty_lines = item["dirty_lines"]
             if dirty_lines:
-                stage_paths: list[str] = []
-                for ln in dirty_lines:
-                    raw_p = ln[3:].strip()
-                    if " -> " in raw_p:
-                        old_p, new_p = raw_p.split(" -> ", 1)
-                        stage_paths.extend([_strip_dot_slash(old_p), _strip_dot_slash(new_p)])
-                    else:
-                        stage_paths.append(_strip_dot_slash(raw_p))
-                stage_paths = list(dict.fromkeys(p for p in stage_paths if p and not _is_noise_path(p, extra_noise)))
+                stage_paths = item["to_add"]
+                if stage_paths is None:
+                    stage_paths = _legacy_stage_paths(dirty_lines, extra_noise)
                 for i in range(0, len(stage_paths), 100):
                     batch = stage_paths[i : i + 100]
-                    _run_git(r_path, ["add", "-A", "--", *batch])
-                final_staged = [
-                    _strip_dot_slash(p)
-                    for p in _run_git(r_path, ["diff", "--cached", "--name-only"]).splitlines()
-                    if p.strip()
-                ]
+                    _run_git(r_path, ["--literal-pathspecs", "add", "-A", "--", *batch])
+                final_staged = _git_paths(r_path, "diff", "--cached", "--name-only")
+                if plans is not None and final_staged != dirty_lines:
+                    raise BridgeError("UNEXPECTED_STAGED_FILES", "暂存区与确认清单不符，已停止提交。")
                 staged_noise = [sp for sp in final_staged if _is_noise_path(sp, extra_noise)]
                 if staged_noise:
                     raise BridgeError(
@@ -695,7 +741,7 @@ def commit_and_push_repos(
                         details={"repo": r_name, "unexpected_staged": staged_noise},
                     )
                 if final_staged:
-                    _run_git(r_path, ["commit", "-m", commit_message])
+                    _run_git(r_path, ["commit", "-m", item["message"]])
 
         commit_sha = _run_git(r_path, ["rev-parse", "HEAD"]).strip()
         tree_sha = _run_git(r_path, ["rev-parse", "HEAD^{tree}"]).strip()

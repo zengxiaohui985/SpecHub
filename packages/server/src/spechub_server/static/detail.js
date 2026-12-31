@@ -66,12 +66,49 @@ function gateHistory(tr){
   return `<section class="stage-page"><h2>确认记录</h2>
     ${groups||`<div class="empty">${tr?"暂无确认记录":"正在加载确认记录…"}</div>`}</section>`;
 }
+function requirementReading(t,tr,docs){
+  const original=docs.find(d=>d.rel_path==="01-requirement/req.md"&&!d.track_id);
+  const report=docs.find(d=>d.rel_path==="tracks/"+t.track_key+"/01-analysis/requirement.html");
+  const expected=t.pending_gate?.payload?.requirement_review?.source_sha;
+  const stale=expected&&original?.sha256&&original.sha256!==expected;
+  const notes=docs.filter(d=>d.rel_path==="tracks/"+t.track_key+"/01-scope-decisions.md"||
+    d.rel_path==="01-requirement/clarifications.md");
+  const scope=WORKFLOW.find(step=>step.key==="confirm_design_scope");
+  const history=stageHistory(scope,tr,t.pending_gate?.gate_id,true);
+  const link=(doc,title,missing)=>doc?.artifact_id
+    ? `<button type="button" class="btn btn-sm" data-act="pick-art-open" data-aid="${esc(doc.artifact_id)}">${title} ${detailIcon("right",14)}</button>`
+    : `<button type="button" class="btn btn-sm" disabled>${title} · ${missing}</button>`;
+  return `<section class="req-reading" aria-label="需求资料">
+    ${link(original,"原始需求","未同步")}
+    ${link(stale?null:report,"需求分析报告",stale?"已过期":"暂无")}
+    <details data-round="req-notes-${esc(t.pending_gate?.gate_id||t.track_id)}">
+      <summary class="btn btn-sm">补充与确认记录</summary>
+      <div class="req-notes">
+        ${notes.map(d=>link(d,d.rel_path.endsWith("clarifications.md")?"需求补充澄清":"本端范围补充")).join("")}
+        ${history||(!notes.length?`<p class="task-muted">${tr?"暂无已提交的补充或确认记录":"正在读取确认记录…"}</p>`:"")}
+      </div>
+    </details>
+    ${stale?'<p class="task-muted">原文已更新，请退回重提并核对新报告。</p>':""}
+  </section>`;
+}
+function requirementSummary(review){
+  const names={question:"业务待定",conflict:"材料冲突",missing:"材料缺失",investigate:"设计核实"};
+  const issues=Array.isArray(review.issues)?review.issues:[];
+  const preserve=Array.isArray(review.preserve)?review.preserve:[];
+  return `<section class="req-review">
+    <h3>需求分析</h3><p>${esc(review.goal)}</p>
+    <div class="req-count">${Number(review.rules)} 条规则 · ${Number(review.scenarios)} 个验收场景 · ${issues.length} 项待核实</div>
+    ${preserve.length?`<h4>必须保留</h4><ul>${preserve.map(text=>`<li>${esc(text)}</li>`).join("")}</ul>`:""}
+    ${issues.length?`<h4>待核实事项</h4>${issues.map(q=>`<div class="req-issue"><strong>${esc(names[q.kind]||"待核实")}</strong><div>${esc(q.question)}<small>${esc(q.impact)}</small></div></div>`).join("")}
+    <div class="req-count">可以在确认时补充业务口径。确认原文不会自动采纳推导或建议。</div>`:""}
+  </section>`;
+}
 function stageDocs(key,docs){
   return docs.filter(a=>{
     const p=String(a.rel_path||"").toLowerCase();
     const scope=p.endsWith("01-scope-decisions.md");
-    if(key==="requirement")return p.includes("01-requirement/");
-    if(key==="confirm_design_scope")return scope||p.includes("01-requirement/");
+    if(key==="requirement")return p.includes("01-requirement/")||p.includes("/01-analysis/");
+    if(key==="confirm_design_scope")return scope||p.includes("01-requirement/")||p.includes("/01-analysis/");
     if(key==="design"||key==="confirm_design")return p.includes("02-design/")||scope;
     if(key==="development")return p.includes("03-development/")||p.includes("self-check")||/\.(diff|patch)$/.test(p);
     if(key==="code-review")return p.includes("03-review/");
@@ -109,16 +146,21 @@ function stageHistory(st,tr,omitGate,grouped=false){
     ${list.map((r,i)=>{
       const decision=DECISION_LABELS[r.decision]||({pending:"待确认",expired:"已失效",deferred:"暂缓提交"})[r.status]||r.status;
       const badge=st.gate?`<span class="badge ${r.decision==="approve"?"b-ok":r.decision==="reject"?"b-err":"b-warn"}">${esc(decision)}</span>`:runStatusBadge(r.status);
+      const scopeNote=st.key==="confirm_design_scope"&&r.decision==="approve"?r.scope_notes:"";
       const time=fmtShortTs(r.decided_at||r.created_at||r.started_at);
       const meta=st.gate?[({web:"网页端",terminal:"终端"})[r.channel],r.wait_ms?"等待 "+fmtDur(r.wait_ms):null]:[r.model_name,fmtDur(r.duration_ms),fmtTok(r.total_tokens||0)+" tok"];
       return `<details class="round-row" data-round="${esc(r.gate_id||r.run_id||r.execution_id||st.key+(list.length-i))}" ${i===0||st.gate&&!grouped?"open":""}>
         <summary><b>第 ${list.length-i} 轮</b> ${badge} <span>${esc(time)}　${esc(meta.filter(Boolean).join(" · "))}</span></summary>
-        <div class="round-body">${st.gate?`${r.comment?`<div class="gate-comment">处理意见　${esc(r.comment)}</div>`:""}<p>${esc(r.summary||"未提供摘要")}</p>`:stageOutputs(r.result)||""}
+        <div class="round-body">${st.gate?`${scopeNote?`<div class="gate-comment">范围补充　${esc(scopeNote)}</div>`:""}${r.comment&&r.comment!==scopeNote?`<div class="gate-comment">处理意见　${esc(r.comment)}</div>`:""}<p>${esc(r.summary||"未提供摘要")}</p>`:stageOutputs(r.result)||""}
         ${!st.gate&&r.execution_id?`<small class="mono">${esc(r.execution_id)}</small>`:""}</div></details>`;
     }).join("")}</section>`;
 }
 function stagePage(st,s,t,tr,docs){
-  const materials=stageDocs(st.key,docs);
+  const scopePage=st.key==="confirm_design_scope"||st.key==="requirement";
+  const materials=stageDocs(st.key,docs).filter(a=>!scopePage||![
+    "01-requirement/req.md","01-requirement/clarifications.md",
+    "tracks/"+t.track_key+"/01-analysis/requirement.html","tracks/"+t.track_key+"/01-scope-decisions.md"
+  ].includes(a.rel_path));
   const history=stageHistory(st,tr);
   const paired={requirement:"confirm_design_scope",design:"confirm_design",development:"confirm_code",delivery:"git_authorize"}[st.key];
   const related=paired&&WORKFLOW.find(row=>row.key===paired);
@@ -129,10 +171,11 @@ function stagePage(st,s,t,tr,docs){
       <button type="button" class="task-link phase-close" data-act="detail-tab" data-tab="overview">进展总览 ${detailIcon("right")}</button>
     </div>
     ${st.key==="test-analysis"&&t.workflow?.test_progress?`<p>静态分析 · ${testProgressText(t.workflow.test_progress,t.workflow.test==="completed")}</p>`:""}
-    ${history}
+    ${scopePage?requirementReading(t,tr,docs):""}
+    ${st.key==="confirm_design_scope"?"":history}
     ${materials.length?`<h3>相关文档 · ${materials.length}</h3>${docList(materials,s)}`:""}
-    ${!history&&!materials.length?`<div class="empty">${!tr?"正在读取记录…":st.active?"等待本轮执行结果":"此节点暂无记录"}</div>`:""}
-    ${related?stageHistory(related,tr):""}
+    ${!scopePage&&!history&&!materials.length?`<div class="empty">${!tr?"正在读取记录…":st.active?"等待本轮执行结果":"此节点暂无记录"}</div>`:""}
+    ${related&&!scopePage?stageHistory(related,tr):""}
   </section>`;
 }
 function summaryCards(t,tr){
@@ -246,13 +289,16 @@ function bindGateMenu(form,pg){
   };
   const refresh=()=>{
     const choice=selected(), action=choice?.decision;
-    const labels={approve:pg.gate_type==="git_authorize"?"授权提交并推送":"确认通过",
+    const labels={approve:pg.gate_type==="git_authorize"?(choice?.label||"授权提交并推送"):"确认通过",
       reject:"确认退回",tweak:"确认微调",defer:"暂缓提交",cancel:"作废整个需求…"};
+    if(form.dataset.revise==="1")labels.reject="批准修订并复测";
     const needsUnlock=!!unlock&&action==="reject"&&!form.querySelector("#cf-unlock-req").checked;
     submit.disabled=!choice||needsUnlock;
     submit.className="btn "+(action==="cancel"?"btn-err-solid":"btn-pri");
     submit.textContent=needsUnlock?"退回前请确认解锁共享原文":choice?`选项 ${choice.index} · ${labels[action]}`:"请先选择处理方式";
     panel.querySelector(".choice-effect").textContent=[...new Set([choice?.effect,choice?.description].filter(Boolean))].join(" · ");
+    if(form.dataset.revise==="1"&&action==="reject")
+      panel.querySelector(".choice-effect").textContent="仅复测批准修订的用例，原预期和历史结论保留。";
     const comment=choice?.comment;
     suggest.hidden=!["reject","tweak"].includes(action)||!comment||/<[^>]+>|【请|待填写/.test(comment)||!!notes.value.trim();
     if(unlock)unlock.hidden=action!=="reject";
@@ -278,9 +324,11 @@ function bindGateMenu(form,pg){
     finally{menu.disabled=false;refresh()}
   };
   form.addEventListener("quality-change",event=>{
+    form.dataset.revise=event.detail.revisions?"1":"0";
     for(const c of pg.choices||[]){
       const radio=menu.querySelector("#cf-choice-"+c.index);
-      radio.disabled=!!c.disabled_reason||(event.detail.fixes>0&&["approve","tweak"].includes(c.decision));
+      radio.disabled=!!c.disabled_reason||((event.detail.fixes>0||event.detail.revisions>0)&&["approve","tweak"].includes(c.decision));
+      if(radio.disabled)radio.checked=false;
     }
     refresh();
   });

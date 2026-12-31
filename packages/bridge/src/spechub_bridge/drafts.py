@@ -9,11 +9,18 @@ from spechub_content.case_suite import CATEGORIES, PRIORITIES
 from .local_store import BridgeError
 
 
-def template(checks):
-    return dict(allowed_check_ids=sorted(checks), points=[dict(id="P1", rule="业务规则", basis="需求位置")],
+def template(checks, version=None):
+    result = dict(allowed_check_ids=sorted(checks), points=[dict(id="P1", rule="业务规则", basis="需求位置")],
                 categories=list(CATEGORIES), priorities=list(PRIORITIES),
                 cases=[dict(point_ids=["P1"], module="业务模块", title="触发条件与行为", category="正常流程",
                             priority="P1", preconditions=[], input={}, steps=["具体操作"], expected="可观察结果")])
+    if version == 3:
+        from spechub_content.testing import METHODS
+        result.update(methods=list(METHODS), excluded_checks={})
+        result["cases"][0].update(method="行为场景", expectations=[
+            dict(id="A1", kind="result", expected="可观察结果"),
+            dict(id="A2", kind="forbidden", expected="拒绝后不得产生新记录")])
+    return result
 
 
 def key(field, item):
@@ -126,7 +133,7 @@ class Drafts:
         errors = diagnostics(kind, obj, checks, required)
         exc.details.update(errors=list(dict.fromkeys([exc.message, *errors])))
         if kind == "plan":
-            exc.details["test_template"] = template(checks)
+            exc.details["test_template"] = template(checks, 3 if obj.get("schema_version") == "3.0" else None)
         else:
             exc.details["required_rule_codes"] = required
         if len(json.dumps(obj, ensure_ascii=False).encode()) > 1024 * 1024:

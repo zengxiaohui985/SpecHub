@@ -5,7 +5,6 @@ Contract generation is 100% Swagger-free: models extract neutral JSON directly f
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from typing import Any
@@ -19,13 +18,8 @@ _JAVA_CLASS_RE = re.compile(r"\bcom\.[a-z0-9_]+\.[a-z0-9_.]+\.(?:service|mapper|
 
 
 def compute_api_preview_hash(target_group: str, publish_mode: str, apis: list[dict[str, Any]]) -> str:
-    canonical = json.dumps(
-        {"target_group": target_group, "publish_mode": publish_mode, "apis": apis},
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    from spechub_content.delivery import preview_hash
+    return preview_hash(target_group, publish_mode, apis)
 
 
 def validate_contract_redlines(apis: list[dict[str, Any]]) -> None:
@@ -140,7 +134,11 @@ def neutral_to_openapi3(apis: list[dict[str, Any]], target_group: str, publish_m
 
         op: dict[str, Any] = {
             "summary": api["name"],
-            "description": api.get("description", ""),
+            "description": "\n\n".join(filter(None, [api.get("description", "")] + [
+                label + "　" + api[field] for field, label in (
+                    ("validation", "参数校验"), ("errors", "异常与错误码"),
+                    ("request_example", "请求示例"), ("response_example", "响应示例"))
+                if isinstance(api.get(field), str) and api[field]])),
             "tags": [target_group, status_tag],
             "deprecated": is_deprecated,
             "parameters": params,

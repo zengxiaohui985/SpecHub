@@ -112,7 +112,20 @@ def test_quality_confirmation(tmp_path, width):
    expect($("cf-notes").value==="回查"&&$("cf-choice-2").disabled,"restore decision");
    t.current_stage="SCOPE_CONFIRMING";
    t.pending_gate={gate_type:"confirm_design_scope",gate_id:"g2",choices:sample.menus.confirm_design_scope,payload:{}};
+   t.pending_gate.payload.requirement_review={goal:"保留补正",rules:2,scenarios:3,preserve:["继续补正"],
+     issues:[{kind:"question",question:"结束日包含吗？",impact:"<img src=x>"}]};
    state.stories[0].project_repos=["a","b","project_"+"x".repeat(60)];
+   renderDetailView();
+   expect(el(".req-review").textContent.includes("结束日包含吗？")&&!el(".req-review img"),"analysis");
+   expect(stageDocs("requirement",[{rel_path:"tracks/backend/01-analysis/requirement.html"}]).length===1,"report");
+   expect(el(".req-reading button:disabled")&&el(".req-notes").textContent.includes("暂无已提交"),"empty reading");
+   state.artifactsData=[
+     {artifact_id:"source",rel_path:"01-requirement/req.md",version:1},
+     {artifact_id:"wrong",rel_path:"tracks/frontend/01-analysis/requirement.html",version:1},
+     {artifact_id:"report",rel_path:"tracks/backend/01-analysis/requirement.html",version:1},
+     {artifact_id:"notes",rel_path:"01-requirement/clarifications.md",version:1}];
+   state.traceData={runs:[],gates:[{gate_type:"confirm_design_scope",gate_id:"prior",decision:"approve",
+     scope_notes:"补正照常 <img>",comment:"补正照常 <img>"}]};
    renderDetailView();
    expect(!$("cf-notes").value,"draft leak");
    expect(!el(".task-danger")&&label(3)==="作废整个需求","cancel duplicated");
@@ -120,6 +133,18 @@ def test_quality_confirmation(tmp_path, width):
    $("cf-notes").value="仅做后端";
    input($("cf-notes"));
    el("[data-repo-chk=b]").click();
+   el(".req-reading summary").click();
+   expect(el(".req-notes").offsetHeight>0&&el(".req-notes [data-aid=notes]"),"clarifications");
+   expect(!el(".req-notes img")&&el(".req-notes").textContent.split("补正照常").length===2,"confirmed scope");
+   expect(!el(".req-notes").textContent.includes("仅做后端"),"unsubmitted draft shown");
+   fit();
+   for(const id of ["source","report"]){
+     el(".req-reading [data-aid="+id+"]").click();
+     expect(state.selectedArtifactId===id&&el(".req-back"),"reader");
+     el(".req-back").click();
+     expect($("cf-notes").value==="仅做后端","draft after preview");
+   }
+   state.artifactsData=[];
    fit();
    for(const tab of ["artifacts","metrics","overview","confirm"]){
      setDetailTab(tab);

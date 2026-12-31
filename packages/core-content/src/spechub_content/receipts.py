@@ -42,7 +42,8 @@ def parse_receipt(text: str, *, execution_id: str, run_id: str, role: str,
     outcome = obj.get("outcome")
     if outcome not in ("succeeded", "failed", "need_human"):
         raise ReceiptError("RECEIPT_OUTCOME_INVALID", "回执必须明确填写 outcome，取值 succeeded、failed 或 need_human。")
-    if outcome == "succeeded" and role == "code-review":
+    if outcome == "succeeded" and role == "code-review" and not (
+            (_context.get("specialist") or {}).get("review_template") == 2):
         if (obj.get("review_conclusion") not in ("评审通过", "需人工确认", "评审不通过")
                 or not isinstance(obj.get("code_tree_sha"), dict)
                 or not isinstance(obj.get("report_paths"), (dict, list)) or not obj["report_paths"]
@@ -63,7 +64,7 @@ def expected_review_conclusion(severity_counts: dict[str, int]) -> str:
 
 
 def specialist_errors(obj, role, *, repos, loaded=(), catalog=None, exempted=(),
-                      changed=None, probes=None, open_codes=()):
+                      changed=None, probes=None, open_codes=(), review_v2=False):
     """Collect correctable errors in one pass. No inferred professional judgements."""
     from collections import Counter
     from spechub_content.quality import design_checks, evidence_id, evidence_path, validate_items
@@ -144,6 +145,10 @@ def specialist_errors(obj, role, *, repos, loaded=(), catalog=None, exempted=(),
                 else:
                     counts[sev] += 1
             expected = expected_review_conclusion(counts)
+            if review_v2 and verdict == "review_conclusion" and "code_review_conclusion" in obj:
+                verdict = "code_review_conclusion"
+            if review_v2 and verdict == "sql_review_conclusion" and not rows and obj.get(verdict) == "不适用":
+                continue
             if obj.get(verdict) != expected:
                 issue(verdict, "与问题严重度不一致", expected=expected)
         return errors

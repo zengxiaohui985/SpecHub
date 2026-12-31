@@ -57,7 +57,7 @@ def project(res, tool, level):
     elif tool == "task_record" and level == "summary":
         data.pop("usage_recorded", None)
         if data.get("test_analysis_decision"):
-            data["test_analysis_decision"] = pick(data["test_analysis_decision"], "depth reason skip_code")
+            data["test_analysis_decision"] = pick(data["test_analysis_decision"], "depth reason skip_code design_delta")
     elif tool == "test_plan_save" and level == "summary":
         data.pop("path", None)
     return {**res, "data": data}

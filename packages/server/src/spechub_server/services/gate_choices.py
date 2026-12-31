@@ -53,6 +53,10 @@ def gate_choices(gate_type: str, payload: dict[str, Any]) -> list[dict[str, Any]
             reason = "当前环节不支持该操作"
         effect = ("终止前后端全部任务" if decision == "cancel" else
                   actions.get(decision, ("", ""))[1])
+        if gate_type == "git_authorize" and decision == "approve" and (payload.get("delivery_plan") or {}).get("commit_only"):
+            label, effect = "仅授权本地提交", "只在本地提交代码，不推送或创建合并请求"
+        if gate_type == "git_authorize" and decision == "approve" and (payload.get("delivery_plan") or {}).get("api_preview_hash"):
+            effect += "，并授权同步本轮最终接口文档"
         result.append({
             "index": index, "label": label or "未命名选项", "decision": decision,
             "description": str(row.get("description") or "").strip(),

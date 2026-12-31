@@ -325,10 +325,14 @@ def normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(cases, list) or not cases:
         raise BridgeError("INVALID_TEST_PLAN", "test-plan 必须包含非空 cases 数组（首轮业务预期用例）。")
 
-    strict = plan.get("schema_version") == "2.0"
+    v3 = plan.get("schema_version") == "3.0"
+    strict = v3 or plan.get("schema_version") == "2.0"
     if strict:
         try:
             validate_template(plan)
+            if v3:
+                from spechub_content.testing import check_plan
+                check_plan(plan)
         except ValueError as exc:
             raise BridgeError("INVALID_TEST_PLAN", str(exc)) from exc
 
@@ -369,6 +373,7 @@ def normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
         norm_cases.append(
             {
                 "id": cid,
+                **({k: c[k] for k in ("method", "expectations", "no_effect_reason") if k in c} if v3 else {}),
                 **({k: c[k] for k in ("module", "category")} if strict else {}),
                 **({"check_id": c["check_id"]} if "check_id" in c else {}),
                 "point_ids": [str(p) for p in pids],
@@ -384,7 +389,8 @@ def normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
         )
 
     normalized = {
-        "schema_version": "2.0" if strict else "1.0",
+        "schema_version": plan["schema_version"] if strict else "1.0",
+        **({"excluded_checks": plan.get("excluded_checks", {})} if v3 else {}),
         "points": norm_points,
         "cases": norm_cases,
         "open_questions": [str(q) for q in (plan.get("open_questions") or []) if str(q).strip()],
@@ -546,7 +552,7 @@ def render_test_analysis_report(
     plan_sha = _sha256(_canonical_json(plan_data))
 
     try:
-        result = expand(plan_data, result, (test_scope or {}).get("mode") == "retest")
+        result = expand(plan_data, result, (test_scope or {}).get("mode") in ("retest", "supplement"))
     except ValueError as exc:
         raise BridgeError("TEST_SUITE_CONFLICT", str(exc)) from exc
 
@@ -855,6 +861,12 @@ def render_test_analysis_report(
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise BridgeError("TEST_SUITE_CONFLICT", str(exc)) from exc
         final_result.update(progress=suite["progress"], ledger=suite["rows"])
+        if plan_data.get("schema_version") == "3.0":
+            from spechub_content.testing import summary
+            final_result.update(summary(cases), schema_version="3.0", test_strategy=test_scope["test_strategy"],
+                                excluded_checks=plan_data.get("excluded_checks", {}),
+                                history=[r for r in test_scope.get("history", []) if r["id"] in case_map],
+                                revisions=test_scope.get("revisions", {}), branch=test_scope.get("branch"))
 
     output_dir.mkdir(parents=True, exist_ok=True)
     result_path = output_dir / "test-result.json"

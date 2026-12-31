@@ -4,6 +4,10 @@ Spec-Driven Multi-Client Collaborative AI Engineering Platform (`OpenCode 1.18+ 
 
 > 📖 **新手配置与使用说明**：哪些账号/Token 必填、各自干什么用、如何获取与日常启动命令，请直接查看 **[docs/配置与使用指南.md](docs/配置与使用指南.md)**。
 
+[V2 六角色协作与交付流程](docs/V2架构.md) · [Windows 客户端更新](scripts/windows/README.md)
+
+升级 V2 时请先更新服务端，再退出 OpenCode 1.x，运行安装目录下的 `client\update.cmd`。看到 `SpecHub updated. Restart OpenCode 1.x.` 后重新启动 OpenCode，使用新会话发起需求。Windows 更新包的 `release.json` 中，`source` 对应构建时的 `main` 提交。
+
 ## Packages
 
 - `packages/server` (`spechub-server`): FastAPI + PostgreSQL 11-table state machine, 4 confirmation gates, long-polling, spec governance, metrics & embedded Web portal (`/board`, `/admin`).
