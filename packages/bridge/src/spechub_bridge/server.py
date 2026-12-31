@@ -712,6 +712,9 @@ class SpecHubBridgeRuntime:
                 if isinstance(workspace, dict):
                     workspace["planned_branch"] = planned_branch
             data["bridge_code_version"] = BRIDGE_CODE_VERSION
+            if engine == "opencode1":
+                data["next_action"] = dict(type="start_subagent", tool="task",
+                                           subagent_type=f"spechub-{role}", track_id=track_id)
             self._prepare_handoff(data, ws_dir, baseline if contract else None)
 
             # The Run is committed. An optional backfill watcher must never hide
@@ -2735,7 +2738,7 @@ def create_mcp_server(runtime: SpecHubBridgeRuntime | None = None) -> MCPServer:
         scope: dict[str, Any] | None = None,
         level: Level = "summary",
     ) -> str:
-        """Dispatch a sub-agent role with CAS version check and receive `execution_id`, `run_token`, `workspace_dir`, and `receipt_rel_path`."""
+        """Reserve a Run and receive execution_id, run_token, workspace_dir and receipt_rel_path. For opencode1 immediately invoke native task once. Never print its arguments or run_token."""
         return _wrap(project(rt.task_dispatch(
                 track_id=track_id,
                 role=role,

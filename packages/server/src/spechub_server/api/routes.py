@@ -4923,6 +4923,7 @@ async def track_trace(
                     "execution_id": r.execution_id,
                     "engine": r.engine,
                     "engine_session_id": r.engine_session_id,
+                    "spec_acknowledged": r.spec_ack_at is not None,
                     "model_name": r.model_name or "unknown",
                     "status": r.status,
                     "input_tokens": r.input_tokens,

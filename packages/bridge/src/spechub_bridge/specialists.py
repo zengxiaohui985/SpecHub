@@ -191,6 +191,14 @@ def preflight(cfg, manager, ctx, obj, guard, store):
             errors.extend(design.validate(obj, repos, references, proofs))
             obj["design_evidence_sha"] = design.fingerprint(obj, proofs)
             obj["design_layout"] = 2
+            # JSON objects lose their order in both the receipt and PostgreSQL.
+            # Preserve the author's section sequence as arrays, like logic steps.
+            detail = obj["design"].get("detail") or {}
+            obj.setdefault("design_section_order", [list(f["specifics"]) for f in detail.get("features", [])])
+            try:
+                design.ordered_view(obj)
+            except ValueError as exc:
+                errors.append(dict(field="design_section_order", reason=str(exc)))
     if errors:
         guard.reject(ctx, obj, errors, tree)
 

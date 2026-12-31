@@ -26,7 +26,7 @@ def inspection(data, level):
     out["test_analysis"] = pick(data.get("test_analysis"), "status depth conclusion progress counts last_error is_stale questions")
     active = data.get("active_run")
     if active:
-        out["active_run"] = pick(active, "run_id execution_id role engine receipt_status local_receipt_ready "
+        out["active_run"] = pick(active, "run_id execution_id role engine engine_session_id spec_acknowledged receipt_status local_receipt_ready "
                                  "local_receipt_outcome local_receipt_error handoff_status handoff_rel_path handoff_warning")
         if active.get("handoff_status") == "inline":
             out["active_run"]["handoff"] = active.get("handoff")

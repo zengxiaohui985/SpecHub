@@ -119,7 +119,8 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
         assert submit(des, **fields)["code"] == "RECEIPT_INCOMPLETE"
         plan["detail"] = dict(scope="提交入口", clarifications=[], architecture="审核时做条件更新",
             features=[dict(name="审核", entry="submit", current="直接写入", logic=["按状态更新"],
-                           failures=["重复审核拒绝"], decision_ids=["D1"], specifics={"并发": ["只更新一次"]})],
+                           failures=["重复审核拒绝"], decision_ids=["D1"],
+                           specifics={"Z并发与兼容": ["只更新一次"], "A校验": ["核实条件"]})],
             contracts=[], data=["复用现有状态字段"], operations=["应用回退"],
             files=[dict(path="sample/src/BornService.java", action="修改", purpose="审核前校验")])
         invalid = submit(des, **fields)
@@ -134,6 +135,7 @@ def test_specialist_round(tmp_path, monkeypatch, nested):
             text = doc["content_text"]
             assert text.index("功能详细设计") < text.index("计划改动文件")
             assert text.count("并发到达") == 1
+            assert text.index("Z并发与兼容") < text.index("A校验")
             assert "并发到达" in doc["content_text"] and "只更新一次" in doc["content_text"]
         bad = rt.task_dispatch(track_id=tid, role="development", expected_version=ver,
                                scope=dict(base_ref="no-such-ref"), engine="opencode1")

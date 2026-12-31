@@ -21,6 +21,8 @@ from spechub_content.compiler import compile_opencode_target
 class LateDecision(Scenario):
     gate = None
     resumed = 0
+    missed = False
+    reminders = 0
 
     def reply(self, message, tools):
         if "spechub_gate_wait" in tools:
@@ -31,6 +33,14 @@ class LateDecision(Scenario):
                 if text.startswith("{"):
                     result = json.loads(text)
                     data = result.get("data", {})
+                    if self.missed and "run_token" in data:
+                        self.run = data
+                        assert data["next_action"]["type"] == "start_subagent"
+                        return f'subagent_type=spechub-requirement {data["execution_id"]} rt_FakeSecret'
+                    if self.reminders and "track" in data and not self.resumed and not self.sessions:
+                        assert data["active_run"]["execution_id"] == self.run["execution_id"]
+                        return "task", dict(description="核对需求", subagent_type="spechub-requirement",
+                                            prompt="PROBE-CHILD " + self.run["execution_id"])
                     if data.get("status") == "pending" and "auto_wake" not in data:
                         self.gate = data
                         return "WAITING"
@@ -39,6 +49,11 @@ class LateDecision(Scenario):
                         assert data["track"]["change_repos"] == ["after-edit"]
                         self.done = True
                         return "RESUMED"
+            elif "未启动子代理" in str(message):
+                self.reminders += 1
+                assert self.reminders == 1 and self.run["execution_id"] in str(message)
+                assert self.run["run_token"] not in str(message)
+                return "spechub_workflow_next", dict(track_id=self.tid)
             elif "网页确认已拍板" in str(message):
                 self.resumed += 1
                 return "spechub_workflow_next", dict(track_id=self.tid)
@@ -52,7 +67,8 @@ def free_port():
 
 
 @pytest.mark.skipif(not os.getenv("SPECHUB_TEST_OPENCODE1"), reason="native OpenCode 1.x opt-in")
-def test_native_1x_late_web_scope(tmp_path, monkeypatch):
+@pytest.mark.parametrize("missed", [False, True])
+def test_native_1x_late_web_scope(tmp_path, monkeypatch, missed):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     binary = _executable(os.environ["SPECHUB_TEST_OPENCODE1"], tmp_path)
     env = {k: os.environ[k] for k in ("PATH","USER","TMPDIR","NO_PROXY","LANG") if k in os.environ}
@@ -73,6 +89,7 @@ def test_native_1x_late_web_scope(tmp_path, monkeypatch):
             ThreadingHTTPServer(("127.0.0.1",0), ScriptedModel) as server, \
             httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30, trust_env=False) as oc:
         scenario = server.scenario = LateDecision(url, None)
+        scenario.missed = missed
         (hub/"config.json").write_text(json.dumps(dict(server_url=url,workspace_root=str(tmp_path/"ws"))))
         path = cfg/"opencode.json"
         config = json.loads(path.read_text())
@@ -110,8 +127,11 @@ def test_native_1x_late_web_scope(tmp_path, monkeypatch):
                                 json={"change_repos":["after-edit"]}).raise_for_status().json()["data"]
             scenario.confirm(change,"approve")
             until(lambda: scenario.done and state()["wake_status"] == "delivered")
-            users = [msg for msg in oc.get(base+"/message").json() if msg["info"]["role"]=="user"]
-            assert scenario.resumed == 1 and len(users) == 2 and change["gate_id"] in str(users[-1])
+            messages = oc.get(base+"/message").json()
+            users = [msg for msg in messages if msg["info"]["role"]=="user"]
+            assert scenario.resumed == 1 and len(users) == 2 + int(missed) and change["gate_id"] in str(users[-1])
+            assert scenario.reminders == int(missed) and len(scenario.sessions) == 1
+            assert "rt_FakeSecret" not in str(messages)
         finally:
             proc.terminate()
             try:

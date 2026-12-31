@@ -145,10 +145,13 @@ function stageHistory(st,tr,omitGate,grouped=false){
   return `<section class="stage-history"><h3>${st.gate?st.label+"记录":"执行记录"} · ${list.length}</h3>
     ${list.map((r,i)=>{
       const decision=DECISION_LABELS[r.decision]||({pending:"待确认",expired:"已失效",deferred:"暂缓提交"})[r.status]||r.status;
-      const badge=st.gate?`<span class="badge ${r.decision==="approve"?"b-ok":r.decision==="reject"?"b-err":"b-warn"}">${esc(decision)}</span>`:runStatusBadge(r.status);
+      const active=!st.gate&&r.status==="in_flight";
+      const unconfirmed=active&&r.engine==="opencode1"&&!r.engine_session_id&&r.spec_acknowledged===false;
+      const badge=st.gate?`<span class="badge ${r.decision==="approve"?"b-ok":r.decision==="reject"?"b-err":"b-warn"}">${esc(decision)}</span>`:unconfirmed?'<span class="badge b-warn">已派发 · 待核实接手</span>':runStatusBadge(r.status);
       const scopeNote=st.key==="confirm_design_scope"&&r.decision==="approve"?r.scope_notes:"";
       const time=fmtShortTs(r.decided_at||r.created_at||r.started_at);
-      const meta=st.gate?[({web:"网页端",terminal:"终端"})[r.channel],r.wait_ms?"等待 "+fmtDur(r.wait_ms):null]:[r.model_name,fmtDur(r.duration_ms),fmtTok(r.total_tokens||0)+" tok"];
+      const meta=st.gate?[({web:"网页端",terminal:"终端"})[r.channel],r.wait_ms?"等待 "+fmtDur(r.wait_ms):null]:
+        active?[r.spec_acknowledged?"已签收规范":"", "等待执行回执"]:[r.model_name,fmtDur(r.duration_ms),fmtTok(r.total_tokens||0)+" tok"];
       return `<details class="round-row" data-round="${esc(r.gate_id||r.run_id||r.execution_id||st.key+(list.length-i))}" ${i===0||st.gate&&!grouped?"open":""}>
         <summary><b>第 ${list.length-i} 轮</b> ${badge} <span>${esc(time)}　${esc(meta.filter(Boolean).join(" · "))}</span></summary>
         <div class="round-body">${st.gate?`${scopeNote?`<div class="gate-comment">范围补充　${esc(scopeNote)}</div>`:""}${r.comment&&r.comment!==scopeNote?`<div class="gate-comment">处理意见　${esc(r.comment)}</div>`:""}<p>${esc(r.summary||"未提供摘要")}</p>`:stageOutputs(r.result)||""}

@@ -303,11 +303,32 @@ def _legacy_markdown(obj):
     return "\n".join(rows)
 
 
+def ordered_view(obj):
+    """Keep custom subsection order across sorted JSON and JSONB without changing the receipt."""
+    if "design_section_order" not in obj:
+        return obj
+    detail = obj["design"].get("detail")
+    features = (detail or {}).get("features", [])
+    orders = obj["design_section_order"]
+    if not isinstance(orders, list) or len(orders) != len(features):
+        raise ValueError("设计小节顺序与功能数量不符")
+    ordered = []
+    for feature, keys in zip(features, orders):
+        sections = feature["specifics"]
+        if (not isinstance(keys, list) or not all(isinstance(k, str) for k in keys)
+                or len(keys) != len(sections) or set(keys) != sections.keys()):
+            raise ValueError("设计小节顺序必须完整且不重复")
+        ordered.append(dict(feature, specifics={k: sections[k] for k in keys}))
+    if not features:
+        return obj
+    return dict(obj, design=dict(obj["design"], detail=dict(detail, features=ordered)))
+
+
 def markdown(obj):
     """The receipt pins the layout because existing approvals cover the exact Markdown bytes."""
     from html import escape
 
-    d = obj["design"]
+    d = ordered_view(obj)["design"]
     detail = d.get("detail")
     if obj.get("design_layout") != 2 or not detail:
         return _legacy_markdown(obj)

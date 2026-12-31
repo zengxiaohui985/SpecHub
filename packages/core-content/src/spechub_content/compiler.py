@@ -330,7 +330,8 @@ def _v1_permissions(rules: list[dict[str, str]]) -> dict[str, Any]:
 
 
 OC1_DISPATCH = """2. **前台派发子角色（OpenCode 1.x）**
-   - 用 `task_dispatch(track_id, role, expected_version, engine="opencode1")` 获取本轮身份、工作区及 track_version。
+   - `task_dispatch(track_id, role, expected_version, engine="opencode1")` 只登记本轮身份、工作区及 track_version。收到 start_subagent 后下一步必须实际调用内置 task，禁止把调用或令牌写成回复正文。
+   - 收到 [SpecHub 未启动子代理] 时先 workflow_next 核实同一在途执行，未签收、无会话、无回执且本轮从未调用 task，才用原派发结果补调一次 task。缺少凭证或无法核实则停止，禁止重新 dispatch 或记失败。
    - 调内置 `task`，传 description、subagent_type="spechub-<role>"、prompt。首行给出本轮 run_token、execution_id、workspace_dir、receipt_rel_path，附本端范围和已确认口径。省略 background。
    - 每轮创建全新子会话，禁止传 task_id，包括同角色返工和复评。等待前台返回，禁止并发重派。
    - 从 `<task id="..." state="completed">` 提取子会话 id，核对 task_result 及本轮回执。立即调用 `task_record`，带上 track_id、run_id、execution_id、expected_version=track_version、engine="opencode1"、engine_session_id=子会话 id、outcome，省略 result_json 从本轮回执读取。每轮只记一次，所有补录也指定该 engine。
@@ -392,7 +393,8 @@ def _v1_body(role: str, body: str) -> str:
         body = (body.replace(OC2_DISPATCH, OC1_DISPATCH)
                 .replace(OC2_WAKE, OC1_GATE)
                 .replace(OC2_CARD, "   - **② 前台派发** 等待 task 返回后再报告结果。\n")
-                .replace("异步唤醒后", "网页确认后"))
+                .replace("异步唤醒后", "网页确认后")
+                .replace("wait_gate / wait_run 时停止等待", "wait_gate / wait_run 时停止等待（已核实未启动的补调除外）"))
     else:
         body += "\n只处理总指挥本次 task，禁止嵌套派发或自行记账。按本轮 execution_id 写回执并返回 outcome。"
     return body + "\nSpecHub 的审批、构建及交付纪律优先于业务仓 AGENTS.md 中的自动构建、直接提交等一般惯例。"
